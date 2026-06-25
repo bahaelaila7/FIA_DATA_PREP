@@ -42,11 +42,10 @@ def sql_base_measurements(con):
     SELECT
         SUBP.STATECD, SUBP.UNITCD, SUBP.COUNTYCD, SUBP.PLOT, SUBP.INVYR, SUBP.SUBP,
         C.CONDID,
-        P.MEASYEAR, P.MEASMON, P.MEASDAY,
         MAKE_DATE(P.MEASYEAR,
                   COALESCE(CAST(P.MEASMON AS INTEGER), 6),
                   COALESCE(P.MEASDAY, 15)) AS MEASDATE,
-        P.DESIGNCD,
+        P.DESIGNCD, P.CYCLE,
         C.COND_STATUS_CD,
         C.STDAGE, C.FLDAGE, C.STDORGCD, C.STDORGSP,
         C.FLDSZCD, C.STDSZCD,
@@ -103,9 +102,9 @@ def sql_clean_subplot_years(con):
     con.execute("""
     DROP TABLE IF EXISTS clean_subplot_years;
     CREATE TABLE clean_subplot_years AS
-    SELECT STATECD, UNITCD, COUNTYCD, PLOT, INVYR, SUBP, MEASYEAR, MEASDATE
+    SELECT STATECD, UNITCD, COUNTYCD, PLOT, INVYR, SUBP, MEASDATE
     FROM base_subplot_cond
-    GROUP BY STATECD, UNITCD, COUNTYCD, PLOT, INVYR, SUBP, MEASYEAR, MEASDATE
+    GROUP BY STATECD, UNITCD, COUNTYCD, PLOT, INVYR, SUBP, MEASDATE
     HAVING SUM(CASE WHEN COND_STATUS_CD = 3 THEN 1 ELSE 0 END) = 0
     """)
     con.commit()
@@ -120,8 +119,8 @@ def sql_longitudinal_subplots(con):
     CREATE TABLE longitudinal_subplots AS
     SELECT STATECD, UNITCD, COUNTYCD, PLOT, SUBP,
            COUNT(*)      AS n_measurements,
-           MIN(MEASYEAR) AS first_year,
-           MAX(MEASYEAR) AS last_year
+           MIN(MEASDATE) AS first_measdate,
+           MAX(MEASDATE) AS last_measdate,
     FROM clean_subplot_years
     GROUP BY STATECD, UNITCD, COUNTYCD, PLOT, SUBP
     HAVING COUNT(*) >= 2
@@ -253,7 +252,7 @@ def load_trees(con) -> pl.DataFrame:
     SELECT
         T.STATECD, T.UNITCD, T.COUNTYCD, T.PLOT, T.SUBP, T.TREE, T.INVYR,
         T.CN,
-        CSY.MEASYEAR, CSY.MEASDATE,
+        CSY.MEASDATE,
         T.CONDID, T.STATUSCD, T.RECONCILECD, T.AGENTCD,
         T.SPCD, T.SPGRPCD, SP.STOCKING_SPGRPCD, SP.JENKINS_SPGRPCD,
         T.DIA, T.HT, T.ACTUALHT, T.CR, T.CCLCD,
@@ -311,7 +310,7 @@ def load_trees(con) -> pl.DataFrame:
       )
     """).pl()
 
-    df = df.sort(TREE_ID + ["MEASYEAR"])
+    df = df.sort(TREE_ID + ["MEASDATE"])
     print(f"[step4] loaded {df.height:,} tree-measurements into polars")
     return df
 
@@ -366,8 +365,8 @@ def analyze_spcd_confusion(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame
     """
     # --- Detect transitions ---
     transitions = (
-        df.select(TREE_ID + ["MEASYEAR", "SPCD"])
-        .sort(TREE_ID + ["MEASYEAR"])
+        df.select(TREE_ID + ["MEASDATE", "SPCD"])
+        .sort(TREE_ID + ["MEASDATE"])
         .with_columns(
             pl.col("SPCD").shift(-1).over(TREE_ID).alias("next_spcd"),
         )
@@ -458,14 +457,14 @@ def analyze_spcd_confusion(df: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame
               f"({r['n_spcds']} spp): {members}")
 
     # --- Resolve SPCD per tree: mode, tie-break by latest measurement ---
-    # Count SPCD occurrences per tree, with latest MEASYEAR as tie-breaker
+    # Count SPCD occurrences per tree, with latest MEASDATE as tie-breaker
     # Sort ascending so that the LAST row per tree is the most-frequent,
     # latest-observed SPCD. unique(keep="last") respects current row order.
     spcd_counts = (
         df.group_by(TREE_ID + ["SPCD"])
         .agg([
             pl.len().alias("_n_obs"),
-            pl.col("MEASYEAR").max().alias("_latest"),
+            pl.col("MEASDATE").max().alias("_latest"),
         ])
         .sort(["_n_obs", "_latest"])
         .unique(subset=TREE_ID, keep="last")
@@ -526,14 +525,14 @@ def handle_reconcile5(df: pl.DataFrame) -> pl.DataFrame:
             pl.lit(None).cast(pl.Float64).alias("reconcile5_prev_tpa_raw"),
             pl.lit(None).cast(pl.Float64).alias("reconcile5_prev_tpa"),
             pl.lit(False).alias("reconcile5_tpa_propagated"),
-            pl.lit(None).cast(pl.Int32).alias("reconcile5_first_year"),
+            pl.lit(None).cast(pl.Date).alias("reconcile5_first_measdate"),
             pl.lit(False).alias("reconcile5_recovered"),
         ])
 
-    # Most-recent non-null DIA before each row (within tree, sorted by MEASYEAR)
+    # Most-recent non-null DIA before each row (within tree, sorted by MEASDATE)
     # reconcile5_prev_dia: last observed DIA before this measurement — used to
     #   determine which measurement class the tree was previously in
-    df = df.sort(TREE_ID + ["MEASYEAR"]).with_columns(
+    df = df.sort(TREE_ID + ["MEASDATE"]).with_columns(
         pl.col("DIA").shift(1).over(TREE_ID).alias("reconcile5_prev_dia_raw")
     ).with_columns(
         pl.col("reconcile5_prev_dia_raw")
@@ -603,19 +602,19 @@ def handle_reconcile5(df: pl.DataFrame) -> pl.DataFrame:
         .alias("reconcile5_tpa_propagated"),
     ])
 
-    # Recovery flag: back to RECONCILECD∈{1,2} after the first RECONCILECD=5 year
-    # reconcile5_first_year: the first MEASYEAR this tree dropped below threshold
-    first_r5_year = (
+    # Recovery flag: back to RECONCILECD∈{1,2} after the first RECONCILECD=5 date
+    # reconcile5_first_measdate: the first MEASDATE this tree dropped below threshold
+    first_r5_measdate = (
         df.filter(r5)
         .group_by(TREE_ID)
-        .agg(pl.col("MEASYEAR").min().alias("reconcile5_first_year"))
+        .agg(pl.col("MEASDATE").min().alias("reconcile5_first_measdate"))
     )
-    df = df.join(first_r5_year, on=TREE_ID, how="left")
+    df = df.join(first_r5_measdate, on=TREE_ID, how="left")
     df = df.with_columns(
         (
-            pl.col("reconcile5_first_year").is_not_null() &
+            pl.col("reconcile5_first_measdate").is_not_null() &
             pl.col("RECONCILECD").is_in([1, 2]) &
-            (pl.col("MEASYEAR") > pl.col("reconcile5_first_year"))
+            (pl.col("MEASDATE") > pl.col("reconcile5_first_measdate"))
         ).alias("reconcile5_recovered")
     )
 
@@ -715,7 +714,7 @@ def propagate_totage(df: pl.DataFrame,
         print("[step6a] no TOTAGE records found")
         return df.with_columns(pl.lit(None).cast(pl.Float64).alias("age_from_totage"))
 
-    anchors = _select_best_anchor(sources, tree_bounds)
+    anchors = _select_best_anchor(sources, tree_bounds, apply_min_shift=True)
     df      = _propagate_from_anchor(df, anchors, "age_from_totage")
 
     n_trees   = anchors.height
@@ -735,21 +734,21 @@ def detect_condition_resets(df: pl.DataFrame) -> pl.DataFrame:
       3. Near-total tree loss: >=80% of live trees from previous measurement are
          now dead/removed
 
-    Returns a DataFrame of (COND_ID + MEASYEAR) marking each reset event,
+    Returns a DataFrame of (COND_ID + MEASDATE) marking each reset event,
     with a `reset_reason` column.
     """
     COND_ID = ["STATECD", "UNITCD", "COUNTYCD", "PLOT", "CONDID"]
 
     # --- 1. STDAGE resets ---
     cond_traj = (
-        df.select(COND_ID + ["MEASYEAR", "cond_stdage", "cond_stdorgcd",
+        df.select(COND_ID + ["MEASDATE", "cond_stdage", "cond_stdorgcd",
                               "TRTCD1", "TRTCD2", "TRTCD3",
                               "DSTRBCD1", "DSTRBCD2", "DSTRBCD3"])
-        .unique(subset=COND_ID + ["MEASYEAR"])
-        .sort(COND_ID + ["MEASYEAR"])
+        .unique(subset=COND_ID + ["MEASDATE"])
+        .sort(COND_ID + ["MEASDATE"])
         .with_columns([
             pl.col("cond_stdage").shift(1).over(COND_ID).alias("_prev_stdage"),
-            pl.col("MEASYEAR").shift(1).over(COND_ID).alias("_prev_year"),
+            pl.col("MEASDATE").shift(1).over(COND_ID).alias("_prev_measdate"),
         ])
     )
 
@@ -759,7 +758,7 @@ def detect_condition_resets(df: pl.DataFrame) -> pl.DataFrame:
             pl.col("cond_stdage").is_not_null() &
             (pl.col("cond_stdage") < pl.col("_prev_stdage"))
         )
-        .select(COND_ID + ["MEASYEAR"])
+        .select(COND_ID + ["MEASDATE"])
         .with_columns(pl.lit("stdage_reset").alias("reset_reason"))
     )
 
@@ -770,18 +769,18 @@ def detect_condition_resets(df: pl.DataFrame) -> pl.DataFrame:
             (pl.col("TRTCD1").is_in([30, 40])) | (pl.col("TRTCD2").is_in([30, 40])) |
             (pl.col("TRTCD3").is_in([30, 40]))
         )
-        .select(COND_ID + ["MEASYEAR"])
+        .select(COND_ID + ["MEASDATE"])
         .with_columns(pl.lit("treatment_flag").alias("reset_reason"))
     )
 
     # --- 3. Near-total tree loss ---
     tree_counts = (
-        df.group_by(COND_ID + ["MEASYEAR"])
+        df.group_by(COND_ID + ["MEASDATE"])
         .agg([
             (pl.col("STATUSCD") == 1).sum().alias("n_live"),
             pl.len().alias("n_total"),
         ])
-        .sort(COND_ID + ["MEASYEAR"])
+        .sort(COND_ID + ["MEASDATE"])
         .with_columns(
             pl.col("n_live").shift(1).over(COND_ID).alias("_prev_n_live"),
         )
@@ -793,20 +792,20 @@ def detect_condition_resets(df: pl.DataFrame) -> pl.DataFrame:
             (pl.col("_prev_n_live") > 0) &
             (pl.col("n_live").cast(pl.Float64) / pl.col("_prev_n_live") < 0.2)
         )
-        .select(COND_ID + ["MEASYEAR"])
+        .select(COND_ID + ["MEASDATE"])
         .with_columns(pl.lit("near_total_loss").alias("reset_reason"))
     )
 
     # --- Combine and deduplicate ---
     all_resets = pl.concat([stdage_resets, trt_resets, mortality_resets])
-    # Keep all reasons per condition-year (a reset can have multiple signals)
+    # Keep all reasons per condition-date (a reset can have multiple signals)
     reset_reasons = (
-        all_resets.group_by(COND_ID + ["MEASYEAR"])
+        all_resets.group_by(COND_ID + ["MEASDATE"])
         .agg(pl.col("reset_reason").unique().sort().alias("reset_reasons"))
     )
     # Flat flag for joining
     reset_flag = (
-        reset_reasons.select(COND_ID + ["MEASYEAR"])
+        reset_reasons.select(COND_ID + ["MEASDATE"])
         .unique()
         .with_columns(pl.lit(True).alias("is_reset"))
     )
@@ -827,7 +826,7 @@ def assign_stdage(df: pl.DataFrame,
     """
     Assign STDAGE using first-measurement anchoring:
     For each tree, use the STDAGE from its first eligible measurement,
-    then propagate: age = first_STDAGE + (MEASYEAR - first_MEASYEAR).
+    then propagate: age = first_STDAGE + (MEASDATE - first_MEASDATE).
 
     Eligibility (conditions where STDAGE is trusted as individual tree age):
       - STDORGCD=1 (planted stands): always eligible. All trees were co-established
@@ -848,15 +847,15 @@ def assign_stdage(df: pl.DataFrame,
     # Detect resets
     reset_flag, reset_reasons = detect_condition_resets(df)
 
-    # Attach per-measurement-year reset flag
+    # Attach per-measurement-date reset flag
     df = df.join(
-        reset_flag.rename({"MEASYEAR": "_reset_year"}),
-        left_on=COND_ID + ["MEASYEAR"],
-        right_on=COND_ID + ["_reset_year"],
+        reset_flag.rename({"MEASDATE": "_reset_measdate"}),
+        left_on=COND_ID + ["MEASDATE"],
+        right_on=COND_ID + ["_reset_measdate"],
         how="left",
     ).with_columns(pl.col("is_reset").fill_null(False))
 
-    # cond_ever_reset: condition had at least one reset in any year
+    # cond_ever_reset: condition had at least one reset at any date
     ever_reset_conds = (
         reset_flag.select(COND_ID).unique()
         .with_columns(pl.lit(True).alias("cond_ever_reset"))
@@ -865,57 +864,55 @@ def assign_stdage(df: pl.DataFrame,
         pl.col("cond_ever_reset").fill_null(False)
     )
 
-    # First reset year per condition (earliest year a reset was detected)
-    # Kept as stdage_cond_first_reset_year for downstream traceability.
+    # First reset date per condition (earliest MEASDATE a reset was detected).
     first_reset_per_cond = (
         reset_flag.group_by(COND_ID)
-        .agg(pl.col("MEASYEAR").min().alias("stdage_cond_first_reset_year"))
+        .agg(pl.col("MEASDATE").min().alias("stdage_cond_first_reset_measdate"))
     )
     df = df.join(first_reset_per_cond, on=COND_ID, how="left")
 
-    # Tree's first measurement year across all conditions
-    # Kept as stdage_tree_first_measyear for traceability.
+    # Tree's first measurement date across all conditions.
     tree_first_meas = (
         df.group_by(TREE_ID)
-        .agg(pl.col("MEASYEAR").min().alias("stdage_tree_first_measyear"))
+        .agg(pl.col("MEASDATE").min().alias("stdage_tree_first_measdate"))
     )
     df = df.join(tree_first_meas, on=TREE_ID, how="left")
 
-    # Last year this tree was observed alive — used to distinguish cut/removed
+    # Last date this tree was observed alive — used to distinguish cut/removed
     # pre-reset trees from carry-forward survivors.
     tree_last_alive = (
         df.filter(pl.col("STATUSCD") == 1)
         .group_by(TREE_ID)
-        .agg(pl.col("MEASYEAR").max().alias("stdage_tree_last_alive_year"))
+        .agg(pl.col("MEASDATE").max().alias("stdage_tree_last_alive_measdate"))
     )
     df = df.join(tree_last_alive, on=TREE_ID, how="left")
 
     # Eligibility for confirmed_reset conditions (three-way split):
     #
-    #   POST-RESET DEBUT (first_measyear >= reset_year):
+    #   POST-RESET DEBUT (first_measdate >= reset_measdate):
     #     New cohort tree. Post-reset STDAGE = individual age. ✓ eligible
     #
-    #   PRE-RESET, DID NOT SURVIVE (last_alive_year <= reset_year):
+    #   PRE-RESET, DID NOT SURVIVE (last_alive_measdate <= reset_measdate):
     #     Harvested/removed cohort. Pre-reset STDAGE = their cohort age. ✓ eligible
     #     Anchor is at their first (pre-reset) measurement → correct propagation.
     #
-    #   PRE-RESET, SURVIVED RESET (first_measyear < reset_year AND
-    #                               last_alive_year > reset_year):
+    #   PRE-RESET, SURVIVED RESET (first_measdate < reset_measdate AND
+    #                               last_alive_measdate > reset_measdate):
     #     Old remnant carry-forward. Neither pre-reset STDAGE (stand-level) nor
     #     post-reset STDAGE (new cohort) represents their individual age. ✗ excluded
     pre_reset = (
         pl.col("cond_ever_reset") &
-        pl.col("stdage_cond_first_reset_year").is_not_null() &
-        (pl.col("stdage_tree_first_measyear") < pl.col("stdage_cond_first_reset_year"))
+        pl.col("stdage_cond_first_reset_measdate").is_not_null() &
+        (pl.col("stdage_tree_first_measdate") < pl.col("stdage_cond_first_reset_measdate"))
     )
     survived_reset = (
-        pl.col("stdage_tree_last_alive_year").is_not_null() &
-        (pl.col("stdage_tree_last_alive_year") > pl.col("stdage_cond_first_reset_year"))
+        pl.col("stdage_tree_last_alive_measdate").is_not_null() &
+        (pl.col("stdage_tree_last_alive_measdate") > pl.col("stdage_cond_first_reset_measdate"))
     )
     post_reset_debut = (
         pl.col("cond_ever_reset") &
-        pl.col("stdage_cond_first_reset_year").is_not_null() &
-        (pl.col("stdage_tree_first_measyear") >= pl.col("stdage_cond_first_reset_year"))
+        pl.col("stdage_cond_first_reset_measdate").is_not_null() &
+        (pl.col("stdage_tree_first_measdate") >= pl.col("stdage_cond_first_reset_measdate"))
     )
 
     df = df.with_columns(
@@ -957,13 +954,13 @@ def assign_stdage(df: pl.DataFrame,
             pl.col("cond_stdage").is_not_null() &
             (pl.col("cond_stdage") > 0)
         )
-        .select(TREE_ID + ["MEASDATE", "MEASYEAR", "cond_stdorgcd",
+        .select(TREE_ID + ["MEASDATE", "cond_stdorgcd",
                             pl.col("cond_stdage").cast(pl.Float64).alias("src_age")])
     )
 
-    anchors_std = _select_best_anchor(cand_std, tree_bounds)
+    anchors_std = _select_best_anchor(cand_std, tree_bounds, apply_min_shift=True)
 
-    # Retrieve per-tree anchor year and origcd by joining on (TREE_ID, anchor_date)
+    # Retrieve per-tree anchor date and origcd by joining on (TREE_ID, anchor_date)
     anchor_meta = (
         cand_std
         .join(
@@ -973,7 +970,7 @@ def assign_stdage(df: pl.DataFrame,
             how="inner",
         )
         .select(TREE_ID + [
-            pl.col("MEASYEAR").alias("_anchor_year"),
+            pl.col("MEASDATE").alias("_anchor_measdate"),
             pl.col("cond_stdorgcd").alias("_anchor_stdorgcd"),
         ])
     )
@@ -1046,30 +1043,30 @@ def assign_stdage(df: pl.DataFrame,
 
     # Breakdown: STDORGCD=0 conditions with confirmed resets, by reset reason
     if n_reset > 0:
-        reset_cond_years = (
+        reset_cond_dates = (
             df.filter(
                 pl.col("age_from_stdage").is_not_null() &
                 (pl.col("stdage_context") == "confirmed_reset")
             )
-            .select(COND_ID + ["MEASYEAR"]).unique()
-            .join(reset_reasons, on=COND_ID + ["MEASYEAR"], how="left")
+            .select(COND_ID + ["MEASDATE"]).unique()
+            .join(reset_reasons, on=COND_ID + ["MEASDATE"], how="left")
         )
         # Explode reset_reasons and count
         reason_counts = (
-            reset_cond_years.explode("reset_reasons")
+            reset_cond_dates.explode("reset_reasons")
             .filter(pl.col("reset_reasons").is_not_null())
             .group_by("reset_reasons").len()
             .sort("len", descending=True)
         )
-        print(f"         reset reasons (condition-years):")
+        print(f"         reset reasons (condition-dates):")
         for r in reason_counts.iter_rows(named=True):
             print(f"           {r['reset_reasons']:25s}: {r['len']:>8,}")
 
     # Keep anchor fields for decision tracking and discrepancy diagnosis.
     df = df.rename({
-        "_anchor_year":    "stdage_anchor_year",
-        "_anchor_stdage":  "stdage_anchor_value",
-        "_anchor_stdorgcd":"stdage_anchor_orgcd",
+        "_anchor_measdate": "stdage_anchor_measdate",
+        "_anchor_stdage":   "stdage_anchor_value",
+        "_anchor_stdorgcd": "stdage_anchor_orgcd",
     })
 
     # --- Post-reset anchor flag ---
@@ -1078,9 +1075,9 @@ def assign_stdage(df: pl.DataFrame,
     # them. Kept for documentation and downstream filtering convenience.
     df = df.with_columns(
         pl.when(
-            pl.col("stdage_anchor_year").is_not_null() &
-            pl.col("stdage_cond_first_reset_year").is_not_null() &
-            (pl.col("stdage_anchor_year") >= pl.col("stdage_cond_first_reset_year"))
+            pl.col("stdage_anchor_measdate").is_not_null() &
+            pl.col("stdage_cond_first_reset_measdate").is_not_null() &
+            (pl.col("stdage_anchor_measdate") >= pl.col("stdage_cond_first_reset_measdate"))
         )
         .then(pl.lit(True))
         .otherwise(pl.lit(False))
@@ -1128,29 +1125,27 @@ def _compute_tree_bounds(df: pl.DataFrame,
     """
     tree_first = (
         df.group_by(TREE_ID)
-        .agg(
-            pl.col("MEASDATE").min().alias("first_measdate"),
-            pl.col("MEASYEAR").min().alias("_first_year"),
-        )
+        .agg(pl.col("MEASDATE").min().alias("first_measdate"))
     )
     sub_visits = (
         subplot_years
-        .select(SUBPLOT_ID + ["MEASYEAR", "MEASDATE"])
-        .unique(subset=SUBPLOT_ID + ["MEASYEAR"])
-        .rename({"MEASYEAR": "_sub_year", "MEASDATE": "_sub_measdate"})
+        .select(SUBPLOT_ID + ["MEASDATE"])
+        .unique()
+        .rename({"MEASDATE": "_sub_measdate"})
     )
     prev_sub = (
         tree_first
         .join(sub_visits, on=SUBPLOT_ID, how="left")
-        .filter(pl.col("_sub_year") < pl.col("_first_year"))
+        .filter(pl.col("_sub_measdate") < pl.col("first_measdate"))
         .group_by(TREE_ID)
         .agg(pl.col("_sub_measdate").max().alias("prev_sub_measdate"))
     )
-    return tree_first.drop("_first_year").join(prev_sub, on=TREE_ID, how="left")
+    return tree_first.join(prev_sub, on=TREE_ID, how="left")
 
 
 def _select_best_anchor(candidates: pl.DataFrame,
-                        tree_bounds: pl.DataFrame) -> pl.DataFrame:
+                        tree_bounds: pl.DataFrame,
+                        apply_min_shift: bool = False) -> pl.DataFrame:
     """
     Select one source measurement per tree to use as the propagation anchor.
 
@@ -1158,12 +1153,18 @@ def _select_best_anchor(candidates: pl.DataFrame,
     tree_bounds must contain: TREE_ID + first_measdate + prev_sub_measdate
                               (output of _compute_tree_bounds)
 
+    apply_min_shift : if True, shift anchor age so tree is at least 1 yr old
+                      at its first measurement.  Use only for TOTAGE, which can
+                      record 0.  STDAGE/estage/model values should not be
+                      silently inflated.
+
     Algorithm
     ---------
     1. For each candidate compute implied age at the tree's first_measdate.
-    2. Apply a mandatory min-age shift so that age at first_measdate >= 1.
+    2. Optionally apply a min-age shift so that age at first_measdate >= 1
+       (TOTAGE only).
     3. Compute potential max-age violation: implied age at the most recent
-       subplot visit before first_measdate (after shift).
+       subplot visit before first_measdate (after any shift).
     4. Select the candidate with the smallest max-age violation.
        Tie-break: most recent candidate MEASDATE.
 
@@ -1171,7 +1172,8 @@ def _select_best_anchor(candidates: pl.DataFrame,
                        max_viol] per tree.
     anchor_age     : (possibly shifted) src_age at anchor_date
     anchor_src_age : original src_age before shift (for diagnostics)
-    min_shift      : years added to satisfy the age >= 1 constraint
+    min_shift      : years added to satisfy the age >= 1 constraint (0 when
+                     apply_min_shift=False)
     max_viol       : residual potential max-age violation after shift (years)
     """
     cands = candidates.join(tree_bounds, on=TREE_ID, how="left")
@@ -1182,10 +1184,13 @@ def _select_best_anchor(candidates: pl.DataFrame,
             (pl.col("first_measdate") - pl.col("MEASDATE")).dt.total_days() / 365.25
         ).alias("_implied_at_first")
     )
-    cands = cands.with_columns(
-        (pl.lit(1.0) - pl.col("_implied_at_first")).clip(lower_bound=0.0)
-        .alias("min_shift")
-    )
+    if apply_min_shift:
+        cands = cands.with_columns(
+            (pl.lit(1.0) - pl.col("_implied_at_first")).clip(lower_bound=0.0)
+            .alias("min_shift")
+        )
+    else:
+        cands = cands.with_columns(pl.lit(0.0).alias("min_shift"))
     cands = cands.with_columns(
         (pl.col("_implied_at_first") + pl.col("min_shift")).alias("_age_at_first")
     )
@@ -1359,7 +1364,7 @@ def process_estage(df: pl.DataFrame, estage_raw: pl.DataFrame,
             pl.lit(None).cast(pl.Int32).alias("estage"),
         ])
 
-    anchors_est = _select_best_anchor(cand_est, tree_bounds)
+    anchors_est = _select_best_anchor(cand_est, tree_bounds, apply_min_shift=True)
 
     # Retrieve INVYR at anchor date for the diagnostic column
     anchor_invyr = (
@@ -1493,7 +1498,7 @@ def build_subplot_year_scaffold(con) -> pl.DataFrame:
     )
     SELECT
         BSC.STATECD, BSC.UNITCD, BSC.COUNTYCD, BSC.PLOT, BSC.SUBP,
-        BSC.INVYR, BSC.MEASYEAR, BSC.MEASDATE,
+        BSC.INVYR, BSC.MEASDATE,
         -- aggregate condition flags across conditions on this subplot-year
         -- TRUE if ANY condition on the subplot has the flag
         BOOL_OR(BSC.disturbed)        AS any_disturbed,
@@ -1527,7 +1532,7 @@ def build_subplot_year_scaffold(con) -> pl.DataFrame:
         AND EC.SUBP     = BSC.SUBP    AND EC.INVYR   = BSC.INVYR
     WHERE BSC.COND_STATUS_CD <> 3
     GROUP BY BSC.STATECD, BSC.UNITCD, BSC.COUNTYCD, BSC.PLOT, BSC.SUBP,
-             BSC.INVYR, BSC.MEASYEAR, BSC.MEASDATE
+             BSC.INVYR, BSC.MEASDATE
     """).pl()
 
     print(f"[step7a] subplot-year scaffold: {scaffold.height:,} rows")
@@ -1553,7 +1558,7 @@ def build_snapshots(df: pl.DataFrame, scaffold: pl.DataFrame) -> pl.DataFrame:
             (pl.col("DRYBIO_AG") * pl.col("TPA_UNADJ")).alias("biomass_contrib")
         )
         .group_by(
-            SUBPLOT_INVYR + ["MEASYEAR", "SPCD", "SPGRPCD",
+            SUBPLOT_INVYR + ["MEASDATE", "SPCD", "SPGRPCD",
                              "estimated_age", "age_source"]
         )
         .agg([
@@ -1583,7 +1588,7 @@ def build_snapshots(df: pl.DataFrame, scaffold: pl.DataFrame) -> pl.DataFrame:
     # Subplot-years with trees: join scaffold + tree_agg (one-to-many on species/age)
     snapshots_with = (
         scaffold.join(subp_years_with_trees, on=SUBPLOT_INVYR, how="semi")
-        .join(tree_agg, on=SUBPLOT_INVYR + ["MEASYEAR"], how="left")
+        .join(tree_agg, on=SUBPLOT_INVYR + ["MEASDATE"], how="left")
         .join(fate_agg, on=SUBPLOT_INVYR, how="left")
     )
 
@@ -1604,7 +1609,7 @@ def build_snapshots(df: pl.DataFrame, scaffold: pl.DataFrame) -> pl.DataFrame:
     )
 
     snapshots = pl.concat([snapshots_with, snapshots_empty], how="diagonal_relaxed")
-    snapshots = snapshots.sort(SUBPLOT_ID + ["MEASYEAR", "SPCD", "estimated_age"])
+    snapshots = snapshots.sort(SUBPLOT_ID + ["MEASDATE", "SPCD", "estimated_age"])
 
     # Fill nulls in mortality columns for clean rows
     snapshots = snapshots.with_columns([
@@ -1722,20 +1727,21 @@ def diagnostics(df: pl.DataFrame, snapshots: pl.DataFrame):
     print("\n--- STDAGE trajectory anomalies (all conditions) ---")
     all_with_stdage = (
         df.select(["STATECD", "UNITCD", "COUNTYCD", "PLOT", "CONDID",
-                   "MEASYEAR", "cond_stdage", "cond_stdorgcd"])
-        .unique(subset=["STATECD", "UNITCD", "COUNTYCD", "PLOT", "CONDID", "MEASYEAR"])
+                   "MEASDATE", "cond_stdage", "cond_stdorgcd"])
+        .unique(subset=["STATECD", "UNITCD", "COUNTYCD", "PLOT", "CONDID", "MEASDATE"])
         .filter(pl.col("cond_stdage").is_not_null() & (pl.col("cond_stdage") > 0))
-        .sort(["STATECD", "UNITCD", "COUNTYCD", "PLOT", "CONDID", "MEASYEAR"])
+        .sort(["STATECD", "UNITCD", "COUNTYCD", "PLOT", "CONDID", "MEASDATE"])
     )
     cond_id_cols = ["STATECD", "UNITCD", "COUNTYCD", "PLOT", "CONDID"]
     if all_with_stdage.height > 0:
         consec = all_with_stdage.with_columns([
             pl.col("cond_stdage").shift(-1).over(cond_id_cols).alias("next_stdage"),
-            pl.col("MEASYEAR").shift(-1).over(cond_id_cols).alias("next_year"),
+            pl.col("MEASDATE").shift(-1).over(cond_id_cols).alias("next_measdate"),
         ]).filter(pl.col("next_stdage").is_not_null())
 
         consec = consec.with_columns([
-            (pl.col("next_year") - pl.col("MEASYEAR")).alias("interval"),
+            ((pl.col("next_measdate") - pl.col("MEASDATE")).dt.total_days() / 365.25)
+                .alias("interval"),
             (pl.col("next_stdage") - pl.col("cond_stdage")).alias("delta_stdage"),
         ])
 
@@ -1759,7 +1765,7 @@ def diagnostics(df: pl.DataFrame, snapshots: pl.DataFrame):
             for r in sample.iter_rows(named=True):
                 org_label = "planted" if r["cond_stdorgcd"] == 1 else "natural"
                 print(f"    [{org_label}] PLOT={r['PLOT']} COND={r['CONDID']} "
-                      f"{r['MEASYEAR']}→{r['next_year']}: "
+                      f"{r['MEASDATE']}→{r['next_measdate']}: "
                       f"STDAGE {r['cond_stdage']}→{r['next_stdage']} "
                       f"(Δ={r['delta_stdage']})")
 
@@ -1829,26 +1835,26 @@ def diagnostics(df: pl.DataFrame, snapshots: pl.DataFrame):
         if n_unexplained > 0:
             # Break unexplained zeros down by whether the subplot ever had live trees
             # and whether it had live trees specifically BEFORE this zero-biomass year.
-            live_years = (
+            live_dates = (
                 snapshots.filter(pl.col("n_trees") > 0)
                 .group_by(SUBPLOT_ID)
                 .agg([
-                    pl.col("MEASYEAR").min().alias("first_live_year"),
-                    pl.col("MEASYEAR").max().alias("last_live_year"),
+                    pl.col("MEASDATE").min().alias("first_live_measdate"),
+                    pl.col("MEASDATE").max().alias("last_live_measdate"),
                 ])
             )
             unexp_detail = (
-                unexplained.select(SUBPLOT_ID + ["MEASYEAR"])
-                .join(live_years, on=SUBPLOT_ID, how="left")
+                unexplained.select(SUBPLOT_ID + ["MEASDATE"])
+                .join(live_dates, on=SUBPLOT_ID, how="left")
                 .with_columns([
-                    pl.col("last_live_year").is_not_null().alias("ever_had_trees"),
+                    pl.col("last_live_measdate").is_not_null().alias("ever_had_trees"),
                     (
-                        pl.col("last_live_year").is_not_null() &
-                        (pl.col("last_live_year") < pl.col("MEASYEAR"))
+                        pl.col("last_live_measdate").is_not_null() &
+                        (pl.col("last_live_measdate") < pl.col("MEASDATE"))
                     ).alias("had_prior_live_trees"),
                     (
-                        pl.col("first_live_year").is_not_null() &
-                        (pl.col("first_live_year") > pl.col("MEASYEAR"))
+                        pl.col("first_live_measdate").is_not_null() &
+                        (pl.col("first_live_measdate") > pl.col("MEASDATE"))
                     ).alias("trees_only_after"),
                 ])
             )
@@ -1893,13 +1899,13 @@ def diagnostics(df: pl.DataFrame, snapshots: pl.DataFrame):
         # STDAGE anchor was set before vs at/after the tree's first appearance.
         #
         # Trees that carried their TREE number through a reset should have a
-        # pre-reset anchor (stdage_anchor_year < tree's first MEASYEAR would be
+        # pre-reset anchor (stdage_anchor_year < tree's first MEASDATE would be
         # impossible — anchor can't predate first appearance). Instead the key
         # question is: was the anchor set at the FIRST measurement ever (suggesting
         # the tree only appeared post-reset and got a young stand age), or did the
         # tree exist in an earlier measurement?
         #
-        # Proxy: stdage_anchor_year == tree's overall first MEASYEAR (from
+        # Proxy: stdage_anchor_year == tree's overall first MEASDATE (from
         # estage_first_measdate year) → anchor is the tree's debut → likely
         # post-reset anchor for a remnant that wasn't previously tallied.
         if tag == "totage_stdage" and "stdage_context" in df.columns:
@@ -1975,7 +1981,7 @@ def run_pipeline(con, estage_dir: str = None):
     # All subplot measurement years — loaded early so tree_bounds can use them
     # for max-age violation bounding across all age sources.
     all_subplot_years = con.execute("""
-        SELECT STATECD, UNITCD, COUNTYCD, PLOT, SUBP, MEASYEAR, MEASDATE
+        SELECT STATECD, UNITCD, COUNTYCD, PLOT, SUBP, MEASDATE
         FROM clean_subplot_years
     """).pl()
     tree_bounds = _compute_tree_bounds(df, all_subplot_years)

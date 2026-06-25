@@ -713,24 +713,72 @@ def build_cohorts_landis(con) -> pl.DataFrame:
 
 
 # =============================================================================
+# Propagate derived land_use + inventory cycle into curated_cohorts_landis
+# =============================================================================
+
+def attach_land_use_and_cycle(con) -> None:
+    """Add two columns to curated_cohorts_landis (SQL join, no polars rebuild needed):
+      - `land_use`: the DERIVED stand land use (reserved/plantation/managed/natural; see
+        build_tree_trajectories.derive_land_use). It is per-condition there, but we take the
+        per-PLOT dominant (most-frequent) value so it is MEASUREMENT-TIME INDEPENDENT — a stable
+        plot attribute usable as an ecoregion stratifier.
+      - `cycle`: the FIA inventory cycle, per (plot, measdate) from base_subplot_cond.
+    Requires tree_trajectories (land_use) + base_subplot_cond (CYCLE) to be present."""
+    con.execute("""
+    CREATE OR REPLACE TABLE curated_cohorts_landis AS
+    WITH plot_lu AS (
+        SELECT statecd, unitcd, countycd, plot, land_use FROM (
+            SELECT statecd, unitcd, countycd, plot, land_use,
+                   ROW_NUMBER() OVER (PARTITION BY statecd, unitcd, countycd, plot
+                                      ORDER BY COUNT(*) DESC, land_use) AS rn
+            FROM tree_trajectories
+            WHERE land_use IS NOT NULL
+            GROUP BY statecd, unitcd, countycd, plot, land_use
+        ) WHERE rn = 1
+    ),
+    plot_cycle AS (
+        SELECT STATECD AS statecd, UNITCD AS unitcd, COUNTYCD AS countycd, PLOT AS plot,
+               MEASDATE AS measdate, MAX(CYCLE) AS cycle
+        FROM base_subplot_cond
+        GROUP BY STATECD, UNITCD, COUNTYCD, PLOT, MEASDATE
+    )
+    SELECT c.*, lu.land_use, cy.cycle
+    FROM curated_cohorts_landis c
+    LEFT JOIN plot_lu lu
+        ON c.statecd=lu.statecd AND c.unitcd=lu.unitcd AND c.countycd=lu.countycd AND c.plot=lu.plot
+    LEFT JOIN plot_cycle cy
+        ON c.statecd=cy.statecd AND c.unitcd=cy.unitcd AND c.countycd=cy.countycd
+        AND c.plot=cy.plot AND c.measdate=cy.measdate
+    """)
+    con.commit()
+    tot = con.execute("SELECT COUNT(*) FROM curated_cohorts_landis").fetchone()[0]
+    n_lu = con.execute("SELECT COUNT(*) FROM curated_cohorts_landis WHERE land_use IS NOT NULL").fetchone()[0]
+    n_cy = con.execute("SELECT COUNT(*) FROM curated_cohorts_landis WHERE cycle IS NOT NULL").fetchone()[0]
+    print(f"[land_use+cycle] land_use non-null {n_lu:,}/{tot:,}  ·  cycle non-null {n_cy:,}/{tot:,}")
+
+
+# =============================================================================
 # Standalone entry point
 # =============================================================================
 
 if __name__ == "__main__":
     db_path = sys.argv[1] if len(sys.argv) > 1 else "../FIASQLITE2PGSQL/FIADB.duckdb"
+    attach_only = "--attach-only" in sys.argv      # skip the heavy rebuild; only add land_use+cycle
 
     print(f"DB: {db_path}")
     con = duckdb.connect(db_path)
 
-    cohorts = build_cohorts_landis(con)
+    if not attach_only:
+        cohorts = build_cohorts_landis(con)
+        con.register("_landis_view", cohorts)
+        con.execute(
+            "CREATE OR REPLACE TABLE curated_cohorts_landis AS SELECT * FROM _landis_view"
+        )
+        con.unregister("_landis_view")
+        con.commit()
+        print(f"\n[save] curated_cohorts_landis → {cohorts.height:,} rows")
 
-    con.register("_landis_view", cohorts)
-    con.execute(
-        "CREATE OR REPLACE TABLE curated_cohorts_landis AS SELECT * FROM _landis_view"
-    )
-    con.unregister("_landis_view")
-    con.commit()
-    print(f"\n[save] curated_cohorts_landis → {cohorts.height:,} rows")
+    attach_land_use_and_cycle(con)
 
     con.close()
     print("[done]")
