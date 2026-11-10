@@ -2,7 +2,7 @@
 # Bundle what a GPU machine needs for the D70 cross-validation; it needs no database. Usage: bash package_gpu.sh DATA_DIR OUT.tar
 set -euo pipefail
 DATA=$1; OUT=$2; W=$(mktemp -d); mkdir -p "$W/nimiwae70/data"
-cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py "$W/nimiwae70/"
+cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py "$W/nimiwae70/"
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
 cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"
 cat > "$W/nimiwae70/requirements.txt" <<R
@@ -32,6 +32,9 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   PROBE=d86x     extend D86's arms (out/d86_*, finished here, train_state.pt kept) from 48 to D86X_EPOCHS (default 60) epochs: the same setup
 #                  continued exactly (Schedule-Free, past warmup), checkpoint scored, fold-0 gate pulls at that epoch, and a READING at it
 #                  (out/d86_compare_e60.json; D86's verdict stays the epoch-48 rule). Arms: D86X_ARMS (default "alltrees deep wide deepwide").
+#   LAYER=ga       no training (DECISIONS D88): NIMIWAE completions of Georgia's TRAIN + VAL plots for the Forest Explorer layer, from
+#                  out/d86_alltrees/f0_age1/model_e60.pt (LAYER_RUN / LAYER_EPOCH override), into out/layer_ga (lineages.parquet +
+#                  meta.json). Resumable per chunk of plots. Copy out/layer_ga back; the FE table is built locally (nimiwae_fe_layer.py).
 #   XCHECK=d78     no training: rescore out/cv76flow and out/cv74flow (copied here, finished) on THIS bundle's frame, which must be d78, with the
 #                  same checkpoints: how much the new frame alone (l0 table, planted prior) moves the D76 gate-pull check. Tagged d78 (the D76
 #                  verdict's untagged files are never touched), then both runs' gatepull files side by side. Build this bundle from d78.
@@ -50,7 +53,7 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 # Any run: python -I nimiwae70_cv.py --out DIR --summary --data data prints G1 against the lookup baselines (D77)
 # Runs P at a time (P=5), CPU threads shared out, runs spread over GPUs. Finished runs are skipped, so it can be restarted. Copy the out dir back.
 set -uo pipefail
-D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-torch}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
+D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-torch}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
 case "$PROBE" in d86|d86x) D76=1; BK=torch;; esac                     # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
@@ -103,6 +106,17 @@ if [ -n "$XCHECK" ]; then
   [ "$rc" -eq 0 ] || { echo "a gatepull FAILED: see out/cv7*flow/gatepull_e36_d78.log; rerun XCHECK=d78"; exit 1; }
   for r in out/cv76flow out/cv74flow; do python -I nimiwae70_gatepull.py --report "$r" || { echo "the report FAILED"; exit 1; }; done
   echo "done: copy out/cv76flow/gatepull_e36_d78.json and out/cv74flow/gatepull_e36_d78.json back"
+  exit 0
+fi
+if [ -n "$LAYER" ]; then
+  [ "$LAYER" = ga ] || { echo "LAYER must be ga, not $LAYER"; exit 1; }
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'l0' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not a d78 frame: build it from d78"; exit 1; }
+  LR=${LAYER_RUN:-out/d86_alltrees}; LE=${LAYER_EPOCH:-60}
+  [ -f "$LR/f0_age1/model_e$LE.pt" ] || { echo "missing $LR/f0_age1/model_e$LE.pt (the model the layer uses; LAYER_RUN / LAYER_EPOCH to choose another)"; exit 1; }
+  echo "NIMIWAE layer for Georgia (TRAIN + VAL): $LR epoch $LE -> out/layer_ga"
+  python -I nimiwae70_layer.py --data data --run "$LR" --epoch "$LE" --states 13 --splits train,val --out out/layer_ga --device "$D" --threads "$N" \
+    || { echo "the layer FAILED: rerun LAYER=ga (finished chunks are kept)"; exit 1; }
+  echo "done: copy out/layer_ga back"
   exit 0
 fi
 if [ "$PROBE" = d86x ]; then
