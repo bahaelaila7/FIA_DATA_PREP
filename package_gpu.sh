@@ -29,6 +29,9 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   PROBE=d86      capacity round 2 (DECISIONS D86) on fold 0, age on, every fit tree: alltrees (default network, the reference), deep (4 + 4 layers),
 #                  wide (width 128), deepwide (both); Q=flow D74 D76 D85 (sigma_L per direct model), PyTorch, 48 epochs (checkpoints 24 / 36 / 48);
 #                  then fold-0 gate pulls at 48 per arm (tag d86) and the rule (out/d86_compare.json). Build this bundle from d78. Resumable per epoch.
+#   PROBE=d86x     extend D86's arms (out/d86_*, finished here, train_state.pt kept) from 48 to D86X_EPOCHS (default 60) epochs: the same setup
+#                  continued exactly (Schedule-Free, past warmup), checkpoint scored, fold-0 gate pulls at that epoch, and a READING at it
+#                  (out/d86_compare_e60.json; D86's verdict stays the epoch-48 rule). Arms: D86X_ARMS (default "alltrees deep wide deepwide").
 #   XCHECK=d78     no training: rescore out/cv76flow and out/cv74flow (copied here, finished) on THIS bundle's frame, which must be d78, with the
 #                  same checkpoints: how much the new frame alone (l0 table, planted prior) moves the D76 gate-pull check. Tagged d78 (the D76
 #                  verdict's untagged files are never touched), then both runs' gatepull files side by side. Build this bundle from d78.
@@ -49,7 +52,7 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 set -uo pipefail
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-torch}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
-[ "$PROBE" = d86 ] && { D76=1; BK=torch; }                                # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
+case "$PROBE" in d86|d86x) D76=1; BK=torch;; esac                     # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
 [ "$Q" = flow ] && O=${O}flow
@@ -102,6 +105,29 @@ if [ -n "$XCHECK" ]; then
   echo "done: copy out/cv76flow/gatepull_e36_d78.json and out/cv74flow/gatepull_e36_d78.json back"
   exit 0
 fi
+if [ "$PROBE" = d86x ]; then
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'l0' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not a d78 frame: build it from d78"; exit 1; }
+  E=${D86X_EPOCHS:-60}; ARMS=${D86X_ARMS:-alltrees deep wide deepwide}; LINES=()
+  for arm in $ARMS; do
+    case "$arm" in alltrees) f="";; deep) f="--layers 4";; wide) f="--width 128";; deepwide) f="--layers 4 --width 128";; *) echo "unknown arm $arm"; exit 1;; esac
+    [ -f "out/d86_$arm/f0_age1/train_state.pt" ] || { echo "out/d86_$arm/f0_age1/train_state.pt missing: the D86 run must be here with its training state"; exit 1; }
+    LINES+=("$arm $f")
+  done
+  echo "D86 extension to $E epochs on fold 0 (same setup, continued): ${#LINES[@]} arm(s), $P at a time, $G GPU(s)"
+  printf '%s\n' "${LINES[@]}" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
+    'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d86_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts 24,36,48,'"$E"' --extend --device '"$D"' --threads '"$T"' "$@"' \
+    || { echo "an arm FAILED: see out/d86_*/f0_age1/run.log; rerun PROBE=d86x (finished epochs are kept)"; exit 1; }
+  pids=(); i=0
+  for arm in $ARMS; do
+    r=out/d86_$arm; [ -f "$r/gatepull_e${E}_d86.json" ] && continue
+    CUDA_VISIBLE_DEVICES=$(( i % G )) python -I nimiwae70_gatepull.py --data data --run "$r" --epoch "$E" --folds 0 --tag d86 --device "$D" --threads "$T" > "$r/gatepull_e${E}_d86.log" 2>&1 &
+    pids+=($!); i=$(( i + 1 ))
+  done
+  for p in ${pids[@]+"${pids[@]}"}; do wait "$p" || { echo "a gatepull FAILED: see out/d86_*/gatepull_e${E}_d86.log; rerun PROBE=d86x"; exit 1; }; done
+  python -I nimiwae70_cv.py --out out --compare86 --compare-epoch "$E" || { echo "the D86 reading FAILED"; exit 1; }
+  echo "done: copy out/d86_* and out/d86_compare_e$E.json back"
+  exit 0
+fi
 if [ "$PROBE" = d86 ]; then
   python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'l0' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not a d78 frame: build it from d78"; exit 1; }
   echo "D86 capacity round 2 on fold 0: Q=flow D74=1 D76=1 D85=1, every fit tree, 48 epochs; 4 arms, $P at a time, $G GPU(s)"
@@ -120,7 +146,7 @@ if [ "$PROBE" = d86 ]; then
   exit 0
 fi
 if [ -n "$PROBE" ]; then
-  [ "$PROBE" = d82 ] || { echo "PROBE must be d82 or d86, not $PROBE"; exit 1; }
+  [ "$PROBE" = d82 ] || { echo "PROBE must be d82, d86 or d86x, not $PROBE"; exit 1; }
   echo "D82 probe on fold 0: Q=flow D74=1 D76=$D76, 24 epochs; 4 arms, $P at a time, $G GPU(s)"
   printf '%s\n' "base" "deep --layers 4" "wide --width 128" "alltrees --trees 0" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
     'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d82_$0 --fold 0 --age 1 --q flow --d74 1 --d76 '"$D76"' --ckpts 12,24 --device '"$D"' --threads '"$T"' "$@"' \
