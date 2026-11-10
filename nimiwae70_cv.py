@@ -8,7 +8,7 @@ Folds: crc32(plot_key|ncv) % 5, the D54 rule, on TRAIN plots. VAL carried design
 --backend jax (D75): train with nimiwae_jax (JAX / Flax NNX / optax), score with the same PyTorch code; its own --out.
 --q flow (D73): the proposal's non-age dimensions go through a conditional spline flow; give it its own --out, a run directory refuses a different q.
 Schedule-Free AdamW, so the same run can be read at any epoch with no decay schedule tied to its length: epoch 12 of a 36-epoch run is a real 12-epoch model. The curve file answers overtraining directly: bound on fitted trees against bound on monitor trees."""
-import sys, os, json, argparse, time, zlib, glob
+import sys, os, json, argparse, time, zlib, glob, shutil
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, pandas as pd, torch
 import nimiwae56 as M, nimiwae70 as A, nimiwae70_score as S
@@ -45,6 +45,7 @@ def run(a):
         done_ep = torch.load(sp, weights_only=False, map_location='cpu')['epoch'] + 1
         if done_ep >= max(int(x) for x in a.ckpts.split(',')): print('already done', d, f'({done_ep} epochs)'); return
         if os.path.exists(f'{d}/done.json'): os.replace(f'{d}/done.json', f'{d}/done_e{done_ep}.json')
+        if not os.path.exists(f'{d}/train_state_e{done_ep}.pt'): shutil.copy2(sp, f'{d}/train_state_e{done_ep}.pt')   # the state the extension starts from, kept
     if os.path.exists(f'{d}/done.json'): print('already done', d); return
     tr = pd.read_parquet(f'{a.data}/seq.parquet', filters=[('split', '==', 'train')])       # TRAIN rows only: several runs load this at once
     site, planted = pd.read_parquet(f'{a.data}/site_refs.parquet'), pd.read_parquet(f'{a.data}/planted_refs.parquet'); site_old = pd.read_parquet(f'{a.data}/site_refs_d70.parquet')
