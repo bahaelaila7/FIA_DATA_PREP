@@ -113,7 +113,7 @@ if [ "$PROBE" = d86x ]; then
   for arm in $ARMS; do
     case "$arm" in alltrees) f="";; deep) f="--layers 4";; wide) f="--width 128";; deepwide) f="--layers 4 --width 128";; *) echo "unknown arm $arm"; exit 1;; esac
     [ -f "out/d86_$arm/f0_age1/train_state.pt" ] || { echo "out/d86_$arm/f0_age1/train_state.pt missing: the D86 run must be here with its training state"; exit 1; }
-    LINES+=("$arm $f")
+    LINES+=("$arm${f:+ $f}")                                        # no trailing blank: xargs -L would join it with the next line
   done
   echo "D86 extension to $E epochs on fold 0 (same setup, continued): ${#LINES[@]} arm(s), $P at a time, $G GPU(s)"
   printf '%s\n' "${LINES[@]}" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
