@@ -507,7 +507,7 @@ def to_dev(b, device):
     return {k: v.to(device, non_blocking=True) for k, v in b.items()}
 
 def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', opt_name='adamw', on_epoch=None, q='gauss', flow=None, d74=False,
-          state_path=None, d76=False, sapling=False, arch=None, d85=False):
+          state_path=None, d76=False, sapling=False, arch=None, d85=False, extend=False):
     """state_path: after every completed epoch (and its hook) the full training state is saved there; if the file exists, training resumes after its
     epoch. It holds the parameters, the optimizer (and scheduler) state, the batch-order and noise RNG states and the history, plus a fingerprint of the
     setup; a different setup refuses to resume."""
@@ -540,10 +540,19 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
     hist, start = [], 0
     fp = dict(backend='torch', n=n, epochs=epochs, k=k, bs=bs, seed=seed, lr=lr, age=age, q=q, cfg=model.cfg, d74=d74, opt=opt_name, coupling=vocab.get('age_coupling'), miss_eps=vocab.get('miss_eps'), **{x: vocab[x] for x in ('miss_rho', 'age_tail') if x in vocab})   # D85 only when on: older setups keep their fingerprints
     cuda = str(device).startswith('cuda')
+    if extend: assert opt_name == 'sf' and state_path and os.path.exists(state_path), 'extend continues a saved Schedule-Free run (no decay schedule tied to its length)'
     if state_path and os.path.exists(state_path):                                            # resume after the last completed epoch
         ck = torch.load(state_path, weights_only=False, map_location=device)
-        assert ck['fingerprint'] == fp, f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
+        if extend:                                                                           # a longer run of the same setup: only the epoch count may differ
+            fs, fn = dict(ck['fingerprint']), dict(fp); e_old = fs.pop('epochs'); fn.pop('epochs')
+            assert fs == fn, f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
+            assert e_old < epochs and ck['epoch'] + 1 <= epochs, f'extend: the saved run has {e_old} epochs, {ck["epoch"] + 1} done; asked for {epochs}'
+        else:
+            assert ck['fingerprint'] == fp, f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
         model.load_state_dict(ck['model']); opt.load_state_dict(ck['opt'])
+        if extend:                                                                           # the warmup is the only length-dependent part: both are behind us
+            assert opt.t >= opt.warmup, f'extend: step {opt.t} is inside the new warmup ({opt.warmup} steps)'
+            log(f'extended: saved for {e_old} epochs ({ck["epoch"] + 1} done), continuing to {epochs}; Schedule-Free past warmup (step {opt.t} >= {opt.warmup})')
         if sched is not None: sched.load_state_dict(ck['sched'])
         rng.bit_generator.state = ck['np_rng']; torch.set_rng_state(ck['torch_rng'])
         if cuda and ck.get('cuda_rng') is not None: torch.cuda.set_rng_state(ck['cuda_rng'], device)
