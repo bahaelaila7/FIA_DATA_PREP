@@ -556,8 +556,8 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
             assert opt.t >= opt.warmup, f'extend: step {opt.t} is inside the new warmup ({opt.warmup} steps)'
             log(f'{"extended" if e_old < epochs else "extension resumed"}: saved for {e_old} epochs ({ck["epoch"] + 1} done), continuing to {epochs}; Schedule-Free past warmup (step {opt.t} >= {opt.warmup})')
         if sched is not None: sched.load_state_dict(ck['sched'])
-        rng.bit_generator.state = ck['np_rng']; torch.set_rng_state(ck['torch_rng'])
-        if cuda and ck.get('cuda_rng') is not None: torch.cuda.set_rng_state(ck['cuda_rng'], device)
+        rng.bit_generator.state = ck['np_rng']; torch.set_rng_state(ck['torch_rng'].cpu())   # map_location moved every tensor to the device; RNG states must be CPU byte tensors
+        if cuda and ck.get('cuda_rng') is not None: torch.cuda.set_rng_state(ck['cuda_rng'].cpu(), device)
         hist, start = ck['hist'], ck['epoch'] + 1
         log(f'resumed after epoch {start} of {epochs} from {state_path}')
     for ep in range(start, epochs):
