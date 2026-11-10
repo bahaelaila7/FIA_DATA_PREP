@@ -510,7 +510,8 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
           state_path=None, d76=False, sapling=False, arch=None, d85=False, extend=False):
     """state_path: after every completed epoch (and its hook) the full training state is saved there; if the file exists, training resumes after its
     epoch. It holds the parameters, the optimizer (and scheduler) state, the batch-order and noise RNG states and the history, plus a fingerprint of the
-    setup; a different setup refuses to resume."""
+    setup; a different setup refuses to resume. extend (Schedule-Free only): the saved run may have been planned for fewer epochs (D86 am. 1); everything
+    else in the fingerprint must match and the step must be past the new warmup, so the run continues exactly; an interrupted extension resumes the same way."""
     assert set(tr.split.unique()) <= {'train'}, 'validation and test plots never enter fitting'
     torch.manual_seed(seed); torch.set_num_threads(threads); rng = np.random.default_rng(seed)
     B, vocab, _ = build(tr); n = B['v'].shape[0]
@@ -546,13 +547,14 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
         if extend:                                                                           # a longer run of the same setup: only the epoch count may differ
             fs, fn = dict(ck['fingerprint']), dict(fp); e_old = fs.pop('epochs'); fn.pop('epochs')
             assert fs == fn, f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
-            assert e_old < epochs and ck['epoch'] + 1 <= epochs, f'extend: the saved run has {e_old} epochs, {ck["epoch"] + 1} done; asked for {epochs}'
+            assert e_old <= epochs and ck['epoch'] + 1 <= epochs and (e_old < epochs or ck['epoch'] + 1 < epochs), f'extend: the saved run has {e_old} epochs, {ck["epoch"] + 1} done; asked for {epochs}'
+            # e_old < epochs: an extension; e_old == epochs: an interrupted extension (saved with the new count) resumed
         else:
             assert ck['fingerprint'] == fp, f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
         model.load_state_dict(ck['model']); opt.load_state_dict(ck['opt'])
         if extend:                                                                           # the warmup is the only length-dependent part: both are behind us
             assert opt.t >= opt.warmup, f'extend: step {opt.t} is inside the new warmup ({opt.warmup} steps)'
-            log(f'extended: saved for {e_old} epochs ({ck["epoch"] + 1} done), continuing to {epochs}; Schedule-Free past warmup (step {opt.t} >= {opt.warmup})')
+            log(f'{"extended" if e_old < epochs else "extension resumed"}: saved for {e_old} epochs ({ck["epoch"] + 1} done), continuing to {epochs}; Schedule-Free past warmup (step {opt.t} >= {opt.warmup})')
         if sched is not None: sched.load_state_dict(ck['sched'])
         rng.bit_generator.state = ck['np_rng']; torch.set_rng_state(ck['torch_rng'])
         if cuda and ck.get('cuda_rng') is not None: torch.cuda.set_rng_state(ck['cuda_rng'], device)
