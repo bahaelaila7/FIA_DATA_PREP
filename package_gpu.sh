@@ -108,6 +108,8 @@ fi
 if [ "$PROBE" = d86x ]; then
   python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'l0' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not a d78 frame: build it from d78"; exit 1; }
   E=${D86X_EPOCHS:-60}; ARMS=${D86X_ARMS:-alltrees deep wide deepwide}; LINES=()
+  [ "$E" -gt 48 ] 2>/dev/null || { echo "D86X_EPOCHS must be a number above 48 (got $E): epoch 48 is D86's rule"; exit 1; }
+  case " $ARMS " in *" alltrees "*) ;; *) echo "D86X_ARMS must include alltrees (the reference of the reading)"; exit 1;; esac
   for arm in $ARMS; do
     case "$arm" in alltrees) f="";; deep) f="--layers 4";; wide) f="--width 128";; deepwide) f="--layers 4 --width 128";; *) echo "unknown arm $arm"; exit 1;; esac
     [ -f "out/d86_$arm/f0_age1/train_state.pt" ] || { echo "out/d86_$arm/f0_age1/train_state.pt missing: the D86 run must be here with its training state"; exit 1; }
