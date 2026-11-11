@@ -195,7 +195,7 @@ def build(a):
         R['plt_cn'] = R['statecd'].astype(int).astype(str) + '_' + R['unitcd'].astype(int).astype(str) + '_' + R['countycd'].astype(int).astype(str) + '_' + R['plot'].astype(int).astype(str)
         R = R.sort_values(K + ['measdate']).reset_index(drop=True)
         lastrow = R.groupby(K).measdate.transform('max') == R.measdate
-        R['is_terminal'] = lastrow & ~R.terminal_fate.isin(['nimiwae_alive', 'alive_censored', 'alive'])
+        R['is_terminal'] = lastrow                                                                          # every tree's last row, alive ones included (the curated rule: alive = open circle)
         R['ba'] = 0.005454 * R.dia ** 2
         cols = ['plt_cn'] + K + ['measdate', 'invyr', 'cycle', 'age_calc', 'age_q10', 'age_q90', 'age_source'] + CURATED_AGES + \
                ['dia', 'ht', 'ba', 'drybio_g', 'biomass_source', 'pE', 'intro_type', 'is_terminal', 'terminal_fate', 'age_known_bias', 'af_P'] + \
