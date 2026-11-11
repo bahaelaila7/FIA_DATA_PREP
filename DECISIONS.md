@@ -2048,6 +2048,83 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Reading:** the Gaussian lower tail makes "not yet born" cheap (z0 = -3.2 costs 5 nats where such ages essentially never occur). Site trees are dominants, the youngest trees for their size, so other trees' young tail should be lighter still: calibrating on site trees is conservative.
 - **Correction:** the D85 idea of an age lower bound from the height path does not work: an unborn tree has no size, so nothing penalizes "unborn but 45 ft by the decoder"; the only cost is the prior's lower tail.
 
+## D90 — Closed saplings, neighbour fates and one candidate set per tree (user, 2026-11-11: "yes, register it and build it"; recorded before any code)
+**Found in the Georgia viewer (D88), plot 13_1_179_28 tree 4-3.** A 1.0 in loblolly in 1999. It was closed RC8 at the 2006 microplot move, measured 3.2 in. A 2008 fire (DSTRBCD 30, STDAGE 25 to 3) killed all 11 trees on subplot 4, AGENTCD 30 in 2011. No loblolly debuts there afterwards. NIMIWAE completed it to 6-17 in, with P(gone by 2011) 1.5 % (K 2000 on the CPU: about 4 %). Three causes:
+- **D65 deferred, never applied.** D65 am. 14 left am. 1's no-candidate signal and am. 2's sized closure to "the NIMIWAE retrain". No later decision picked them up. The frame carries `s0_dia` / `s0_ht` / `s0_kind`, but the model never reads them (pipeline_audit F10 checks only that they are filled). After a procedural closure every slot is `ignore` (nimiwae56 am. 5).
+  - In the Georgia layer, 3,805 of 11,314 closed saplings (34 %) are completed to 5 in or more.
+- **No neighbour input.** Nothing links a tree's fate to its neighbours' recorded fates. The subplot's fire code reaches the hazard as a covariate, and an emptied subplot is read mostly as cutting: after a closure, burned and emptied slots are 13 % death and 57 % cut.
+- **Too few importance draws, three separate draw sets.** At K 100 the per-slot median, the lineage draws and the age quantiles each came from their own draws. For 25 % of the 149,801 trees with slots after their last record, the median at the final slot lies outside the range of their own draws. For tree 4-3 the 9 draws were 3 distinct paths.
+  - Across three seeds at K 100, the 2022 median moves 6.8-10.3 in. At K 2000 it is 7.3-8.3 in.
+
+**Items.**
+1. **A sized closure is a measurement (D65 am. 2).**
+   - Which slot: the tree's first status-0 event after its last live record, when it is `sized` (DIA, HT).
+   - That slot becomes a measured slot: DIA and HT as recorded, existence true. It is then the tree's last record.
+   - It stays out of the curated live tables (one list per visit, D65 am. 14) and out of every benchmark truth (benchmarks hide `slot_kind = 'real'` records only).
+2. **The graduation cutoff (D65 am. 1, with am. 5's bar).**
+   - Scope: sized closures at a microplot move (`procedural_breaks.is_microplot_move`) under 4 in.
+   - Candidates: `retally_audit.py`'s own rule, imported rather than copied:
+     - same-subplot, same-species subplot debuts (first record of a chain, ≥ 5 in, dead ones unless RC 4);
+     - growth 0-0.6 in/yr from the closure size, and height not more than 5 ft lower for live debuts;
+     - assigned one-to-one per subplot with am. 5's size prior, through visit +k.
+   - Rule: at visit +k (k = 1, 2, 3), a sapling with no link in (move, +k] gets a `cutoff` slot at the design's subplot level (`thr_subp`). P(sampled) is the subplot's forested share, and D76 / D85's miss terms apply as on any cutoff slot.
+   - Stays `ignore`:
+     - a sapling linked at any k' ≤ k (it may live on under the new number);
+     - visit +4 and later (untested);
+     - closures of 4 in or more (above am. 5's 0.05 hidden-graduate bar);
+     - unknown closures and unrecorded saplings (no size).
+3. **One list per visit in stand totals (D65 item 3).** A tree closed or left unrecorded at a microplot move is `old_list` from the move on. `nimiwae56.stand_totals` leaves those slots out; per-tree products keep them.
+4. **Neighbour fates, a new input.**
+   - Opt-in per model (`nbfate` in the vocabulary and config); the D86 checkpoint does not read it.
+   - Population: the subplot's trees alive at the subplot's previous visit (curated live records).
+   - Outcomes, from each tree's record at this visit:
+     - live;
+     - first dead or cut record (closure dead records included; re-records and misrecorded deaths excluded);
+     - a sized closure counts as live;
+     - no record or an unknown closure: not counted.
+   - Channels, 12 per slot. Shares of the counted trees recorded at this visit, separately for trees below and at or above `thr_subp` at the previous visit:
+     - dead by fire (AGENTCD 30);
+     - dead by weather (50);
+     - dead biotic (10, 20, 40);
+     - dead other (60, 70, none);
+     - cut (STATUSCD 3 or AGENTCD 80);
+     - plus log1p(counted trees) for each size group.
+   - Leave-one-out: a tree's own outcome never enters its own slot, as `comp` leaves out its own basal area.
+   - Placement: appended after the existing covariates, so their indices are unchanged.
+5. **Products use one candidate set per tree.**
+   - One `AgeGrid` per batch gives the age quantiles, the slot summaries and the lineage draws from the same weights over (grid age, draw). They agree by construction, and the cost is two grid passes instead of four.
+   - K defaults to 2000, and the batch size scales down with K.
+   - Each tree's effective number of draws is saved (`ess`; `ess_k` over the draws of the rest of z).
+
+**Runs.**
+- **Frame d90:** d80 plus items 1-4 (`nimiwae90_frame.py`, local; data prep, no fitting).
+- **LAYER=ga v2 (now):**
+  - model: D86 `alltrees` epoch 60 (no item 4), with items 1-2 at inference and item 5, K 2000;
+  - output: `out/layer_ga_d90`, then the three Forest Explorer DBs rebuilt from it;
+  - the user checks it; the production model still waits for that check.
+- **PROBE=d90 (CV):**
+  - setup: fold 0, D86's (Q flow, D74 D76 D85, every fit tree, default network, Schedule-Free), 60 epochs, checkpoints 24 / 36 / 48 / 60;
+  - arm `frame`: items 1-2 in training;
+  - arm `nbfate`: items 1-2 plus item 4;
+  - reference: `out/d86_alltrees` (d80 frame).
+
+**Bars (epoch 60, pre-registered).**
+- **`frame` vs `d86_alltrees`, no harm:**
+  - E1, E2 and E3 Brier not worse by more than 0.002;
+  - size MAE ratio ≤ 1.01;
+  - G1 not worse by more than 0.05 yr.
+  - The benchmark trees and truths are the same; only closed saplings' inputs change. The count of held trees whose frame changed is reported.
+- **`nbfate` vs `frame`, primary:**
+  - E2 on fire instances (bench_end instances whose end slot has `dst_s30` ≥ 0.5) improves;
+  - E3 on instances where at least half the counted neighbours were recorded dead or cut improves;
+  - "improves" means the 5th percentile of a paired plot bootstrap (1,000 resamples) of (frame − nbfate) Brier is above 0.
+  - The same no-harm bars as above, against `frame`.
+- **Product checks, verify on the layer:**
+  - at cutoff slots, at most 5 % of (slot, draw) pairs exist at or above `thr_subp` (5 % = the label-noise cap, RHO_MAX);
+  - the per-slot median lies within its draws' range (±5 %) at 99 % or more of imputed slots;
+  - every sized closure's DIA is kept exactly.
+- **Reported, not bars:** tree 4-3's posterior; the fire / cut split of emptied subplots.
+
 **D89 withdrawn (2026-11-11, user: "forget about MAR then"; not run).** P(R | X) is FIA's fixed design rule: nothing in it can be maximised, and it cannot separate imputed small saplings from observed ones (microplot saplings are below the subplot limit too); MAR would drop the true "below the limit" information (D55: basal area 1.29). The `--censor` setting and its verifier checks stay in the code; `PROBE=d89` is not to be run.
 
 ## D89 — The MAR arm again, on today's model: default and deep networks (user, 2026-11-11: "worth running an alltree normal vs deep comparison with MAR"; recorded before any run)
