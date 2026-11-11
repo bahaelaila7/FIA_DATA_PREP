@@ -64,6 +64,11 @@ def main(a):
         return r.merge(ht, on=M.K_ + ['invyr'], how='left') if ht is not None else r
     if a.plots: keys = keys[:a.plots]                                                    # tests only
     chunks = [keys[i:i + a.chunk] for i in range(0, len(keys), a.chunk)]
+    setting = dict(run=os.path.abspath(a.run), fold=a.fold, epoch=a.epoch, states=states, splits=splits, plots=len(keys), first=keys[0], last=keys[-1],
+                   chunk=a.chunk, k=a.k, draws=a.draws, seed=a.seed)
+    sp = f'{a.out}/parts/setting.json'                                                     # finished parts are reused only under the same setting
+    if os.path.exists(sp): assert json.load(open(sp)) == setting, f'{a.out}/parts was written under another setting ({sp}); use another --out or remove it'
+    else: json.dump(setting, open(sp, 'w'), indent=1)
     print(f'{len(keys):,} plots ({", ".join(splits)}) of states {states}: {len(chunks)} chunks of <= {a.chunk}; model {a.run} epoch {a.epoch}; K {a.k}', flush=True)
     for i, ck_keys in enumerate(chunks):
         part = f'{a.out}/parts/part_{i:04d}.parquet'
@@ -74,6 +79,7 @@ def main(a):
     parts = sorted(glob.glob(f'{a.out}/parts/part_*.parquet')); assert len(parts) == len(chunks), f'{len(parts)} parts for {len(chunks)} chunks'
     L = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
     assert L.plot_key.nunique() == len(keys), 'plots missing from the parts'
+    assert not L.duplicated(M.K_ + ['invyr', 'slot']).any(), 'a slot appears twice in the parts'
     L.to_parquet(f'{a.out}/lineages.parquet')
     meta = dict(run=a.run, fold=a.fold, epoch=a.epoch, cfg=ck['cfg'], states=states, splits=splits, plots=len(keys), slots=len(L), draws=a.draws,
                 trees=int(L[M.K_].drop_duplicates().shape[0]), k=a.k, seed=a.seed, grid='product', frame='d78+' if 'l0' in pq.read_schema(f'{a.data}/seq.parquet').names else 'pre-d78',
