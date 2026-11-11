@@ -118,6 +118,34 @@ def reconstruction(m, val, dev='cpu'):
     return o[(o.real > 0) & (o.mD > 0) & o.dia.notna()]
 
 
+CLS = [0, 2, 3, 4, 5, 99]; CLS_LAB = ['<2', '2-3', '3-4', '4-5', '5+']
+
+
+@torch.no_grad()
+def draw_scores(m, val, n_draws=50, K=300, seed=0):
+    """user (D89): are the imputed sizes distributed like the real ones? The size benchmark's withheld records scored on posterior DRAWS
+    (sample_lineages: coherent lineages, the age on its exact grid), not medians. Per record: PIT = share of draws below the truth (ties split),
+    CRPS on log DIA = E|X - y| - E|X - X'| / 2; overall: the share of draws in each DIA class against the truth's share, and the PIT deciles
+    (uniform = indistinguishable). Draws in which the tree does not exist at the slot count as their own class ('none')."""
+    torch.manual_seed(seed); bs = M.bench_sizes(val); B, _, sq = m.build(bs, m.vocab)
+    L = M.sample_lineages(m, B, n_draws=n_draws, K=K)
+    ti, po = sq._tid.to_numpy(), sq._pos.to_numpy(); hid = (sq.hidden.fillna(False) & sq.dia.notna()).to_numpy()
+    X = L['dia'][ti[hid], :, po[hid]]; y = sq.dia.to_numpy(float)[hid]                          # [r, draws], [r]
+    ok = X > 0; lx = np.log(np.where(ok, X, np.nan)); ly = np.log(y)
+    pit = (np.nansum(lx < ly[:, None], 1) + 0.5 * np.nansum(lx == ly[:, None], 1)) / ok.sum(1).clip(min=1)
+    e1 = np.nanmean(np.abs(lx - ly[:, None]), 1)
+    e2 = np.array([np.nanmean(np.abs(r[:, None] - r[None, :])) for r in lx])                    # E|X - X'| per record
+    crps = e1 - 0.5 * e2
+    cls = lambda v: pd.cut(pd.Series(v), CLS, right=False, labels=CLS_LAB).astype(str)
+    share_true = cls(y).value_counts(normalize=True).reindex(CLS_LAB).fillna(0)
+    dv = X[ok]; share_draw = cls(dv).value_counts().reindex(CLS_LAB).fillna(0) / X.size; share_draw['none'] = 1 - ok.mean()
+    dec = np.histogram(pit[ok.any(1)], bins=np.linspace(0, 1, 11))[0] / ok.any(1).sum()
+    rows = sq[hid][M.K_ + ['invyr', 'dia']].assign(pit=pit, crps=crps, n_ok=ok.sum(1))
+    return dict(n=int(hid.sum()), crps=float(np.nanmean(crps)), pit_deciles=[round(float(x), 4) for x in dec],
+                pit_ks=float(np.abs(np.cumsum(dec) - np.linspace(0.1, 1, 10)).max()),
+                share_true={k: round(float(v), 4) for k, v in share_true.items()}, share_draws={k: round(float(v), 4) for k, v in share_draw.items()}), rows
+
+
 def summarise(rows):
     s = dict(n=len(rows), mae=float(rows.abs_err.mean()), bias=float(rows.err.mean()), cover80=float(rows.covered.mean()),
              mae_in=float(rows.err_in.abs().mean()), bias_in=float(rows.err_in.mean()))

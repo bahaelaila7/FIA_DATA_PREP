@@ -35,6 +35,9 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   LAYER=ga       no training (DECISIONS D88): NIMIWAE completions of Georgia's TRAIN + VAL plots for the Forest Explorer layer, from
 #                  out/d86_alltrees/f0_age1/model_e60.pt (LAYER_RUN / LAYER_EPOCH override), into out/layer_ga (lineages.parquet +
 #                  meta.json). Resumable per chunk of plots. Copy out/layer_ga back; the FE table is built locally (nimiwae_fe_layer.py).
+#   PROBE=d89      the MAR arm (DECISIONS D89) on fold 0: alltrees (default network) and deep (4 + 4 layers) with --censor mar, otherwise
+#                  D86's setup (Q=flow D74 D76 D85, every fit tree, PyTorch), 60 epochs (checkpoints 24 / 36 / 48 / 60), into out/d89_{alltrees,deep}.
+#                  The comparison with D86's known-rule arms is scored where the checkpoints are copied back. Resumable per epoch.
 #   XCHECK=d78     no training: rescore out/cv76flow and out/cv74flow (copied here, finished) on THIS bundle's frame, which must be d78, with the
 #                  same checkpoints: how much the new frame alone (l0 table, planted prior) moves the D76 gate-pull check. Tagged d78 (the D76
 #                  verdict's untagged files are never touched), then both runs' gatepull files side by side. Build this bundle from d78.
@@ -55,7 +58,7 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 set -uo pipefail
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-torch}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
-case "$PROBE" in d86|d86x) D76=1; BK=torch;; esac                     # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
+case "$PROBE" in d86|d86x|d89) D76=1; BK=torch;; esac                     # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
 [ "$Q" = flow ] && O=${O}flow
@@ -119,6 +122,15 @@ if [ -n "$LAYER" ]; then
   echo "done: copy out/layer_ga back"
   exit 0
 fi
+if [ "$PROBE" = d89 ]; then
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'l0' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not a d78 frame: build it from d78"; exit 1; }
+  echo "D89 MAR arm on fold 0: Q=flow D74=1 D76=1 D85=1 (miss terms inert under MAR), --censor mar, every fit tree, 60 epochs; 2 arms, $G GPU(s)"
+  printf '%s\n' "alltrees" "deep --layers 4" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
+    'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d89_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --censor mar --trees 0 --ckpts 24,36,48,60 --device '"$D"' --threads '"$T"' "$@"' \
+    || { echo "an arm FAILED: see out/d89_*/f0_age1/run.log; rerun PROBE=d89 (finished epochs are kept)"; exit 1; }
+  echo "done: copy out/d89_alltrees and out/d89_deep back"
+  exit 0
+fi
 if [ "$PROBE" = d86x ]; then
   python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'l0' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not a d78 frame: build it from d78"; exit 1; }
   E=${D86X_EPOCHS:-60}; ARMS=${D86X_ARMS:-alltrees deep wide deepwide}; LINES=()
@@ -162,7 +174,7 @@ if [ "$PROBE" = d86 ]; then
   exit 0
 fi
 if [ -n "$PROBE" ]; then
-  [ "$PROBE" = d82 ] || { echo "PROBE must be d82, d86 or d86x, not $PROBE"; exit 1; }
+  [ "$PROBE" = d82 ] || { echo "PROBE must be d82, d86, d86x or d89, not $PROBE"; exit 1; }
   echo "D82 probe on fold 0: Q=flow D74=1 D76=$D76, 24 epochs; 4 arms, $P at a time, $G GPU(s)"
   printf '%s\n' "base" "deep --layers 4" "wide --width 128" "alltrees --trees 0" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
     'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d82_$0 --fold 0 --age 1 --q flow --d74 1 --d76 '"$D76"' --ckpts 12,24 --device '"$D"' --threads '"$T"' "$@"' \
