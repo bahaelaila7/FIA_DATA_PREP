@@ -59,78 +59,144 @@ def predict_biomass(t, A):
     return out, src
 
 
+TG_DIST_MAX = 4                   # triple-goal size groups: visits before the first / after the last record, 4 = 4 or more
+D_CLS = [0, 5, 10, 15, 999]       # triple-goal age groups: DIA class at the first record
+
+
+def _quantiles(ens, u):
+    """the ensemble's quantile at levels u (ens: 1-d values, any order)"""
+    e = np.sort(ens[np.isfinite(ens)])
+    return np.interp(u, (np.arange(len(e)) + 0.5) / len(e), e) if len(e) else np.full(len(u), np.nan)
+
+
+def _triple_goal(df, stat, draws, groups):
+    """Shen & Louis (1998): within each group the values reproduce the pooled posterior draws' distribution and keep the order of `stat`
+    (here the posterior median): rank r of n -> the ensemble's quantile at (r - 0.5) / n"""
+    out = pd.Series(np.nan, index=df.index)
+    for _, g in df.groupby(groups):
+        u = (g[stat].rank(method='average').to_numpy() - 0.5) / len(g)
+        out[g.index] = _quantiles(g[draws].to_numpy().ravel(), u)
+    return out
+
+
+def rows_median(L):
+    keep = (L.real > 0) | ((L.in_span > 0) & (L.pE >= EXIST) & L.lD.notna())
+    R = L[keep].copy(); rec = R.real > 0
+    R['dia'] = np.where(rec & (R.mD > 0), np.exp(R.lD_obs), np.exp(R.lD)).astype(float); R['ht'] = np.where(rec & (R.mH > 0), np.exp(R.lH_obs), np.exp(R.lH)).astype(float)
+    R['age_calc'] = R.age_q50.astype(float)
+    return R, None
+
+
+def rows_draw(L):
+    """(a) one coherent posterior lineage per tree: draw 0's existence, sizes, birth date and end"""
+    keep = (L.real > 0) | ((L.in_span > 0) & (L.ex_d0 > 0) & (L.dia_d0 > 0))
+    R = L[keep].copy(); rec = R.real > 0
+    R['dia'] = np.where(rec & (R.mD > 0), np.exp(R.lD_obs), R.dia_d0).astype(float); R['ht'] = np.where(rec & (R.mH > 0), np.exp(R.lH_obs), R.ht_d0).astype(float)
+    R['age_calc'] = R.age_d0.astype(float)
+    nv = L.groupby(K).slot.transform('max') + 1
+    t = L.assign(nv=nv).groupby(K).agg(end=('end_d0', 'first'), cause=('cause_d0', 'first'), nv=('nv', 'first')).reset_index()
+    t['nim_fate'] = np.where(t.end < t.nv, np.where(t.cause == 1, 'nimiwae_cut', 'nimiwae_died'), 'nimiwae_alive')
+    return R, t[K + ['nim_fate']]
+
+
+def rows_tg(L, draws):
+    """(b) triple-goal values on the median's rows: sizes at imputed visits by group (kind x wood x visits before the first / after the last
+    record), made monotone within each tree and kept within its own records; heights follow through the draws' height-diameter slope; ages per
+    tree at its first record (wood x planted-model x DIA class), later ages by elapsed time, never younger than breast height at its first row"""
+    R, _ = rows_median(L)
+    f = L[L.first_real].groupby(K).agg(f=('slot', 'first'), d_first=('lD_obs', lambda x: np.exp(x.iloc[0])), a50_f=('age_q50', 'first')).reset_index()
+    l_ = L[L.last_real].groupby(K).agg(l=('slot', 'first'), d_last=('lD_obs', lambda x: np.exp(x.iloc[0]))).reset_index()
+    R = R.merge(f, on=K, how='left').merge(l_, on=K, how='left')
+    imp = R.kind.isin(['nimiwae_pre', 'nimiwae_post'])
+    R['dist'] = np.where(R.kind == 'nimiwae_pre', R.f - R.slot, np.where(R.kind == 'nimiwae_post', R.slot - R.l, 0)).clip(max=TG_DIST_MAX)
+    lcols = [f'_ld{j}' for j in range(draws)]
+    for j in range(draws): R[lcols[j]] = np.log(R[f'dia_d{j}'].where(R[f'dia_d{j}'] > 0))
+    R['tg_ld'] = np.nan
+    R.loc[imp, 'tg_ld'] = _triple_goal(R[imp], 'lD', lcols, ['kind', 'sftwd_hrdwd', 'dist'])
+    pre = R.kind == 'nimiwae_pre'; post = R.kind == 'nimiwae_post'
+    R.loc[pre, 'tg_ld'] = np.minimum(R.loc[pre, 'tg_ld'], np.log(R.loc[pre, 'd_first']))                  # below the first record
+    R.loc[post, 'tg_ld'] = np.maximum(R.loc[post, 'tg_ld'], np.log(R.loc[post, 'd_last']))                # above the last record
+    R['tg_ld'] = R['tg_ld'].clip(lower=np.log(1.0))
+    sp = R[pre].sort_values(K + ['slot'], ascending=[True] * len(K) + [False]); R.loc[sp.index, 'tg_ld'] = sp.groupby(K).tg_ld.cummin()   # earlier never larger
+    so = R[post].sort_values(K + ['slot']); R.loc[so.index, 'tg_ld'] = so.groupby(K).tg_ld.cummax()                                      # later never smaller
+    x = R[imp & (R.dia_d0 > 0) & (R.ht_d0 > 0)]                                                                                          # the draws' HT-DIA slope
+    slope = {w: float(np.polyfit(np.log(g.dia_d0) - g.lD, np.log(g.ht_d0) - g.lH, 1)[0]) if len(g) > 30 else 0.5 for w, g in x.groupby('sftwd_hrdwd')}
+    b = R.sftwd_hrdwd.map(slope).fillna(0.5)
+    R.loc[imp, 'dia'] = np.exp(R.loc[imp, 'tg_ld']); R.loc[imp, 'ht'] = np.exp(R.loc[imp, 'lH'] + b[imp] * (R.loc[imp, 'tg_ld'] - R.loc[imp, 'lD']))
+    # ages: one value per tree at its first record
+    fr = L[L.first_real].copy(); fr['dcls'] = pd.cut(np.exp(fr.lD_obs), D_CLS, right=False, labels=False)
+    acols = [f'age_d{j}' for j in range(draws)]
+    fr['tg_af'] = _triple_goal(fr, 'age_q50', acols, ['sftwd_hrdwd', 'af_P', 'dcls'])
+    R = R.merge(fr[K + ['tg_af']], on=K, how='left')
+    first_row = R.groupby(K).age_q50.transform('min')                                                    # the tree's earliest drawn row (median ages are exact offsets)
+    lo = (R.a50_f - first_row) + R.l0                                                                     # at its first row it must be past breast height
+    R['tg_af'] = np.maximum(R.tg_af, lo.groupby([R[c] for c in K]).transform('max'))
+    R['age_calc'] = R.tg_af + (R.age_q50 - R.a50_f)
+    return R.drop(columns=lcols), None
+
+
 def build(a):
     L = pd.read_parquet(f'{a.layer}/lineages.parquet'); meta = json.load(open(f'{a.layer}/meta.json'))
     assert 'test' not in meta['splits'], 'TEST plots stay out (D88)'
-    states = sorted(L.statecd.unique().tolist())
     con = duckdb.connect(a.truth, read_only=True)
     plots = L[['statecd', 'unitcd', 'countycd', 'plot']].drop_duplicates(); con.register('lp', plots)
     C = con.execute('select t.* from tree_trajectories t join lp using (statecd, unitcd, countycd, plot)').df()   # the layer's plots only (TRAIN + VAL)
     C['measdate'] = pd.to_datetime(C.measdate); L['measdate'] = pd.to_datetime(L.measdate)
-
-    # rows: recorded visits, and slots where the tree exists
     L['kind'] = np.where(L.real > 0, 'real', np.where(L.slot_kind == 'pre', 'nimiwae_pre', np.where(L.slot_kind == 'gap', 'nimiwae_gap', 'nimiwae_post')))
-    keep = (L.real > 0) | ((L.in_span > 0) & (L.pE >= EXIST) & L.lD.notna())
-    R = L[keep].copy()
-    rec = (R.real > 0)
-    R['dia'] = np.where(rec & (R.mD > 0), np.exp(R.lD_obs), np.exp(R.lD))
-    R['ht'] = np.where(rec & (R.mH > 0), np.exp(R.lH_obs), np.exp(R.lH))
-    R['intro_type'] = R.kind; R['age_calc'] = R.age_q50; R['age_source'] = 'nimiwae'
-
-    # fate: a recorded end keeps the curated fate; otherwise the posterior at the last in-span slot
+    ta = C.sort_values(K + ['measdate']).groupby(K)[TREE_ATTR].first().reset_index()
+    L = L.drop(columns=[c for c in ('sftwd_hrdwd',) if c in L]).merge(ta[K + ['sftwd_hrdwd']], on=K, how='left')
+    va = C.sort_values(['statecd', 'unitcd', 'countycd', 'plot', 'measdate']).groupby(['statecd', 'unitcd', 'countycd', 'plot', 'measdate'])[VISIT_ATTR].first().reset_index()
+    ca = C[K + ['measdate'] + CURATED_AGES + ['drybio_g']].rename(columns={'drybio_g': 'drybio_fia'}).drop_duplicates(K + ['measdate'])
     cf = C.sort_values(K + ['measdate']).groupby(K).terminal_fate.last().rename('cur_fate').reset_index()
     last = L[L.in_span > 0].sort_values(K + ['slot']).groupby(K).last().reset_index()[K + ['pE', 'pDie', 'pCut']]
-    pf = last.assign(nim_fate=lambda d: np.select([(d.pDie >= d.pE) & (d.pDie >= d.pCut), (d.pCut >= d.pE) & (d.pCut > d.pDie)], ['nimiwae_died', 'nimiwae_cut'], 'nimiwae_alive'))
-    F = pf[K + ['nim_fate']].merge(cf, on=K, how='left')
-    F['terminal_fate'] = np.where(F.cur_fate.isin(RECORDED_END), F.cur_fate, F.nim_fate)
-    R = R.merge(F[K + ['terminal_fate']], on=K, how='left')
-
-    # attributes: per tree from the curated rows, per visit from the same plot visit, curated age axes by tree visit
-    ta = C.sort_values(K + ['measdate']).groupby(K)[TREE_ATTR].first().reset_index()
-    R = R.drop(columns=[c for c in TREE_ATTR if c in R], errors='ignore').merge(ta, on=K, how='left')
-    va = C.sort_values(['statecd', 'unitcd', 'countycd', 'plot', 'measdate']).groupby(['statecd', 'unitcd', 'countycd', 'plot', 'measdate'])[VISIT_ATTR].first().reset_index()
-    R = R.drop(columns=[c for c in VISIT_ATTR if c in R], errors='ignore').merge(va, on=['statecd', 'unitcd', 'countycd', 'plot', 'measdate'], how='left')
-    ca = C[K + ['measdate'] + CURATED_AGES + ['drybio_g']].rename(columns={'drybio_g': 'drybio_fia'}).drop_duplicates(K + ['measdate'])
-    R = R.drop(columns=[c for c in CURATED_AGES if c in R], errors='ignore').merge(ca, on=K + ['measdate'], how='left')
-
-    # biomass: FIA's at recorded visits, allometry elsewhere (fitted on the layer's recorded trees)
+    pf = last.assign(nim_fate=lambda d: np.select([(d.pDie >= d.pE) & (d.pDie >= d.pCut), (d.pCut >= d.pE) & (d.pCut > d.pDie)], ['nimiwae_died', 'nimiwae_cut'], 'nimiwae_alive'))[K + ['nim_fate']]
     A = allometry(C[C.intro_type == 'real'][['species_symbol', 'sftwd_hrdwd', 'dia', 'ht', 'drybio_g']])
-    fia = R.intro_type.eq('real') & R.drybio_fia.gt(0)
-    R['drybio_g'] = np.where(fia, R.drybio_fia, np.nan); R['biomass_source'] = np.where(fia, 'fia', None)
-    pb, ps = predict_biomass(R[~fia], A); R.loc[~fia, 'drybio_g'] = pb; R.loc[~fia, 'biomass_source'] = ps
-
-    # bookkeeping the charts use
-    R['plt_cn'] = R['statecd'].astype(int).astype(str) + '_' + R['unitcd'].astype(int).astype(str) + '_' + R['countycd'].astype(int).astype(str) + '_' + R['plot'].astype(int).astype(str)
-    R = R.sort_values(K + ['measdate']).reset_index(drop=True)
-    lastrow = R.groupby(K).measdate.transform('max') == R.measdate
-    R['is_terminal'] = lastrow & ~R.terminal_fate.isin(['nimiwae_alive', 'alive_censored', 'alive'])
-    R['ba'] = 0.005454 * R.dia ** 2
-    cols = ['plt_cn'] + K + ['measdate', 'invyr', 'cycle', 'age_calc', 'age_q10', 'age_q90', 'age_source'] + CURATED_AGES + \
-           ['dia', 'ht', 'ba', 'drybio_g', 'biomass_source', 'pE', 'intro_type', 'is_terminal', 'terminal_fate', 'age_known_bias', 'af_P'] + \
-           [c for c in TREE_ATTR if c != 'species_symbol'] + ['species_symbol', 'cut_event_type', 'cut_pct_ba_removed', 'condid', 'subp_has_dstrb', 'split']
-    T = R[cols].copy()
-    T['measdate'] = pd.to_datetime(T.measdate).dt.date                                   # DATE, as in the curated table
-    for c in ('cycle', 'invyr', 'condid', 'spcd', 'spgrpcd', 'major_spgrpcd', 'fortypcd', 'physclcd', 'reservcd'):
-        if c in T: T[c] = pd.to_numeric(T[c], errors='coerce').round().astype('Int64')  # integers stay integers (a missing value must not turn them into floats)
-
-    if os.path.exists(a.out):
-        assert a.force, f'{a.out} exists (--force to replace it)'; os.remove(a.out)
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    o = duckdb.connect(a.out)
-    o.register('T', T); o.execute('create table tree_trajectories as select * from T')
-    o.execute(f"attach '{a.truth}' as tr (read_only true)")
-    o.execute(f"""create table PLOT as select p.* from tr.main.PLOT p join (select distinct statecd, unitcd, countycd, plot from tree_trajectories) k
-                  on p.STATECD = k.statecd and p.UNITCD = k.unitcd and p.COUNTYCD = k.countycd and p.PLOT = k.plot""")
-    o.register('A', A); o.execute('create table allometry as select * from A')
-    info = dict(meta, source='nimiwae', exist_threshold=EXIST, recorded_end=list(RECORDED_END), truth=os.path.basename(a.truth),
-                rows=len(T), trees=int(T[K].drop_duplicates().shape[0]), plots=int(T.plt_cn.nunique()),
-                intro_type=T.intro_type.value_counts().to_dict(), fates=T.drop_duplicates(K).terminal_fate.value_counts().to_dict(),
-                biomass_source=T.biomass_source.value_counts(dropna=False).to_dict())
-    o.execute('create table layer_meta as select ? as json', [json.dumps(info, default=str)]); o.close()
-    print(json.dumps({k: info[k] for k in ('plots', 'trees', 'rows', 'intro_type', 'fates', 'biomass_source')}, indent=1, default=str))
-    return T, A
+    draws = int(meta.get('draws', 0)); reps = a.reps.split(',')
+    assert draws > 0 or not ({'draw', 'tg'} & set(reps)), 'the draw and triple-goal sources need lineage draws (nimiwae70_layer.py --draws)'
+    stem = a.out[:-len('.duckdb')] if a.out.endswith('.duckdb') else a.out
+    for rep in reps:
+        R, fate = {'median': lambda: rows_median(L), 'draw': lambda: rows_draw(L), 'tg': lambda: rows_tg(L, draws)}[rep]()
+        F = (fate if fate is not None else pf).merge(cf, on=K, how='left')
+        F['terminal_fate'] = np.where(F.cur_fate.isin(RECORDED_END), F.cur_fate, F.nim_fate)          # a recorded end keeps the curated fate
+        R = R.drop(columns=[c for c in ('terminal_fate',) if c in R]).merge(F[K + ['terminal_fate']], on=K, how='left')
+        R['intro_type'] = R.kind; R['age_source'] = f'nimiwae_{rep}'
+        R = R.drop(columns=[c for c in TREE_ATTR if c in R], errors='ignore').merge(ta, on=K, how='left')
+        R = R.drop(columns=[c for c in VISIT_ATTR if c in R], errors='ignore').merge(va, on=['statecd', 'unitcd', 'countycd', 'plot', 'measdate'], how='left')
+        R = R.drop(columns=[c for c in CURATED_AGES + ['drybio_fia'] if c in R], errors='ignore').merge(ca, on=K + ['measdate'], how='left')
+        fia = R.intro_type.eq('real') & R.drybio_fia.gt(0)                                                # biomass: FIA's at recorded visits, allometry elsewhere
+        R['drybio_g'] = np.where(fia, R.drybio_fia, np.nan); R['biomass_source'] = np.where(fia, 'fia', None)
+        pb, ps = predict_biomass(R[~fia], A); R.loc[~fia, 'drybio_g'] = pb; R.loc[~fia, 'biomass_source'] = ps
+        R['plt_cn'] = R['statecd'].astype(int).astype(str) + '_' + R['unitcd'].astype(int).astype(str) + '_' + R['countycd'].astype(int).astype(str) + '_' + R['plot'].astype(int).astype(str)
+        R = R.sort_values(K + ['measdate']).reset_index(drop=True)
+        lastrow = R.groupby(K).measdate.transform('max') == R.measdate
+        R['is_terminal'] = lastrow & ~R.terminal_fate.isin(['nimiwae_alive', 'alive_censored', 'alive'])
+        R['ba'] = 0.005454 * R.dia ** 2
+        cols = ['plt_cn'] + K + ['measdate', 'invyr', 'cycle', 'age_calc', 'age_q10', 'age_q90', 'age_source'] + CURATED_AGES + \
+               ['dia', 'ht', 'ba', 'drybio_g', 'biomass_source', 'pE', 'intro_type', 'is_terminal', 'terminal_fate', 'age_known_bias', 'af_P'] + \
+               [c for c in TREE_ATTR if c != 'species_symbol'] + ['species_symbol', 'cut_event_type', 'cut_pct_ba_removed', 'condid', 'subp_has_dstrb', 'split']
+        T = R[cols].copy()
+        T['measdate'] = pd.to_datetime(T.measdate).dt.date                                               # DATE, as in the curated table
+        for c in ('cycle', 'invyr', 'condid', 'spcd', 'spgrpcd', 'major_spgrpcd', 'fortypcd', 'physclcd', 'reservcd'):
+            if c in T: T[c] = pd.to_numeric(T[c], errors='coerce').round().astype('Int64')              # integers stay integers
+        out = a.out if rep == 'median' else f'{stem}_{rep}.duckdb'
+        if os.path.exists(out):
+            assert a.force, f'{out} exists (--force to replace it)'; os.remove(out)
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        o = duckdb.connect(out)
+        o.register('T', T); o.execute('create table tree_trajectories as select * from T')
+        o.execute(f"attach '{a.truth}' as tr (read_only true)")
+        o.execute(f"""create table PLOT as select p.* from tr.main.PLOT p join (select distinct statecd, unitcd, countycd, plot from tree_trajectories) k
+                      on p.STATECD = k.statecd and p.UNITCD = k.unitcd and p.COUNTYCD = k.countycd and p.PLOT = k.plot""")
+        o.register('A', A); o.execute('create table allometry as select * from A')
+        info = dict(meta, source=f'nimiwae_{rep}', representation=rep, exist_threshold=EXIST, recorded_end=list(RECORDED_END), truth=os.path.basename(a.truth),
+                    rows=len(T), trees=int(T[K].drop_duplicates().shape[0]), plots=int(T.plt_cn.nunique()),
+                    intro_type=T.intro_type.value_counts().to_dict(), fates=T.drop_duplicates(K).terminal_fate.value_counts().to_dict(),
+                    biomass_source=T.biomass_source.value_counts(dropna=False).to_dict())
+        o.execute('create table layer_meta as select ? as json', [json.dumps(info, default=str)]); o.close()
+        print(rep, '->', out, json.dumps({k: info[k] for k in ('plots', 'trees', 'rows', 'intro_type', 'fates')}, default=str))
 
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('--layer', required=True); ap.add_argument('--truth', required=True); ap.add_argument('--out', required=True)
+    ap.add_argument('--reps', default='median,draw,tg', help='median (posterior median), draw (one coherent posterior lineage), tg (triple-goal); D88 am. 1')
     ap.add_argument('--force', action='store_true'); build(ap.parse_args())
