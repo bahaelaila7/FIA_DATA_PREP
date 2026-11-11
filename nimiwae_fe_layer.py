@@ -22,6 +22,7 @@ K = ['statecd', 'unitcd', 'countycd', 'plot', 'subp', 'tree']
 RECORDED_END = ('silvicultural_death', 'dead_disturbance', 'dead_natural', 'diverted_landuse', 'harvest_explicit', 'harvest_inferred')
 EXIST = 0.5                       # a slot is drawn where P(exists) >= this
 ALLO_MIN = 50                     # records a species needs for its own allometry
+ANCHOR_MIN, ANCHOR_MAX = 0.25, 4.0  # the FIA / allometry ratio that anchors a tree's imputed biomass to its own record, clipped
 TREE_ATTR = ['species_symbol', 'spcd', 'spcd_changed', 'spgrpcd', 'major_spgrpcd', 'sftwd_hrdwd', 'epa_l3', 'epa_l4', 'ecosubcd', 'owngrpcd',
              'fortypcd', 'physclcd', 'reservcd', 'land_use', 'land_use_4way', 'is_planted']
 VISIT_ATTR = ['cycle', 'cut_event_type', 'cut_pct_ba_removed', 'condid', 'subp_has_dstrb', 'invyr']
@@ -128,6 +129,12 @@ def rows_tg(L, draws):
     slope = {w: float(np.polyfit(np.log(g.dia_d0) - g.lD, np.log(g.ht_d0) - g.lH, 1)[0]) if len(g) > 30 else 0.5 for w, g in x.groupby('wood')}
     b = R.wood.map(slope).fillna(0.5)
     R.loc[imp, 'dia'] = np.exp(R.loc[imp, 'tg_ld']); R.loc[imp, 'ht'] = np.exp(R.loc[imp, 'lH'] + b[imp] * (R.loc[imp, 'tg_ld'] - R.loc[imp, 'lD']))
+    hobs = np.exp(L.lH_obs.where(L.mH > 0))                                                              # heights: monotone within the tree and its recorded heights
+    hb = L[L.first_real].assign(h_first=hobs)[K + ['h_first']].merge(L[L.last_real].assign(h_last=hobs)[K + ['h_last']], on=K)
+    R = R.merge(hb, on=K, how='left'); pre = R.kind == 'nimiwae_pre'; post = R.kind == 'nimiwae_post'   # masks of the merged frame
+    R.loc[pre, 'ht'] = np.fmin(R.loc[pre, 'ht'], R.loc[pre, 'h_first']); R.loc[post, 'ht'] = np.fmax(R.loc[post, 'ht'], R.loc[post, 'h_last'])
+    sp = R[pre].sort_values(K + ['slot'], ascending=[True] * len(K) + [False]); R.loc[sp.index, 'ht'] = sp.groupby(K).ht.cummin()
+    so = R[post].sort_values(K + ['slot']); R.loc[so.index, 'ht'] = so.groupby(K).ht.cummax()
     # ages: one value per tree at its first record
     fr = L[L.first_real].copy(); fr['wood'] = fr.sftwd_hrdwd.fillna('U')
     fr['dcls'] = pd.cut(np.exp(np.where(fr.mD > 0, fr.lD_obs, fr.lD)), D_CLS, right=False, labels=False)  # the first record's DIA, else its median
@@ -169,9 +176,15 @@ def build(a):
         R = R.drop(columns=[c for c in TREE_ATTR if c in R], errors='ignore').merge(ta, on=K, how='left')
         R = R.drop(columns=[c for c in VISIT_ATTR if c in R], errors='ignore').merge(va, on=['statecd', 'unitcd', 'countycd', 'plot', 'measdate'], how='left')
         R = R.drop(columns=[c for c in CURATED_AGES + ['drybio_fia'] if c in R], errors='ignore').merge(ca, on=K + ['measdate'], how='left')
-        fia = R.intro_type.eq('real') & R.drybio_fia.gt(0)                                                # biomass: FIA's at recorded visits, allometry elsewhere
-        R['drybio_g'] = np.where(fia, R.drybio_fia, np.nan); R['biomass_source'] = np.where(fia, 'fia', None)
-        pb, ps = predict_biomass(R[~fia], A); R.loc[~fia, 'drybio_g'] = pb; R.loc[~fia, 'biomass_source'] = ps
+        # biomass: FIA's at recorded visits; elsewhere the species allometry anchored to the tree's own record (the FIA / allometry ratio at the
+        # bounding record: the first for visits before it, the previous one after it), so the curve joins the records instead of jumping at them
+        R = R.sort_values(K + ['measdate']).reset_index(drop=True)
+        fia = R.intro_type.eq('real') & R.drybio_fia.gt(0)
+        allo, asrc = predict_biomass(R, A)
+        ratio = (R.drybio_fia / allo).where(fia); gk = [R[c] for c in K]
+        rr = ratio.groupby(gk).ffill(); rr = rr.fillna(ratio.groupby(gk).bfill()).clip(ANCHOR_MIN, ANCHOR_MAX).fillna(1.0)
+        R['drybio_g'] = np.where(fia, R.drybio_fia, allo * rr)
+        R['biomass_source'] = np.where(fia, 'fia', np.where(ratio.groupby(gk).transform('count') > 0, asrc + '_anchored', asrc))
         R['plt_cn'] = R['statecd'].astype(int).astype(str) + '_' + R['unitcd'].astype(int).astype(str) + '_' + R['countycd'].astype(int).astype(str) + '_' + R['plot'].astype(int).astype(str)
         R = R.sort_values(K + ['measdate']).reset_index(drop=True)
         lastrow = R.groupby(K).measdate.transform('max') == R.measdate
