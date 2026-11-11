@@ -174,6 +174,7 @@ def build(a):
         F['terminal_fate'] = np.where(F.cur_fate.isin(RECORDED_END), F.cur_fate, F.nim_fate)          # a recorded end keeps the curated fate
         R = R.drop(columns=[c for c in ('terminal_fate',) if c in R]).merge(F[K + ['terminal_fate']], on=K, how='left')
         R['intro_type'] = R.kind; R['age_source'] = f'nimiwae_{rep}'
+        if 'd90_meas' in R: R.loc[R.d90_meas.fillna(False).astype(bool) & R.kind.eq('real'), 'intro_type'] = 'closure_record'   # D90: a sized closure, measured (not a curated live row)
         R = R.drop(columns=[c for c in TREE_ATTR if c in R], errors='ignore').merge(ta, on=K, how='left')
         R = R.drop(columns=[c for c in VISIT_ATTR if c in R], errors='ignore').merge(va, on=['statecd', 'unitcd', 'countycd', 'plot', 'measdate'], how='left')
         R = R.drop(columns=[c for c in CURATED_AGES + ['drybio_fia'] if c in R], errors='ignore').merge(ca, on=K + ['measdate'], how='left')
@@ -187,7 +188,7 @@ def build(a):
         R['drybio_g'] = np.where(fia, R.drybio_fia, allo * rr)
         # monotone against the tree's own records, as the sizes (the ratio clip can leave an imputed visit just above its record)
         rb = R.drybio_g.where(fia); fb = rb.groupby(gk).transform('first'); lb = rb.groupby(gk).transform('last')
-        pre_b, post_b = R.intro_type.eq('nimiwae_pre'), R.intro_type.eq('nimiwae_post')
+        pre_b, post_b = R.intro_type.eq('nimiwae_pre'), R.intro_type.isin(['nimiwae_post', 'closure_record'])   # D90: a closure comes after the last FIA record
         R.loc[pre_b, 'drybio_g'] = np.fmin(R.loc[pre_b, 'drybio_g'], fb[pre_b]); R.loc[post_b, 'drybio_g'] = np.fmax(R.loc[post_b, 'drybio_g'], lb[post_b])
         sp = R[pre_b].iloc[::-1]; R.loc[sp.index, 'drybio_g'] = sp.groupby([sp[c] for c in K]).drybio_g.cummin()
         so = R[post_b]; R.loc[so.index, 'drybio_g'] = so.groupby([so[c] for c in K]).drybio_g.cummax()

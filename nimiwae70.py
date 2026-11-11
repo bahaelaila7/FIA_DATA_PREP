@@ -59,10 +59,10 @@ def e1_mask(seq):
     mv = seq.move_invyr.to_numpy(float); iy = seq.invyr.to_numpy(float)
     return pd.Series((iy < mv) & (deb >= mv), index=seq.index)
 
-def build(seq, vocab=None):
+def build(seq, vocab=None, frame=None):
     seq = seq.copy()
     seq['drop_false'] = (seq.drop_false.fillna(False).astype(bool) if 'drop_false' in seq else False) | e1_mask(seq)
-    B, vocab, sq = M.build(seq, vocab)
+    B, vocab, sq = M.build(seq, vocab, frame=frame)                                            # D90: frame rules (training only; then vocab['frame'])
     if '_soil' not in vocab: vocab['_soil'] = soil_vocab(seq)
     st = sq.drop_duplicates('_tid').sort_values('_tid')
     B['soil'] = torch.tensor(np.stack([np.nan_to_num((st[c].to_numpy(float) - vocab['_soil'][c][0]) / vocab['_soil'][c][1], nan=0.0) for c in SOIL_COLS], 1), dtype=torch.float32)
@@ -290,9 +290,9 @@ class Static70(M.Static):
 
 class NIMIWAE70(M.NIMIWAE56):
     build = staticmethod(lambda seq, vocab: build(seq, vocab))                             # predictions and stand totals use the joint build
-    def __init__(s, nsp, nl3, nmaj, nfty, nspc, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known'):
+    def __init__(s, nsp, nl3, nmaj, nfty, nspc, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', nbfate=False):
         ar = {**ARCH_DEFAULT, **(arch or {})}                                                  # D82: width d and transformer depth
-        super().__init__(nsp, nl3, nmaj, nfty, nspc, censor=censor, growth='flex', noise=False, prior_ctx=False, d_model=ar['d'], layers=ar['layers'])
+        super().__init__(nsp, nl3, nmaj, nfty, nspc, censor=censor, growth='flex', noise=False, prior_ctx=False, d_model=ar['d'], layers=ar['layers'], nbfate=nbfate)
         assert q in ('gauss', 'flow') and height in ('gauss', 't')
         s.age, s.qfam, s.height = age, q, height
         if height == 't': s.lsHc = nn.Parameter(torch.full((2,), -2.0))                       # D74: log scale per height method (1 / null, 2-3)
@@ -437,6 +437,35 @@ def lineage_draws_grid(model, b, K=100, n_draws=10, G=PRODUCT_GRID['G'], zmax=PR
         z = torch.zeros(n_draws, n, DZ, device=idx.device); z[..., 0] = ag.g[gi_d].T            # only z0 enters ages()
         return dict(Dp=D[k_d, nidx], Hp=H[k_d, nidx], e=e_, f=f_, born=born, age=model.ages(z, b).permute(1, 0, 2), g=ag.g[gi_d])
 
+@torch.no_grad()
+def products_batch(model, b, K=2000, n_draws=9, G=PRODUCT_GRID['G'], zmax=PRODUCT_GRID['zmax'], qs=(0.1, 0.5, 0.9)):
+    """D90 item 5: one batch's products from ONE draw set (one AgeGrid, one set of weights P(g, k | x)): posterior_grid's summaries (for
+    nimiwae56.impute_from), lineage_draws_grid's coherent draws (for nimiwae56.lineages_from) and age_posterior's quantiles, so the per-slot
+    median, the draws and the ages cannot disagree beyond the posterior itself. Two passes over the grid instead of four.
+    Returns (post, draws, ages [len(qs), n, T] at the age quantiles, ess over (g, k), ess_k over the draws of the rest of z) [n]."""
+    with AgeGrid(model, b, K, G, zmax) as ag:
+        L = ag.log_weights(); Gn, Kk, n = L.shape; T = T_MAX; dev = L.device
+        P = torch.softmax(L.reshape(Gn * Kk, n), 0)                                              # [(g, k), n]
+        ess = 1.0 / (P ** 2).sum(0); ess_k = 1.0 / (P.reshape(Gn, Kk, n).sum(0) ** 2).sum(0)
+        idx = torch.multinomial(P.T + 1e-30, n_draws, replacement=True)                           # the draws over (g, k), as lineage_draws_grid
+        gi_d, k_d = idx // Kk, idx % Kk; nidx = torch.arange(n, device=dev)[:, None].expand(-1, n_draws)
+        e_ = torch.full((n, n_draws), -1, dtype=torch.long, device=dev); f_ = e_.clone(); born = torch.zeros(n, n_draws, T, dtype=torch.bool, device=dev)
+        P = P.reshape(Gn, Kk, n); am = M.alive_mask(b['v']); W = WaP1 = 0.0
+        for gi in range(Gn):                                                                     # posterior_grid's accumulation; the draws at their grid ages
+            o = ag.joint(gi); lp = torch.exp(o['lpost']); post = lp * P[gi][..., None, None]
+            W = W + post; WaP1 = WaP1 + (post.sum(-1)[..., None] * am).sum(2) * o['p1']
+            sel = gi_d == gi
+            if bool(sel.any()):
+                pd_ = lp[k_d, nidx][sel]; pick = torch.multinomial(pd_.reshape(pd_.shape[0], -1) + 1e-30, 1)[:, 0]
+                e_[sel], f_[sel] = pick // 2, pick % 2; born[sel] = o['born'][k_d, nidx][sel]
+        D, H = o['D'], o['H']                                                                    # sizes depend on k only
+        z = torch.zeros(n_draws, n, DZ, device=dev); z[..., 0] = ag.g[gi_d].T
+        draws = dict(Dp=D[k_d, nidx], Hp=H[k_d, nidx], e=e_, f=f_, born=born, age=model.ages(z, b).permute(1, 0, 2), g=ag.g[gi_d])
+        pg = torch.softmax(torch.logsumexp(L, 1).T, 1)                                            # age_posterior's [n, G], from the same L
+        zq = z_quantiles(ag.g.cpu(), pg.cpu(), list(qs)); zz = torch.zeros(len(qs), n, DZ, device=dev); zz[..., 0] = zq.to(dev)
+        ages = model.ages(zz, b)
+        return dict(W=W, WaP1=WaP1, D=D, H=H, lsdisc=o['lsdisc']), draws, ages, ess, ess_k
+
 def z_quantiles(g, p, q):
     """quantiles [len(q), n] of a grid posterior, each node holding its cell; piecewise linear in the cumulative probability"""
     step = g[1] - g[0]; edges = torch.cat([g[:1] - step / 2, g + step / 2]); cdf = torch.cat([torch.zeros_like(p[:, :1]), p.cumsum(1)], 1).contiguous()
@@ -450,7 +479,8 @@ def arch_of(arch):
     return None if ar == ARCH_DEFAULT else ar
 
 def make_model(vocab, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known'):
-    m = NIMIWAE70(len(vocab['spgrpcd']), len(vocab['epa_l3']), len(vocab['major_spgrpcd']), len(vocab['fortypcd']) + 1, len(vocab['spcd']), age=age, q=q, flow=flow, height=height, arch=arch, censor=censor)
+    m = NIMIWAE70(len(vocab['spgrpcd']), len(vocab['epa_l3']), len(vocab['major_spgrpcd']), len(vocab['fortypcd']) + 1, len(vocab['spcd']), age=age, q=q, flow=flow, height=height, arch=arch, censor=censor,
+                  nbfate=M.frame_rules(vocab)[1])                                                   # D90: the vocabulary decides (older ones: off)
     m.vocab = vocab; m.cfg = dict(censor=censor, growth='flex', noise=False, prior_ctx=False, age=age, q=q, height=height, **({'flow': {**FLOW_DEFAULT, **(flow or {})}} if q == 'flow' else {}),
                                   **({'arch': arch_of(arch)} if arch_of(arch) else {})); return m
 
@@ -507,14 +537,14 @@ def to_dev(b, device):
     return {k: v.to(device, non_blocking=True) for k, v in b.items()}
 
 def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', opt_name='adamw', on_epoch=None, q='gauss', flow=None, d74=False,
-          state_path=None, d76=False, sapling=False, arch=None, d85=False, extend=False, censor='known'):
+          state_path=None, d76=False, sapling=False, arch=None, d85=False, extend=False, censor='known', frame=None):
     """state_path: after every completed epoch (and its hook) the full training state is saved there; if the file exists, training resumes after its
     epoch. It holds the parameters, the optimizer (and scheduler) state, the batch-order and noise RNG states and the history, plus a fingerprint of the
     setup; a different setup refuses to resume. extend (Schedule-Free only): the saved run may have been planned for fewer epochs (D86 am. 1); everything
     else in the fingerprint must match and the step must be past the new warmup, so the run continues exactly; an interrupted extension resumes the same way."""
     assert set(tr.split.unique()) <= {'train'}, 'validation and test plots never enter fitting'
     torch.manual_seed(seed); torch.set_num_threads(threads); rng = np.random.default_rng(seed)
-    B, vocab, _ = build(tr); n = B['v'].shape[0]
+    B, vocab, _ = build(tr, frame=frame); n = B['v'].shape[0]                                   # D90: frame rules recorded in vocab['frame']
     if d74: assert 'htcd' in tr, 'D74 needs HTCD in the fitting rows'                         # both arms: the height model (G6, G8 compare like with like)
     if d74 and age:                                                                          # age on: anchors and the coupling, calibrated once on every fit tree, before any subsample
         assert 'anc_agedia' in tr, 'D74 age on needs anchors in the fitting rows'
@@ -540,7 +570,7 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
         sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=epochs * nb_ep, pct_start=0.05, anneal_strategy='cos')
     log(f'train trees {n:,}; slots {int(B["v"].sum()):,}; prior on {int(B["af_has"].sum()):,} trees; K {k} (DReG); age {age}; q {q}{" " + json.dumps(model.cfg["flow"]) if q == "flow" else ""}; device {device}; optimizer {opt_name}')
     hist, start = [], 0
-    fp = dict(backend='torch', n=n, epochs=epochs, k=k, bs=bs, seed=seed, lr=lr, age=age, q=q, cfg=model.cfg, d74=d74, opt=opt_name, coupling=vocab.get('age_coupling'), miss_eps=vocab.get('miss_eps'), **{x: vocab[x] for x in ('miss_rho', 'age_tail') if x in vocab})   # D85 only when on: older setups keep their fingerprints
+    fp = dict(backend='torch', n=n, epochs=epochs, k=k, bs=bs, seed=seed, lr=lr, age=age, q=q, cfg=model.cfg, d74=d74, opt=opt_name, coupling=vocab.get('age_coupling'), miss_eps=vocab.get('miss_eps'), **{x: vocab[x] for x in ('miss_rho', 'age_tail', 'frame') if x in vocab})   # D85 / D90 only when on: older setups keep their fingerprints
     cuda = str(device).startswith('cuda')
     if extend: assert opt_name == 'sf' and state_path and os.path.exists(state_path), 'extend continues a saved Schedule-Free run (no decay schedule tied to its length)'
     if state_path and os.path.exists(state_path):                                            # resume after the last completed epoch

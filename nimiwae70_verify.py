@@ -399,6 +399,22 @@ with torch.no_grad():
     ma, mb = mm23.joint(B23a, 4, z=z23, lqz=lq23)['lw'], mm23.joint(B23b, 4, z=z23, lqz=lq23)['lw']
 check('D89: MAR weights ignore the tally limit; the known rule\'s depend on it; same weights differ only by the rule', torch.equal(ma, mb) and not torch.equal(ka, kb) and not torch.equal(ka, ma),
       f'known |d| {float((ka - kb).abs().max()):.2f}')
+# 24. D90: the neighbour-fate input widens the model only when the vocabulary asks for it; the default model and config are unchanged
+v24 = dict(spgrpcd=[0, 1, 2], epa_l3=[0, 1, 2], major_spgrpcd=[0, 1, 2], fortypcd=[0, 1], spcd=[0, 1, 2])
+m24 = A.make_model(v24); m24n = A.make_model({**v24, 'frame': {'nbfate': True}}); r24 = A.model_from_cfg({**v24, 'frame': {'nbfate': True}}, m24n.cfg)
+check('D90: nbfate widens every covariate input by NNF, recorded in the vocabulary only; the default model is unchanged',
+      m24.ncov == M.NCOV and m24.din.in_features == M.NCOV and m24n.ncov == M.NCOV + M.NNF and m24n.din.in_features == M.NCOV + M.NNF
+      and m24n.qin.in_features == m24.qin.in_features + M.NNF and r24.ncov == m24n.ncov and m24.cfg == m24n.cfg, f'NCOV {M.NCOV}, NNF {M.NNF}')
+# 25. D90: the products come from one draw set: every lineage draw's size path is one of the draws behind the summaries
+torch.manual_seed(5); B25 = batch()
+with torch.no_grad():
+    post25, dr25, ages25, ess25, essk25 = A.products_batch(m, B25, K=16, n_draws=7, G=9, zmax=3.0)
+Dn = post25['D'].permute(1, 0, 2)                                                      # [n, K, T]
+hit = (dr25['Dp'][:, :, None, :] == Dn[:, None, :, :]).all(-1).any(-1)                  # [n, draws]
+check('D90: products_batch: every lineage draw is a row of the summaries\' draw set; ess within [1, K x G], ess_k within [1, K]',
+      bool(hit.all()) and bool(((ess25 >= 1 - 1e-4) & (ess25 <= 16 * 9 + 1e-4)).all()) and bool(((essk25 >= 1 - 1e-4) & (essk25 <= 16 + 1e-4)).all())
+      and tuple(ages25.shape) == (3, B25['v'].shape[0], M.T_MAX) and bool((ages25[0] <= ages25[1] + 1e-5).all() and (ages25[1] <= ages25[2] + 1e-5).all()),
+      f'{int(hit.sum())} of {hit.numel()} draws matched; ess_k {essk25.min():.1f}-{essk25.max():.1f}')
 # 14. on the real frame: the prior comes from the first visible live record, a hidden record never feeds it, and age steps match the dates
 if len(sys.argv) > 1:
     sq0 = pd.read_parquet(f'{sys.argv[1]}/seq.parquet'); pk = sq0[sq0.split == 'val'].plot_key.drop_duplicates().sample(100, random_state=1); f_ = sq0[sq0.plot_key.isin(pk)].copy()
@@ -424,6 +440,32 @@ if len(sys.argv) > 1:
         check('frame: l0 is the frame\'s per-tree l0 (D78)', bool(np.allclose(got_l0.to_numpy(), want_l0.loc[got_l0.index].to_numpy(), atol=1e-5)), f'values {sorted(set(np.round(Bf["l0"].numpy(), 2).tolist()))[:8]}')
     else:
         check('frame: l0 is 2 for softwoods and 5 for hardwoods', set(Bf['l0'].unique().tolist()) <= {2.0, 5.0} and bool((Bf['l0'] == 2.0).any()))
+    if 'd90_cut' in sq0:                                                                 # D90 frames: the closure / cutoff rule and the neighbour fates
+        pk9 = sq0[sq0.d90_cut | sq0.d90_meas].plot_key.drop_duplicates().sample(60, random_state=2).tolist() + [k for k in ('13_1_179_28',) if k in set(sq0.plot_key)]
+        f9 = sq0[sq0.plot_key.isin(pk9)].copy(); v9 = A.build(f9)[1]
+        B0, _, s0 = A.build(f9, v9); B1, _, s1 = A.build(f9, {**v9, 'frame': {'d90': True}}); ti, po = s1._tid.to_numpy(), s1._pos.to_numpy()
+        me = s1.d90_meas.fillna(False).to_numpy(bool); cu = s1.d90_cut.fillna(False).to_numpy(bool) & (B1['sampled'].numpy()[ti, po] > 0)
+        check('D90: a sized closure is a measured slot with its recorded DIA (and HT where recorded)', int(me.sum()) > 0 and bool((B1['real'].numpy()[ti[me], po[me]] == 1).all())
+              and bool(np.allclose(B1['lD'].numpy()[ti[me], po[me]], np.log(np.clip(s1.s0_dia.to_numpy(np.float64)[me], 0.05, None)), atol=1e-5)) and bool((B1['mD'].numpy()[ti[me], po[me]] == 1).all())
+              and bool((B1['l'].numpy()[ti[me]] >= po[me]).all()), f'{int(me.sum())} closure slots')
+        lim = np.log(s1.thr_subp.to_numpy(np.float64)[cu] - M.HALF_UNIT)
+        check('D90: a sampled cutoff slot is a cutoff at the subplot limit, sampled with the subplot\'s forested share', int(cu.sum()) > 0
+              and bool((B1['mode'].numpy()[ti[cu], po[cu]] == M.MODE['cutoff']).all()) and bool(np.allclose(B1['llim'].numpy()[ti[cu], po[cu]], lim, atol=1e-5))
+              and bool(np.allclose(B1['psamp'].numpy()[ti[cu], po[cu]], np.clip(s1.forest_subpcond_prop.fillna(0).to_numpy(np.float64)[cu], 0, 1), atol=1e-6)), f'{int(cu.sum())} cutoff slots')
+        trees9 = np.unique(ti[me | s1.d90_cut.fillna(False).to_numpy(bool)]); other = np.setdiff1d(np.arange(B1['v'].shape[0]), trees9)
+        diff9 = [k for k in B0 if B0[k].shape[:1] == B1[k].shape[:1] and not torch.equal(B0[k][other], B1[k][other])]
+        check('D90: the rule changes only closed trees (every other tree builds identically)', diff9 == [] and bool((B0['mode'][trees9] != B1['mode'][trees9]).any()), f'{len(trees9)} closed trees; differing keys elsewhere: {diff9}')
+        Bn, _, sn = A.build(f9, {**v9, 'frame': {'nbfate': True}}); ch = Bn['cov'][..., M.NCOV:].numpy(); ti, po = sn._tid.to_numpy(), sn._pos.to_numpy()
+        want = np.stack(M.nf_channels(sn), 1)
+        sh_ = ch[..., :2 * len(M.NF_GROUPS)]
+        check('D90: neighbour channels = shares of counted neighbours and log1p(count) / 3; shares in [0, 1], each size group sums to at most 1',
+              Bn['cov'].shape[-1] == M.NCOV + M.NNF and bool(np.allclose(ch[ti, po], want, atol=1e-6)) and bool((sh_ >= 0).all() and (sh_ <= 1 + 1e-6).all())
+              and bool((sh_[..., :5].sum(-1) <= 1 + 1e-5).all() and (sh_[..., 5:].sum(-1) <= 1 + 1e-5).all()), f'{int((sn.nf_n_s + sn.nf_n_t > 0).sum()):,} slots with neighbours')
+        t43 = s1[(s1.plot_key == '13_1_179_28') & (s1.subp == 4) & (s1.tree == 3)].sort_values('measdate')
+        if len(t43):
+            ok43 = (t43.d90_meas.tolist() == [False, False, True, False, False, False] and t43.d90_cut.tolist() == [False, False, False, True, True, True]
+                    and t43.nf_fire_s.tolist()[3] == 2 and t43.nf_n_s.tolist()[3] == 2 and t43.nf_fire_t.tolist()[3] == 9 and t43.nf_n_t.tolist()[3] == 9)
+            check('D90 fixture 13_1_179_28 tree 4-3: closure 2006 measured, cutoff 2011-2021, 2011 neighbours 2 / 2 saplings and 9 / 9 trees dead by fire', ok43)
     zf = torch.zeros(1, Bf['v'].shape[0], M.DZ)
     mf = A.make_model(vf); af = mf.ages(zf, Bf).detach()[0].numpy(); ti, po = sf_._tid.to_numpy(), sf_._pos.to_numpy(); sa = sf_.assign(a=af[ti, po], yr=(pd.to_datetime(sf_.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=365.25))
     r_ = sa.groupby(M.K_).apply(lambda g: float(((g.a - g.a.iloc[0]) - (g.yr - g.yr.iloc[0])).abs().max()), include_groups=False).max()

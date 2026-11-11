@@ -37,6 +37,8 @@ def run(a):
     if arch: qc['arch'] = arch                                                                # D82: recorded only off the default, so older run folders still match
     if a.d85: qc['d85'] = True                                                                 # D85: the same rule
     if a.censor != 'known': qc['censor'] = a.censor                                            # D89: recorded only off the default
+    frame = {k: True for k, v in (('d90', a.d90), ('nbfate', a.nbfate)) if v}                 # D90: frame rules, recorded only when on
+    if frame: qc['frame'] = frame; assert a.backend == 'torch', 'the D90 frame rules are in the PyTorch model only'
     if os.path.exists(f'{d}/q.json'): assert {'d74': False, 'backend': 'torch', 'd76': False, **json.load(open(f'{d}/q.json'))} == qc, f'{d} holds a run with another setup: {open(f"{d}/q.json").read()}'
     elif os.path.exists(f'{d}/run.log'): assert a.q == 'gauss' and not a.d74 and a.backend == 'torch' and not a.d76, f'{d} holds a run from before D73 (Gaussian q, no D74, PyTorch)'
     json.dump(qc, open(f'{d}/q.json', 'w'))
@@ -78,7 +80,9 @@ def run(a):
             if 'age_coupling' in m.vocab and not os.path.exists(f'{d}/coupling.json'): json.dump(m.vocab['age_coupling'], open(f'{d}/coupling.json', 'w'), indent=1)
             if 'miss_eps' in m.vocab and not os.path.exists(f'{d}/miss.json'): json.dump(dict(eps=m.vocab['miss_eps']), open(f'{d}/miss.json', 'w'))   # D76: eps per fold (reported)
             if ('miss_rho' in m.vocab or 'age_tail' in m.vocab) and not os.path.exists(f'{d}/d85.json'): json.dump({x: m.vocab[x] for x in ('miss_rho', 'age_tail') if x in m.vocab}, open(f'{d}/d85.json', 'w'))   # D85: rho, sigma_L N / P
-            t0 = time.time(); o = dict(completion=S.completion(m, score_plots))
+            ins = [] if frame else None                                                          # D90: end-benchmark instances for the paired bootstrap
+            t0 = time.time(); o = dict(completion=S.completion(m, score_plots, inst=ins))
+            if ins: pd.concat(ins).to_parquet(f'{d}/end_e{ep}.parquet')
             if a.age and ep == max(ckpts): o['completion_grid'] = S.completion(m, score_plots, age='grid')   # D77: as the products integrate age (reported)
             rows = []
             if a.age: o.update(S.age_scores(m, held, site, planted, planted_frac=a.planted_frac, site_old=site_old, rows=rows)); pd.concat(rows).to_parquet(f'{d}/g1_e{ep}.parquet')
@@ -88,7 +92,7 @@ def run(a):
     trainer = A.train
     if a.backend == 'jax':                                                                    # D75: the same training in JAX; scoring stays in PyTorch
         from nimiwae_jax import train as JT; trainer = JT.train
-    t0 = time.time(); trainer(fit, epochs=max(ckpts), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=pr, age=bool(a.age), device=a.device, opt_name='sf', on_epoch=hook, q=qc['q'], flow=qc['flow'], d74=bool(a.d74), state_path=sp, d76=bool(a.d76), arch=arch, d85=bool(a.d85), **({'extend': True} if a.extend else {}), **({'censor': a.censor} if a.censor != 'known' else {}))
+    t0 = time.time(); trainer(fit, epochs=max(ckpts), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=pr, age=bool(a.age), device=a.device, opt_name='sf', on_epoch=hook, q=qc['q'], flow=qc['flow'], d74=bool(a.d74), state_path=sp, d76=bool(a.d76), arch=arch, d85=bool(a.d85), **({'extend': True} if a.extend else {}), **({'censor': a.censor} if a.censor != 'known' else {}), **({'frame': frame} if frame else {}))
     json.dump(dict(seconds=time.time() - t0), open(f'{d}/done.json', 'w')); pr(f'done {time.time() - t0:.0f} s')
 
 def rescore(a):
@@ -337,6 +341,54 @@ def compare86(a, epoch=48, prev=36):
     print(json.dumps({k: R[k] for k in ('rule', 'winners', 'chosen', 'calibration_identical', 'readings') + (('note',) if reading else ())}, indent=1, default=float))
     return R
 
+D90_NOHARM = dict(brier=0.002, size_ratio=1.01, g1=0.05)          # D90: the D86 no-harm bars
+
+def _brier(p, y): return float(np.mean((np.asarray(p, float) - np.asarray(y, float)) ** 2)) if len(p) else float('nan')
+
+def boot_gain(a, b, pa, pb, y, rng, n=1000):
+    """paired plot bootstrap of Brier(a) - Brier(b) (positive = b better): the point gain and its 5 / 95 % over resampled plots"""
+    keys = a.plot_key.to_numpy(); u, inv = np.unique(keys, return_inverse=True)
+    da = (a[pa].to_numpy(float) - a[y].to_numpy(float)) ** 2; db = (b[pb].to_numpy(float) - b[y].to_numpy(float)) ** 2
+    sa, sb, cnt = np.bincount(inv, da, len(u)), np.bincount(inv, db, len(u)), np.bincount(inv, minlength=len(u)).astype(float)
+    gains = []
+    for _ in range(n):
+        w = np.bincount(rng.integers(0, len(u), len(u)), minlength=len(u)).astype(float)
+        gains.append(((w * sa).sum() - (w * sb).sum()) / max((w * cnt).sum(), 1.0))
+    return dict(gain=float((sa.sum() - sb.sum()) / max(cnt.sum(), 1.0)), p05=float(np.quantile(gains, 0.05)), p95=float(np.quantile(gains, 0.95)), n=int(cnt.sum()), plots=int(len(u)))
+
+def compare90(a, epoch=60):
+    """D90's pre-registered bars (fold 0, epoch 60): `frame` vs `d86_alltrees` no harm; `nbfate` vs `frame`: E2 on fire instances and E3 on
+    instances whose counted neighbours were at least half recorded dead or cut improve (paired plot bootstrap, 1,000 resamples, 5th percentile of
+    the Brier gain > 0), and no harm. Writes OUT/d90_compare.json."""
+    e = str(epoch); sc = {}
+    for arm in ('d86_alltrees', 'd90_frame', 'd90_nbfate'):
+        p = f'{a.out}/{arm}/f0_age1/scores.json'
+        assert os.path.exists(p) and e in json.load(open(p)), f'{p} has no epoch {e}'
+        s = json.load(open(p))[e]; c = s['completion']
+        sc[arm] = dict(E1=c['E1'], E2=c['E2'], E3=c['E3'], size=c['mae_lD'], G1=s['G1']['mae_joint'], **{k: c.get(k) for k in ('E2_fire', 'E2_fire_n', 'E3_fire', 'E3_fire_n', 'E2_nbgone', 'E2_nbgone_n', 'E3_nbgone', 'E3_nbgone_n')})
+    def noharm(new, ref):
+        r = dict(e1_worse=new['E1'] - ref['E1'], e2_worse=new['E2'] - ref['E2'], e3_worse=new['E3'] - ref['E3'], size_ratio=new['size'] / ref['size'], g1_worse=new['G1'] - ref['G1'])
+        r['pass'] = bool(max(r['e1_worse'], r['e2_worse'], r['e3_worse']) <= D90_NOHARM['brier'] and r['size_ratio'] <= D90_NOHARM['size_ratio'] and r['g1_worse'] <= D90_NOHARM['g1'])
+        return r
+    K = M.K_ + ['invyr']
+    fr, nb = (pd.read_parquet(f'{a.out}/{arm}/f0_age1/end_e{e}.parquet') for arm in ('d90_frame', 'd90_nbfate'))
+    j = fr.merge(nb[K + ['nim_pE', 'nim_pDie', 'nim_pCut']], on=K, suffixes=('_a', '_b'))
+    assert len(j) == len(fr) == len(nb), f'the two arms scored different instances ({len(fr)}, {len(nb)}, joined {len(j)})'
+    for s_ in ('a', 'b'): j[f'sh_{s_}'] = j[f'nim_pCut_{s_}'] / (j[f'nim_pCut_{s_}'] + j[f'nim_pDie_{s_}']).clip(lower=1e-9)
+    rng = np.random.default_rng(0)
+    f2 = j[j.fire & j.truth_E.notna()]; g3 = j[j.nbgone & (j.truth_E == 0) & j.truth_cut.notna()]
+    prim = dict(E2_fire=boot_gain(f2, f2, 'nim_pE_a', 'nim_pE_b', 'truth_E', rng), E3_nbgone=boot_gain(g3, g3, 'sh_a', 'sh_b', 'truth_cut', rng))
+    for v in prim.values(): v['pass'] = bool(v['n'] > 0 and v['p05'] > 0)
+    R = dict(epoch=epoch, scores=sc, frame_vs_d86=noharm(sc['d90_frame'], sc['d86_alltrees']), nbfate_vs_frame_noharm=noharm(sc['d90_nbfate'], sc['d90_frame']),
+             nbfate_primary=prim, bars=D90_NOHARM)
+    R['verdict'] = dict(frame_no_harm=R['frame_vs_d86']['pass'], nbfate_adopt=bool(prim['E2_fire']['pass'] and prim['E3_nbgone']['pass'] and R['nbfate_vs_frame_noharm']['pass']))
+    if a.data:                                                                                  # reported: held trees whose inputs the frame rule changed
+        tr = pd.read_parquet(f'{a.data}/seq.parquet', columns=['plot_key', 'split', 'statecd', 'unitcd', 'countycd', 'plot', 'subp', 'tree', 'd90_meas', 'd90_cut'], filters=[('split', '==', 'train')])
+        held_k = set(split_plots(sorted(tr.plot_key.unique()), 0)[0]); h = tr[tr.plot_key.isin(held_k)]
+        R['held_trees_changed'] = int(h[h.d90_meas | h.d90_cut][M.K_].drop_duplicates().shape[0]); R['held_trees'] = int(h[M.K_].drop_duplicates().shape[0])
+    json.dump(R, open(f'{a.out}/d90_compare.json', 'w'), indent=1, default=float); print(json.dumps(R, indent=1, default=float))
+    return R
+
 def summary(a):
     """fold means per epoch of every score and the D70 bars; with --data also the G1 lookup baselines on the same folds and trees
     (nimiwae70_score.baselines), and per epoch the joint model's G1 MAE next to them"""
@@ -395,8 +447,11 @@ if __name__ == '__main__':
     ap.add_argument('--trees', type=int, default=400000); ap.add_argument('--ckpts', default='12,24,36'); ap.add_argument('--curve-every', type=int, default=2); ap.add_argument('--curve-plots', type=int, default=500); ap.add_argument('--score-frac', type=float, default=0.5); ap.add_argument('--planted-frac', type=float, default=0.25)
     ap.add_argument('--k', type=int, default=32); ap.add_argument('--bs', type=int, default=512); ap.add_argument('--threads', type=int, default=8); ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--d74', type=int, default=0); ap.add_argument('--d76', type=int, default=0); ap.add_argument('--backend', choices=('torch', 'jax'), default='torch'); ap.add_argument('--compare', help='cv72 rescored with --rescore-g1: evaluate the D74 bars of --out against it'); ap.add_argument('--rescore-g1', help='a finished run without D74: score its age-on checkpoints on both G1 sets'); ap.add_argument('--q', choices=('gauss', 'flow'), default='gauss'); ap.add_argument('--flow-layers', type=int, default=6); ap.add_argument('--flow-hidden', type=int, default=64); ap.add_argument('--flow-bins', type=int, default=8)
-    ap.add_argument('--summary', action='store_true'); ap.add_argument('--d85', type=int, default=0); ap.add_argument('--layers', type=int, default=2); ap.add_argument('--width', type=int, default=64); ap.add_argument('--compare82', action='store_true', help='D82: compare out/d82_* (fold 0)'); ap.add_argument('--compare86', action='store_true', help='D86: compare out/d86_* (fold 0)'); ap.add_argument('--compare-epoch', type=int, default=48, help='--compare86 at another epoch: a reading (extended runs)')
+    ap.add_argument('--summary', action='store_true'); ap.add_argument('--d85', type=int, default=0); ap.add_argument('--layers', type=int, default=2); ap.add_argument('--width', type=int, default=64); ap.add_argument('--compare82', action='store_true', help='D82: compare out/d82_* (fold 0)'); ap.add_argument('--compare86', action='store_true', help='D86: compare out/d86_* (fold 0)'); ap.add_argument('--compare-epoch', type=int, default=None, help='--compare86 at another epoch: a reading (extended runs)')
     ap.add_argument('--censor', choices=('known', 'mar'), default='known', help='D89: mar drops the FIA design-rule term (torch only)')
+    ap.add_argument('--d90', type=int, default=0, help='D90 items 1-2 in training: sized closures measured, graduation cutoff (needs the d90 frame)')
+    ap.add_argument('--nbfate', type=int, default=0, help='D90 item 4: the neighbour-fate channels as model inputs (needs the d90 frame)')
+    ap.add_argument('--compare90', action='store_true', help='D90 bars from OUT/d90_frame, OUT/d90_nbfate and OUT/d86_alltrees (fold 0, epoch 60)')
     ap.add_argument('--extend', action='store_true', help='continue a saved run of the same setup to max(--ckpts) (Schedule-Free: no length-tied schedule)')
     ap.add_argument('--rescore-grid', help='a finished run: D77 grid completion of its last age-on checkpoint (scores_grid.json)'); ap.add_argument('--d76-base', help='cv74flow: evaluate the D76 bars of --out (cv76flow) against it'); ap.add_argument('--rescore', help='old out/cv: rescore its saved age-off checkpoints'); ap.add_argument('--selftest', action='store_true'); a = ap.parse_args()
-    selftest() if a.selftest else compare82(a) if a.compare82 else compare86(a, epoch=a.compare_epoch) if a.compare86 else rescore_grid(a) if a.rescore_grid else compare_d76(a) if a.d76_base else compare(a) if a.compare else summary(a) if a.summary else rescore_g1(a) if a.rescore_g1 else rescore(a) if a.rescore else run(a)
+    selftest() if a.selftest else compare90(a, epoch=a.compare_epoch or 60) if a.compare90 else compare82(a) if a.compare82 else compare86(a, epoch=a.compare_epoch or 48) if a.compare86 else rescore_grid(a) if a.rescore_grid else compare_d76(a) if a.d76_base else compare(a) if a.compare else summary(a) if a.summary else rescore_g1(a) if a.rescore_g1 else rescore(a) if a.rescore else run(a)
