@@ -154,7 +154,7 @@ def build(a):
     va = C.sort_values(['statecd', 'unitcd', 'countycd', 'plot', 'measdate']).groupby(['statecd', 'unitcd', 'countycd', 'plot', 'measdate'])[VISIT_ATTR].first().reset_index()
     ca = C[K + ['measdate'] + CURATED_AGES + ['drybio_g']].rename(columns={'drybio_g': 'drybio_fia'}).drop_duplicates(K + ['measdate'])
     cf = C.sort_values(K + ['measdate']).groupby(K).terminal_fate.last().rename('cur_fate').reset_index()
-    last = L[L.in_span > 0].sort_values(K + ['slot']).groupby(K).last().reset_index()[K + ['pE', 'pDie', 'pCut']]
+    last = L[L.in_span > 0].sort_values(K + ['slot']).drop_duplicates(K, keep='last')[K + ['pE', 'pDie', 'pCut']]   # the last in-span ROW (groupby.last mixes rows past NaNs)
     pf = last.assign(nim_fate=lambda d: np.select([(d.pDie >= d.pE) & (d.pDie >= d.pCut), (d.pCut >= d.pE) & (d.pCut > d.pDie)], ['nimiwae_died', 'nimiwae_cut'], 'nimiwae_alive'))[K + ['nim_fate']]
     A = allometry(C[C.intro_type == 'real'][['species_symbol', 'sftwd_hrdwd', 'dia', 'ht', 'drybio_g']])
     draws = int(meta.get('draws', 0)); reps = a.reps.split(',')
