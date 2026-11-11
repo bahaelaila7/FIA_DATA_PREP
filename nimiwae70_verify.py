@@ -386,6 +386,19 @@ B23 = {k: v.clone() for k, v in B22.items()}; n23 = B23['af_mu'].shape[0]; B23['
 A.apply_tail(B23, dict(N=0.9, P=0.6)); B23f = {k: v.clone() for k, v in B23.items()}; A.apply_tail(B23f, 0.8)
 want23 = torch.where(B23['af_has'] > 0, torch.where(B23['af_P'] > 0, 0.6, 0.9), 1.0).float()
 check('D85 am. 4: apply_tail routes P to planted-model priors, N to natural ones, 1 without a prior; a single value applies to all', bool((B23['af_has'] == 0).any()) and torch.equal(B23['age_sl'], want23) and bool((B23f['age_sl'] == 0.8).all()))
+# 23. D89: the MAR arm (no FIA design-rule term; the default stays the known rule)
+v23 = dict(spgrpcd=[0, 1, 2], epa_l3=[0, 1, 2], major_spgrpcd=[0, 1, 2], fortypcd=[0, 1], spcd=[0, 1, 2])
+torch.manual_seed(7); mk23 = A.make_model(v23); torch.manual_seed(7); mm23 = A.make_model(v23, censor='mar'); mm23.load_state_dict(mk23.state_dict())
+mr23 = A.model_from_cfg(v23, mm23.cfg); mr23.load_state_dict(mm23.state_dict())
+check('D89: the default model is the known design rule; a MAR model records it and is rebuilt as MAR', mk23.censor == 'known' and mk23.cfg['censor'] == 'known'
+      and mm23.censor == 'mar' and mm23.cfg['censor'] == 'mar' and mr23.censor == 'mar')
+B23a = batch(); B23b = {k: v.clone() for k, v in B23a.items()}; B23b['llim'] = B23b['llim'] + 0.3      # the tally limit: only the design rule reads it (besides the encoder)
+with torch.no_grad():
+    torch.manual_seed(3); z23 = torch.randn(4, B23a['v'].shape[0], M.DZ); lq23 = torch.zeros(4, B23a['v'].shape[0])
+    ka, kb = mk23.joint(B23a, 4, z=z23, lqz=lq23)['lw'], mk23.joint(B23b, 4, z=z23, lqz=lq23)['lw']
+    ma, mb = mm23.joint(B23a, 4, z=z23, lqz=lq23)['lw'], mm23.joint(B23b, 4, z=z23, lqz=lq23)['lw']
+check('D89: MAR weights ignore the tally limit; the known rule\'s depend on it; same weights differ only by the rule', torch.equal(ma, mb) and not torch.equal(ka, kb) and not torch.equal(ka, ma),
+      f'known |d| {float((ka - kb).abs().max()):.2f}')
 # 14. on the real frame: the prior comes from the first visible live record, a hidden record never feeds it, and age steps match the dates
 if len(sys.argv) > 1:
     sq0 = pd.read_parquet(f'{sys.argv[1]}/seq.parquet'); pk = sq0[sq0.split == 'val'].plot_key.drop_duplicates().sample(100, random_state=1); f_ = sq0[sq0.plot_key.isin(pk)].copy()
