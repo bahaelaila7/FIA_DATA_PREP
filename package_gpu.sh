@@ -33,7 +33,7 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  continued exactly (Schedule-Free, past warmup), checkpoint scored, fold-0 gate pulls at that epoch, and a READING at it
 #                  (out/d86_compare_e60.json; D86's verdict stays the epoch-48 rule). Arms: D86X_ARMS (default "alltrees deep wide deepwide").
 #   LAYER=ga       no training (DECISIONS D88, D90): NIMIWAE completions of Georgia's TRAIN + VAL plots for the Forest Explorer layer, from
-#                  out/d86_alltrees/f0_age1/model_e60.pt (LAYER_RUN / LAYER_EPOCH override, e.g. LAYER_RUN=out/d90_nbfate), into out/layer_ga_d90
+#                  the D90 arm chosen by out/d90_compare.json (D90 am. 2; run PROBE=d90 first), epoch 60 (LAYER_RUN / LAYER_EPOCH override), into out/layer_ga_d90
 #                  (lineages.parquet + meta.json): one draw set per batch, K = LAYER_K (default 2000), the D90 closure / cutoff rule at inference.
 #                  Then D90's product checks (out/layer_ga_d90/d90_check.json). Build this bundle from the d90 frame. Resumable per chunk.
 #                  Copy out/layer_ga_d90 back; the FE tables are built locally (nimiwae_fe_layer.py).
@@ -119,7 +119,11 @@ fi
 if [ -n "$LAYER" ]; then
   [ "$LAYER" = ga ] || { echo "LAYER must be ga, not $LAYER"; exit 1; }
   python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 frame: build it from d90"; exit 1; }
-  LR=${LAYER_RUN:-out/d86_alltrees}; LE=${LAYER_EPOCH:-60}; LK=${LAYER_K:-2000}; LO=out/layer_ga_d90
+  if [ -z "${LAYER_RUN:-}" ]; then                                       # D90 am. 2: the arm the D90 comparison chose (run PROBE=d90 first)
+    [ -f out/d90_compare.json ] || { echo "no out/d90_compare.json: run PROBE=d90 first, or set LAYER_RUN"; exit 1; }
+    LAYER_RUN=$(python -I -c "import json; print('out/d90_nbfate' if json.load(open('out/d90_compare.json'))['verdict']['nbfate_adopt'] else 'out/d90_frame')")
+  fi
+  LR=$LAYER_RUN; LE=${LAYER_EPOCH:-60}; LK=${LAYER_K:-2000}; LO=out/layer_ga_d90
   [ -f "$LR/f0_age1/model_e$LE.pt" ] || { echo "missing $LR/f0_age1/model_e$LE.pt (the model the layer uses; LAYER_RUN / LAYER_EPOCH to choose another)"; exit 1; }
   echo "NIMIWAE layer for Georgia (TRAIN + VAL, D90): $LR epoch $LE, K $LK -> $LO"
   python -I nimiwae70_layer.py --data data --run "$LR" --epoch "$LE" --states 13 --splits train,val --out "$LO" --k "$LK" --d90-frame 1 --device "$D" --threads "$N" \
