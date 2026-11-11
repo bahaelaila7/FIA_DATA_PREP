@@ -97,6 +97,27 @@ def bench_truth(data, fold, which='fit'):
     return hh[M.K_ + ['invyr', 'measdate', 'dia', 'd_first', 'years_before', 'steps_before', 'rate', 'species_symbol', 'sftwd_hrdwd', 'planted', 'dia_cls']]
 
 
+@torch.no_grad()
+def reconstruction(m, val, dev='cpu'):
+    """user: does the decoder output 1-2 in saplings as 1-2 in? Trees with a VISIBLE real record of 1 <= DIA < 5 in (complete lineages, nothing
+    hidden). At every visible real record: (a) the posterior median of the latent DIA path given existence BEFORE it is bounded by the
+    measurements (impute's lD_raw, importance-weighted, K = 100); (b) one plain decoder pass at the encoder's mean (flow: the base mean pushed
+    through the flow), no weighting: the reconstruction a VAE would show. -> rows with dia, recon_post, recon_mean"""
+    r = val[(val.slot_kind == 'real') & (val.dia >= 1) & (val.dia < 5)][M.K_].drop_duplicates()
+    v = val.merge(r, on=M.K_); B, _, sq = A.build(v, m.vocab); torch.manual_seed(0)
+    R = M.impute(m, B, K=100, age='draws')
+    out = []
+    for i in range(0, B['v'].shape[0], 512):
+        b = {k: x.to(dev) for k, x in M.sub(B, slice(i, i + 512)).items()}; mq, lq = m.q(b)
+        if getattr(m, 'qfam', 'gauss') == 'flow': zr, _ = m.flow(mq[..., m.f0:], m._hq); z = torch.cat([mq[..., :m.f0], zr], -1)
+        else: z = mq
+        D = m.decode(z[None], b)[0][0]; out.append(D.cpu())
+    Dm = torch.cat(out); ti, po = sq._tid.to_numpy(), sq._pos.to_numpy()
+    o = sq[M.K_ + ['invyr', 'slot_kind', 'dia']].assign(real=B['real'].numpy()[ti, po], mD=B['mD'].numpy()[ti, po],
+                                                      recon_post=np.exp(R['lD_raw'].numpy()[ti, po]), recon_mean=Dm.numpy()[ti, po])
+    return o[(o.real > 0) & (o.mD > 0) & o.dia.notna()]
+
+
 def summarise(rows):
     s = dict(n=len(rows), mae=float(rows.abs_err.mean()), bias=float(rows.err.mean()), cover80=float(rows.covered.mean()),
              mae_in=float(rows.err_in.abs().mean()), bias_in=float(rows.err_in.mean()))
