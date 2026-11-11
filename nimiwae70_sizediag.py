@@ -14,14 +14,32 @@ import numpy as np, pandas as pd, torch, pyarrow.parquet as pq
 import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv as C, nimiwae70_score as S
 
 GROUPS = ('steps_before', 'years_before_cls', 'dia_cls', 'sftwd_hrdwd', 'planted', 'rate_cls')
+RATES = {}                                                                                 # sapling growth rates (in / yr) of the fold's fit plots: species, wood group
+RATE_MIN = 30                                                                              # growth pairs a species needs for its own rate
+
+
+def sapling_rates(a):
+    """median DIA growth (in / yr) of visible saplings on the fold's FIT plots (what the model trained on): consecutive real records of one tree,
+    both 1 <= DIA < 5 in, at least 2 yr apart; per species (>= RATE_MIN pairs), else per wood group"""
+    class F: pass
+    f = F(); f.__dict__.update(vars(a)); f.plots = 'fit'
+    r, _ = score_rows(f); r = r[(r.slot_kind == 'real') & r.dia.notna()].sort_values(M.K_ + ['measdate'])
+    g = r.groupby(M.K_); d0, t0 = g.dia.shift(), g.measdate.shift()
+    dt = (pd.to_datetime(r.measdate) - pd.to_datetime(t0)).dt.days / 365.25
+    p = r.assign(rate=(r.dia - d0) / dt, dt=dt, d0=d0)
+    p = p[(p.d0 >= 1) & (p.d0 < 5) & (p.dia >= 1) & (p.dia < 5) & (p.dt >= 2)]
+    sp = p.groupby('species_symbol').rate.agg(['median', 'size']); wood = p.groupby('sftwd_hrdwd').rate.median()
+    return dict(species={k: float(v['median']) for k, v in sp.iterrows() if v['size'] >= RATE_MIN}, wood={k: float(v) for k, v in wood.items()}, pairs=int(len(p)))
 
 
 def score_rows(a):
-    """the CV's score plots of the fold (and an optional paired subsample), read on demand"""
+    """the CV's score plots of the fold (and an optional paired subsample), read on demand. --plots fit: as many of the fold's FIT plots (the model
+    trained on their full records, so their hidden saplings were seen in training: memorisation shows as fit << held)"""
     kc = pq.read_table(f'{a.data}/seq.parquet', columns=['plot_key', 'split']).to_pandas()
     keys = sorted(kc[kc.split == 'train'].plot_key.unique()); del kc
-    held_k, _, _ = C.split_plots(keys, a.fold)
+    held_k, _, fit_k = C.split_plots(keys, a.fold)
     sk = pd.Series(held_k).sample(frac=a.score_frac, random_state=2)                      # nimiwae70_cv.run: score_plots
+    if getattr(a, 'plots', 'held') == 'fit': sk = pd.Series(fit_k).sample(n=len(sk), random_state=3)
     if a.sub < 1: sk = sk.sample(frac=a.sub, random_state=7)                              # the same subsample for every checkpoint (paired)
     return pd.read_parquet(f'{a.data}/seq.parquet', filters=[('plot_key', 'in', sorted(sk))]), len(sk)
 
@@ -39,6 +57,12 @@ def records(m, val, seed=0):
     hh['steps_before'] = hh.sort_values(M.K_ + ['measdate'], ascending=[True] * len(M.K_) + [False]).groupby(M.K_).cumcount().reindex(hh.index) + 1
     rate = (hh.d_second - hh.d_first) / ((pd.to_datetime(hh.t_second) - tf).dt.days / 365.25)
     hh['rate'] = rate
+    # baselines (D86 size diagnosis): linear back-casts from the first visible record, clamped to the hidden range [1, limit)
+    lo, hi = 1.0, hh.limit_in.astype(float) - 0.05 if 'limit_in' in hh else 4.95
+    hh['b_own'] = np.clip(hh.d_first - rate.clip(lower=0) * hh.years_before, lo, hi)                    # the tree's own rate after the first visible record
+    if RATES:                                                                              # its species' sapling rate (training plots)
+        rs = hh.species_symbol.map(RATES['species']).fillna(hh.sftwd_hrdwd.map(RATES['wood']))
+        hh['b_sp'] = np.clip(hh.d_first - rs.clip(lower=0) * hh.years_before, lo, hi)
     hh['err'] = hh.nim_lD - np.log(hh.dia); hh['abs_err'] = hh.err.abs()                # log scale: a share of the diameter
     hh['err_in'] = np.exp(hh.nim_lD) - hh.dia                                              # the same in inches
     hh['covered'] = (np.log(hh.dia) >= hh.nim_q10) & (np.log(hh.dia) <= hh.nim_q90)
@@ -46,9 +70,31 @@ def records(m, val, seed=0):
     hh['years_before_cls'] = pd.cut(hh.years_before, [-1, 4, 7, 11, 16, 99], labels=['<4', '4-7', '7-11', '11-16', '16+']).astype(str)
     hh['rate_cls'] = pd.cut(hh.rate, [-99, 0.1, 0.2, 0.3, 0.5, 99], labels=['<0.1', '0.1-0.2', '0.2-0.3', '0.3-0.5', '0.5+']).astype(str)
     hh['planted'] = hh.planted.fillna(0).astype(int) if 'planted' in hh else 0
-    keep = M.K_ + ['invyr', 'measdate', 'dia', 'nim_lD', 'nim_q10', 'nim_q90', 'nim_pE', 'err', 'abs_err', 'err_in', 'covered', 'years_before', 'steps_before',
+    keep = M.K_ + ['invyr', 'measdate', 'dia', 'nim_lD', 'nim_q10', 'nim_q90', 'nim_pE', 'err', 'abs_err', 'err_in', 'b_own'] + (['b_sp'] if RATES else []) + ['t_first', 'covered', 'years_before', 'steps_before',
                    'd_first', 'rate'] + [c for c in ('species_symbol', 'sftwd_hrdwd', 'planted', 'dia_cls', 'years_before_cls', 'rate_cls') if c in hh]
     return hh[keep]
+
+
+BENCH_COLS = M.K_ + ['invyr', 'measdate', 'slot_kind', 'dia', 'thr_in', 'thr_micro', 'thr_subp', 'rcd0', 'forest_micrcond_prop', 'species_symbol',
+                     'sftwd_hrdwd', 'planted', 'plot_key']
+
+
+def bench_truth(data, fold, which='fit'):
+    """the size benchmark's hidden records with their truth and the same features as records(), WITHOUT a model: every plot of the fold's
+    `which` set (fit: the information-ceiling learner's training data), read with the benchmark's columns only"""
+    kc = pq.read_table(f'{data}/seq.parquet', columns=['plot_key', 'split']).to_pandas()
+    held_k, _, fit_k = C.split_plots(sorted(kc[kc.split == 'train'].plot_key.unique()), fold); del kc
+    ks = fit_k if which == 'fit' else held_k
+    seq = pd.read_parquet(f'{data}/seq.parquet', columns=BENCH_COLS, filters=[('plot_key', 'in', sorted(ks))])
+    b = M.bench_sizes(seq); vis = b[(b.slot_kind == 'real') & ~b.hidden.fillna(False)].sort_values(M.K_ + ['measdate'])
+    fv = vis.groupby(M.K_).agg(d_first=('dia', 'first'), t_first=('measdate', 'first'), d_second=('dia', lambda x: x.iloc[1] if len(x) > 1 else np.nan),
+                               t_second=('measdate', lambda x: x.iloc[1] if len(x) > 1 else pd.NaT)).reset_index()
+    hh = b[b.hidden & b.dia.notna()].merge(fv, on=M.K_, how='left')
+    tf = pd.to_datetime(hh.t_first); hh['years_before'] = (tf - pd.to_datetime(hh.measdate)).dt.days / 365.25
+    hh['steps_before'] = hh.sort_values(M.K_ + ['measdate'], ascending=[True] * len(M.K_) + [False]).groupby(M.K_).cumcount().reindex(hh.index) + 1
+    hh['rate'] = (hh.d_second - hh.d_first) / ((pd.to_datetime(hh.t_second) - tf).dt.days / 365.25)
+    hh['dia_cls'] = pd.cut(hh.dia, [0, 2, 3, 4, 5, 99], right=False, labels=['1-2', '2-3', '3-4', '4-5', '5+']).astype(str)
+    return hh[M.K_ + ['invyr', 'measdate', 'dia', 'd_first', 'years_before', 'steps_before', 'rate', 'species_symbol', 'sftwd_hrdwd', 'planted', 'dia_cls']]
 
 
 def summarise(rows):
@@ -62,6 +108,8 @@ def summarise(rows):
 
 def main(a):
     os.makedirs(a.out, exist_ok=True); val, nplots = score_rows(a); R = json.load(open(f'{a.out}/summary.json')) if os.path.exists(f'{a.out}/summary.json') else {}
+    RATES.update(sapling_rates(a)); json.dump(RATES, open(f'{a.out}/sapling_rates.json', 'w'), indent=1)
+    print(f"sapling rates from {RATES['pairs']:,} growth pairs on fit plots: {len(RATES['species'])} species, wood {RATES['wood']}", flush=True)
     print(f'fold {a.fold}: {nplots:,} score plots ({a.sub:g} of the CV set), {len(val):,} rows', flush=True)
     for run in a.runs.split(','):
         arm = os.path.basename(run.rstrip('/'))
@@ -96,5 +144,6 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('--data', required=True); ap.add_argument('--runs', required=True); ap.add_argument('--epochs', default='24,36,48,60')
     ap.add_argument('--fold', type=int, default=0); ap.add_argument('--score-frac', type=float, default=0.5); ap.add_argument('--sub', type=float, default=1.0)
     ap.add_argument('--out', default='out/sizediag'); ap.add_argument('--device', default='cpu'); ap.add_argument('--threads', type=int, default=8)
+    ap.add_argument('--plots', choices=('held', 'fit'), default='held', help='fit: the fold\'s fit plots (memorisation check)')
     ap.add_argument('--report', help='print the summary of an earlier run'); a = ap.parse_args(); torch.set_num_threads(a.threads)
     report(json.load(open(f'{a.report}/summary.json'))) if a.report else main(a)
