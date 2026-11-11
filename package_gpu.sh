@@ -2,7 +2,7 @@
 # Bundle what a GPU machine needs for the D70 cross-validation; it needs no database. Usage: bash package_gpu.sh DATA_DIR OUT.tar
 set -euo pipefail
 DATA=$1; OUT=$2; W=$(mktemp -d); mkdir -p "$W/nimiwae70/data"
-cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py "$W/nimiwae70/"
+cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py "$W/nimiwae70/"
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
 cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"
 cat > "$W/nimiwae70/requirements.txt" <<R
@@ -32,9 +32,14 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   PROBE=d86x     extend D86's arms (out/d86_*, finished here, train_state.pt kept) from 48 to D86X_EPOCHS (default 60) epochs: the same setup
 #                  continued exactly (Schedule-Free, past warmup), checkpoint scored, fold-0 gate pulls at that epoch, and a READING at it
 #                  (out/d86_compare_e60.json; D86's verdict stays the epoch-48 rule). Arms: D86X_ARMS (default "alltrees deep wide deepwide").
-#   LAYER=ga       no training (DECISIONS D88): NIMIWAE completions of Georgia's TRAIN + VAL plots for the Forest Explorer layer, from
-#                  out/d86_alltrees/f0_age1/model_e60.pt (LAYER_RUN / LAYER_EPOCH override), into out/layer_ga (lineages.parquet +
-#                  meta.json). Resumable per chunk of plots. Copy out/layer_ga back; the FE table is built locally (nimiwae_fe_layer.py).
+#   LAYER=ga       no training (DECISIONS D88, D90): NIMIWAE completions of Georgia's TRAIN + VAL plots for the Forest Explorer layer, from
+#                  out/d86_alltrees/f0_age1/model_e60.pt (LAYER_RUN / LAYER_EPOCH override, e.g. LAYER_RUN=out/d90_nbfate), into out/layer_ga_d90
+#                  (lineages.parquet + meta.json): one draw set per batch, K = LAYER_K (default 2000), the D90 closure / cutoff rule at inference.
+#                  Then D90's product checks (out/layer_ga_d90/d90_check.json). Build this bundle from the d90 frame. Resumable per chunk.
+#                  Copy out/layer_ga_d90 back; the FE tables are built locally (nimiwae_fe_layer.py).
+#   PROBE=d90      DECISIONS D90 on fold 0, D86's setup (Q=flow D74 D76 D85, every fit tree, default network, PyTorch), 60 epochs (checkpoints
+#                  24 / 36 / 48 / 60): arm frame (--d90 1) and arm nbfate (--d90 1 --nbfate 1), into out/d90_{frame,nbfate}; then the bars against
+#                  out/d86_alltrees (it must be here, scored at 60) into out/d90_compare.json. Build this bundle from the d90 frame. Resumable per epoch.
 #   PROBE=d89      the MAR arm (DECISIONS D89) on fold 0: alltrees (default network) and deep (4 + 4 layers) with --censor mar, otherwise
 #                  D86's setup (Q=flow D74 D76 D85, every fit tree, PyTorch), 60 epochs (checkpoints 24 / 36 / 48 / 60), into out/d89_{alltrees,deep}.
 #                  The comparison with D86's known-rule arms is scored where the checkpoints are copied back. Resumable per epoch.
@@ -58,7 +63,7 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 set -uo pipefail
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-torch}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
-case "$PROBE" in d86|d86x|d89) D76=1; BK=torch;; esac                     # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
+case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; esac                     # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
 [ "$Q" = flow ] && O=${O}flow
@@ -113,13 +118,25 @@ if [ -n "$XCHECK" ]; then
 fi
 if [ -n "$LAYER" ]; then
   [ "$LAYER" = ga ] || { echo "LAYER must be ga, not $LAYER"; exit 1; }
-  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'l0' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not a d78 frame: build it from d78"; exit 1; }
-  LR=${LAYER_RUN:-out/d86_alltrees}; LE=${LAYER_EPOCH:-60}
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 frame: build it from d90"; exit 1; }
+  LR=${LAYER_RUN:-out/d86_alltrees}; LE=${LAYER_EPOCH:-60}; LK=${LAYER_K:-2000}; LO=out/layer_ga_d90
   [ -f "$LR/f0_age1/model_e$LE.pt" ] || { echo "missing $LR/f0_age1/model_e$LE.pt (the model the layer uses; LAYER_RUN / LAYER_EPOCH to choose another)"; exit 1; }
-  echo "NIMIWAE layer for Georgia (TRAIN + VAL): $LR epoch $LE -> out/layer_ga"
-  python -I nimiwae70_layer.py --data data --run "$LR" --epoch "$LE" --states 13 --splits train,val --out out/layer_ga --device "$D" --threads "$N" \
+  echo "NIMIWAE layer for Georgia (TRAIN + VAL, D90): $LR epoch $LE, K $LK -> $LO"
+  python -I nimiwae70_layer.py --data data --run "$LR" --epoch "$LE" --states 13 --splits train,val --out "$LO" --k "$LK" --d90-frame 1 --device "$D" --threads "$N" \
     || { echo "the layer FAILED: rerun LAYER=ga (finished chunks are kept)"; exit 1; }
-  echo "done: copy out/layer_ga back"
+  python -I nimiwae90_check.py --layer "$LO" --data data | tail -40 || { echo "a D90 product check FAILED: see $LO/d90_check.json (copy $LO back anyway)"; exit 1; }
+  echo "done: copy $LO back"
+  exit 0
+fi
+if [ "$PROBE" = d90 ]; then
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 frame: build it from d90"; exit 1; }
+  python -I -c "import json, sys; sys.exit(0 if '60' in json.load(open('out/d86_alltrees/f0_age1/scores.json')) else 1)" 2>/dev/null || { echo "the reference out/d86_alltrees (scored at epoch 60) must be here"; exit 1; }
+  echo "D90 on fold 0: Q=flow D74=1 D76=1 D85=1, every fit tree, 60 epochs; arms frame and nbfate, $P at a time, $G GPU(s)"
+  printf '%s\n' "frame --d90 1" "nbfate --d90 1 --nbfate 1" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
+    'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d90_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts 24,36,48,60 --device '"$D"' --threads '"$T"' "$@"' \
+    || { echo "an arm FAILED: see out/d90_*/f0_age1/run.log; rerun PROBE=d90 (finished epochs are kept)"; exit 1; }
+  python -I nimiwae70_cv.py --out out --compare90 --data data | tail -60 || { echo "the D90 comparison FAILED"; exit 1; }
+  echo "done: copy out/d90_frame, out/d90_nbfate and out/d90_compare.json back"
   exit 0
 fi
 if [ "$PROBE" = d89 ]; then

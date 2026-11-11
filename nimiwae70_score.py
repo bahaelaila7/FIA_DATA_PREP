@@ -18,10 +18,24 @@ def load(d, name='model.pt'):
 
 def med(x): return float(np.median(x)) if len(x) else None
 
-def completion(m, val, seed=0, age='draws'):
+END_COLS = ['dst_s30'] + M.NF_RAW   # D90: the end benchmark's subsets (fire on the subplot, neighbours recorded dead or cut), where the frame has them
+
+def end_subsets(x):
+    """D90 bars' subsets of end-benchmark instances (rows at the instance slot): fire = the subplot carries a fire code at the end slot
+    (dst_s30 >= 0.5); nbgone = at least half the counted neighbours were recorded dead or cut there (counts leave the tree out)"""
+    fire = x.dst_s30.fillna(0).to_numpy(float) >= 0.5 if 'dst_s30' in x else np.zeros(len(x), bool)
+    if set(M.NF_RAW) <= set(x.columns):
+        n = (x.nf_n_s + x.nf_n_t).to_numpy(float); g = sum(x[f'nf_{g}_{l}'].to_numpy(float) for g in M.NF_GROUPS for l in ('s', 't'))
+        nbgone = (n > 0) & (g >= 0.5 * n)
+    else: nbgone = np.zeros(len(x), bool)
+    return fire, nbgone
+
+def completion(m, val, seed=0, age='draws', inst=None):
     """size error on the hidden visits, E1 on the same lineages under '< limit only', E2 and E3 on censored ends.
     age: 'draws' (every latent by importance draws, the scoring of every bar registered up to D76) or 'grid' (z0 on the exact product grid, the rest
-    by draws: what the products use, nimiwae56.impute(age='grid'); age models only)"""
+    by draws: what the products use, nimiwae56.impute(age='grid'); age models only).
+    inst (D90): a list that receives the end-benchmark instance rows (keys, truths, predictions, END_COLS) for the paired bootstrap; with it the
+    fire and neighbour-gone subsets' E2 / E3 are reported too (E2_fire, E3_fire, E2_nbgone, E3_nbgone and their n)."""
     torch.manual_seed(seed); out = {}
     P = lambda b: M.predictions(m, b, age=age)
     h, _ = P(M.bench_sizes(val)); hh = h[h.hidden & h.dia.notna() & h.nim_lD.notna()]; out['mae_lD'] = float((hh.nim_lD - np.log(hh.dia)).abs().mean())
@@ -29,6 +43,13 @@ def completion(m, val, seed=0, age='draws'):
     assert 0 < r1['base_rate'] < 1, 'E1 benchmark needs both TRUE and FALSE labels'
     b = M.bench_end(val); e, _ = P(b); x = e[e.truth_E.notna()]; out['E2'] = reliability(x.nim_pE, x.truth_E)['brier']
     g = x[x.truth_E == 0]; g = g[g.truth_cut.notna()]; out['E3'] = reliability(g.nim_pCut / (g.nim_pCut + g.nim_pDie).clip(lower=1e-9), g.truth_cut)['brier']
+    if inst is not None:                                                                     # D90: subsets and the instance rows
+        fire, nbg = end_subsets(x)
+        for nm, msk in (('fire', fire), ('nbgone', nbg)):
+            xs = x[msk]; gs = xs[(xs.truth_E == 0) & xs.truth_cut.notna()]
+            out[f'E2_{nm}'] = reliability(xs.nim_pE, xs.truth_E)['brier'] if len(xs) else None; out[f'E2_{nm}_n'] = int(len(xs))
+            out[f'E3_{nm}'] = reliability(gs.nim_pCut / (gs.nim_pCut + gs.nim_pDie).clip(lower=1e-9), gs.truth_cut)['brier'] if len(gs) else None; out[f'E3_{nm}_n'] = int(len(gs))
+        inst.append(x[[c for c in M.K_ + ['invyr', 'plot_key', 'truth_E', 'truth_cut', 'nim_pE', 'nim_pDie', 'nim_pCut'] + END_COLS if c in x]].assign(fire=fire, nbgone=nbg))
     return out
 
 @torch.no_grad()

@@ -22,6 +22,9 @@ BINS, BLAB = [0, 2, 3, 4, 5.01], ["<2", "2-3", "3-4", "4-5"]
 PRIOR = {"<2": .01, "2-3": .03, "3-4": .1, "4-5": .45}
 FEAT = ["d0", "h0", "dn", "hn", "yrs", "r", "rh", "wood", "nd", "nt", "live"]
 TPA_MICRO = 50.0
+# D65 am. 5 (the no-candidate test) and D90 (the graduation cutoff that uses it): finer size bins and their link prior
+AM5_BINS, AM5_LABELS = [0, 2, 3, 3.5, 4, 4.5, 5.01], ["<2", "2-3", "3-3.5", "3.5-4", "4-4.5", "4.5+"]
+AM5_PRIOR = {"<2": .01, "2-3": .03, "3-3.5": .06, "3.5-4": .14, "4-4.5": .28, "4.5+": .65}
 SHUFFLE = None
 
 
@@ -376,9 +379,9 @@ def no_candidate(c):
     base = c.execute(f"""SELECT s.STATECD, s.UNITCD, s.COUNTYCD, s.PLOT, s.SUBP, s.TREE, s.chn, s.SPCD, s.DIA d0, s.HT h0, s.md t0, s.vn v0, s.vn va, m.vm
        FROM tc s JOIN (SELECT {PK}, min(vn) FILTER (WHERE loc = 'OFFSET') vb, max(vn) vm FROM vv GROUP BY ALL) m USING ({PK})
        WHERE s.vn = m.vb AND m.vm > m.vb AND s.st = 1 AND s.DIA < 5 AND s.tpa > {TPA_MICRO}""").df()
-    base["binB"] = pd.cut(base.d0, [0, 2, 3, 3.5, 4, 4.5, 5.01], right=False, labels=["<2", "2-3", "3-3.5", "3.5-4", "4-4.5", "4.5+"]).astype(str)
+    base["binB"] = pd.cut(base.d0, AM5_BINS, right=False, labels=AM5_LABELS).astype(str)
     base["wood"] = (base.SPCD < 300).astype(int)
-    prior = {"<2": .01, "2-3": .03, "3-3.5": .06, "3.5-4": .14, "4-4.5": .28, "4.5+": .65}
+    prior = AM5_PRIOR
     c.execute(f"CREATE OR REPLACE TEMP TABLE f AS SELECT {PK}, SUBP, TREE, chn, min(vn) fv FROM tc GROUP BY ALL")
     all_d = c.execute(f"""SELECT r.STATECD, r.UNITCD, r.COUNTYCD, r.PLOT, r.SUBP, r.TREE dt, r.chn dc, r.SPCD sp1, r.DIA dn, r.HT hn, r.st dst, r.vn vD, r.md mdD
        FROM tc r JOIN f USING ({PK}, SUBP, TREE, chn) WHERE r.vn = f.fv AND r.st IN (1, 2, 3) AND r.DIA >= 5 AND (r.tpa IS NULL OR r.tpa < {TPA_MICRO}) AND NOT (r.st <> 1 AND r.rc IS NOT DISTINCT FROM 4)""").df()

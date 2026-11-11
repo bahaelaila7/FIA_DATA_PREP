@@ -2125,6 +2125,8 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
   - every sized closure's DIA is kept exactly.
 - **Reported, not bars:** tree 4-3's posterior; the fire / cut split of emptied subplots.
 
+**D90 amendment 1 (2026-11-11; while building, before any result): the slots of the median bar.** "The per-slot median lies within its draws' range" is measured at imputed in-span slots where all 9 draws exist. With only 2 or 3 existing draws, even exact sampling puts the median outside their range about 25 % of the time; with 9 it is about 2 x 0.5^9 = 0.4 %. The 99 % level and the ±5 % tolerance are unchanged. `nimiwae90_check.py` implements the three product checks; the fire / cut split is measured at cutoff slots whose counted neighbours were at least half recorded dead by fire.
+
 **D89 withdrawn (2026-11-11, user: "forget about MAR then"; not run).** P(R | X) is FIA's fixed design rule: nothing in it can be maximised, and it cannot separate imputed small saplings from observed ones (microplot saplings are below the subplot limit too); MAR would drop the true "below the limit" information (D55: basal area 1.29). The `--censor` setting and its verifier checks stay in the code; `PROBE=d89` is not to be run.
 
 ## D89 — The MAR arm again, on today's model: default and deep networks (user, 2026-11-11: "worth running an alltree normal vs deep comparison with MAR"; recorded before any run)

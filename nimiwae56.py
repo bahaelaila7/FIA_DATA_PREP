@@ -24,6 +24,23 @@ TRT = [10, 20, 30, 40, 50]; DST = [10, 20, 30, 40, 50, 60, 70, 80, 90]
 COV = ['comp', 'stems', 'tma', 'ppa', 'vpa', 'nbs', 'mnbs', 'nbp', 'mnbp', 'nbn', 'can', 'mcan', 'tyr', 'dt'] + \
       [f'trt{c}' for c in TRT] + [f'dst{c}' for c in DST]
 NCOV = len(COV)
+# D90 item 4: neighbour fates (nimiwae90_frame.py): leave-one-out counts of the subplot's trees alive at its previous visit, by outcome recorded at
+# this visit, for trees below (s) and at or above (t) the subplot tally level; channels = shares of the counted trees, then log1p(count) / 3
+NF_GROUPS = ['fire', 'wthr', 'biot', 'othr', 'cut']
+NF_RAW = [f'nf_{g}_{l}' for l in ('s', 't') for g in NF_GROUPS] + ['nf_n_s', 'nf_n_t']
+NNF = len(NF_RAW)
+
+def frame_rules(vocab):
+    """(d90, nbfate) of a vocabulary (D90); both off when it has no 'frame' entry"""
+    fr = (vocab or {}).get('frame', {}); return bool(fr.get('d90')), bool(fr.get('nbfate'))
+
+def nf_channels(seq):
+    """the NNF neighbour-fate channels, in NF_RAW order: shares of counted neighbours (0 when none were counted), then log1p(counted) / 3"""
+    out = []
+    for l in ('s', 't'):
+        n = seq[f'nf_n_{l}'].fillna(0).to_numpy(float)
+        out += [seq[f'nf_{g}_{l}'].fillna(0).to_numpy(float) / np.maximum(n, 1.0) for g in NF_GROUPS]
+    return out + [np.log1p(seq[f'nf_n_{l}'].fillna(0).to_numpy(float)) / 3 for l in ('s', 't')]
 DMG_GROUPS = [1, 2, 3, 4, 5, 6, 7, 8, 9]       # DAMAGE_AGENT_CD // 10000: insect, disease, fire, animal, abiotic, competition, human, multi, other
 NDQ = len(DMG_GROUPS) + 1 + 2 + 3 + 1          # encoder damage channels: groups, recorded mask, broken (+mask), cull class one-hot, mask
 NSUMM = 9
@@ -35,13 +52,24 @@ def ls_dia(lD):
     return 0.5 * torch.log(0.02 ** 2 + (0.06 / torch.exp(lD)) ** 2)
 
 # ------------------------------------------------------------------------------------------------------------------------------- data
-def build(seq: pd.DataFrame, vocab=None):
+def build(seq: pd.DataFrame, vocab=None, frame=None):
     """Per-tree tensors [n, T_MAX]. Optional benchmark columns: hidden (real visit hidden), limit_in, lo_in, e_known, drop_false (tree),
-    rcd_override (tree), end_hidden (tree: hide the end evidence; absence uninformative from j on), cut_at (slot measdate: truncate)."""
+    rcd_override (tree), end_hidden (tree: hide the end evidence; absence uninformative from j on), cut_at (slot measdate: truncate).
+    frame (D90; only when the vocabulary is made here, i.e. for training; otherwise vocab['frame'] decides): {'d90': True} measures a sized
+    closure and puts the graduation cutoff on its later slots (d90_meas, d90_cut, old_list); {'nbfate': True} appends the neighbour-fate
+    channels NF to the covariates (nf_* columns). Off by default: older vocabularies and checkpoints build exactly as before."""
     seq = seq.sort_values(K_ + ['measdate']).copy()
     if vocab is None:
         vocab = {c: {v: i + 1 for i, v in enumerate(sorted(seq[c].dropna().unique()))} for c in ('spcd', 'spgrpcd', 'epa_l3', 'major_spgrpcd', 'fortypcd')}
         vocab['_norm'] = {c: (float(seq[c].mean()), float(seq[c].std()) or 1.0) for c in NORM_COLS}
+        fr = {k: True for k, v in (frame or {}).items() if v}
+        assert set(fr) <= {'d90', 'nbfate'}, f'unknown frame rule {fr}'
+        if fr: vocab['frame'] = fr                                                                    # recorded only when on: older vocabularies stay identical
+    else:
+        assert not frame, 'frame rules are fixed by the vocabulary (set vocab["frame"] for inference with another rule)'
+    d90, nbf = frame_rules(vocab)
+    if d90: assert {'d90_meas', 'd90_cut', 'old_list', 's0_dia', 's0_ht', 'thr_subp'} <= set(seq.columns), 'D90 frame rule on a frame without its columns (nimiwae90_frame.py)'
+    if nbf: assert set(NF_RAW) <= set(seq.columns), 'neighbour fates on a frame without them (nimiwae90_frame.py)'
     t = (pd.to_datetime(seq.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=1) / 365.25
     g = seq.groupby(K_, sort=False); tid = g.ngroup().to_numpy(); pos = g.cumcount().to_numpy()
     assert pos.max() < T_MAX, f'more slots ({pos.max() + 1}) than T_MAX'
@@ -54,6 +82,10 @@ def build(seq: pd.DataFrame, vocab=None):
     kind = seq.slot_kind.to_numpy()
     rec_any = kind == 'real'; real = rec_any & ~hid
     dia, ht = seq.dia.to_numpy(float), seq.ht.to_numpy(float)
+    if d90:                                                                                           # D90 item 1 (D65 am. 2): a sized closure is a measurement
+        meas = seq.d90_meas.fillna(False).to_numpy(bool)
+        rec_any = rec_any | meas; real = rec_any & ~hid
+        dia = np.where(meas, seq.s0_dia.to_numpy(float), dia); ht = np.where(meas, seq.s0_ht.to_numpy(float), ht)
     mD = real & ~np.isnan(dia); mH = real & ~np.isnan(ht)
     mcr = real & seq.cr.notna().to_numpy(); mcc = real & seq.cclcd.notna().to_numpy()
     def per_tree_minmax(mask, fn):
@@ -64,6 +96,8 @@ def build(seq: pd.DataFrame, vocab=None):
     rcd = seq.rcd_override.to_numpy(float) if 'rcd_override' in seq else seq.rcd0.to_numpy(float)
     thr_micro = seq.thr_micro.to_numpy(float)                                                       # design levels from the data (am. 9)
     limit = seq.limit_in.to_numpy(float) if 'limit_in' in seq else np.where(rcd == 2, thr_micro, seq.thr_in.to_numpy(float))
+    d90cut = seq.d90_cut.fillna(False).to_numpy(bool) if d90 else np.zeros(N, bool)
+    if d90: limit = np.where(d90cut, seq.thr_subp.to_numpy(float), limit)                          # D90 item 2: a graduate would be tallied at subplot level
     micro = limit <= thr_micro + 1e-9                                                                 # tallied at the design's smallest level
     lo = seq.lo_in.to_numpy(float) if 'lo_in' in seq else np.full(N, np.nan)
     cst = seq.cond_status.to_numpy(float)
@@ -108,6 +142,7 @@ def build(seq: pd.DataFrame, vocab=None):
     post = pos > L_
     ign_after = np.isin(fate, ['censored_procedural', 'censored_procedural_unrecorded', 'censored_shrank', 'censored_nonsampled']) | end_hidden   # am. 5: code 9 = no information
     mode[post & ign_after] = MODE['ignore']
+    if d90: mode[d90cut & post & sampled] = MODE['cutoff']                                         # D90 item 2 (D65 am. 1 / 5): no graduate found -> below 5 in or gone
     mode[missed_prev] = MODE['missed']
     # pre-debut visits that carry NO information (user): procedural change (8) / previously non-sampled area (9): all earlier visits;
     # missed tallies (3 / 6 / 7): every visit BEFORE the missed one (the tree may have been missed earlier too; inferred back)
@@ -147,7 +182,7 @@ def build(seq: pd.DataFrame, vocab=None):
              cc=mat(np.where(mcc, seq.cclcd.to_numpy(float), 0)), mcc=mat(mcc), v=mat(np.ones(N)), hid=mat(hid), real=mat(real),
              sampled=mat(sampled), psamp=mat(psamp), llim=mat(np.log(limit - HALF_UNIT)), llo=mat(np.log(lo - HALF_UNIT), -20.0), fmp=mat(fmp),
              lex=mat(np.log(thr_micro - HALF_UNIT)),                                                   # existence = qualifies at the smallest level
-             ev=mat(ev), mode=mat(mode), cov=np.stack([mat(cov[c]) for c in COV], -1),
+             ev=mat(ev), mode=mat(mode), cov=np.stack([mat(cov[c]) for c in COV] + ([mat(x) for x in nf_channels(seq)] if nbf else []), -1),
              in_span=mat(in_span),
              dmg=np.stack([mat(dmg[:, j]) for j in range(len(DMG_GROUPS))], -1), m_dmg=mat(m_dmg), brk=mat(brk), m_brk=mat(m_brk),
              cl=mat(cl), m_cl=mat(m_cl))
@@ -168,6 +203,7 @@ def build(seq: pd.DataFrame, vocab=None):
              rcd=np.nan_to_num(rc0, nan=0).clip(0, 9).astype(int), f=f_idx, l=l_idx, cause=tree_cause, moved=tree_moved.astype(int),
              ndef=(endpos >= 0).astype(int))
     longs = ('spc', 'sp', 'l3', 'maj', 'fty', 'scl', 'phy', 'rcd', 'f', 'l', 'cause', 'moved', 'ndef')
+    if d90: X['old_list'] = mat(seq.old_list.fillna(False).to_numpy(bool))                          # D90 item 3: stand totals use one list per visit
     T = {k: torch.tensor(np.array(v), dtype=torch.long if k in longs else torch.float32) for k, v in {**X, **S}.items()}
     T['ev'] = T['ev'].long(); T['mode'] = T['mode'].long(); T['cl'] = T['cl'].long()
     return T, vocab, seq.assign(_tid=tid, _pos=pos)
@@ -197,18 +233,19 @@ NQ = 15 + len(EV) + len(MODE)
 class NIMIWAE56(nn.Module):
     """censor: 'known' (FIA design rule as an observed inequality, no learned missingness) | 'mar' (existence labels only).
     growth: 'flex' (per-slot increments from the decoder on z + context) | 'struct' (Δt · exp(vigour(z) + g(size, species) + c(context)))."""
-    def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2):
+    def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False):
         super().__init__()
         assert censor in ('known', 'mar') and growth in ('flex', 'struct')
         s.censor, s.growth, s.noise, s.prior_ctx = censor, growth, noise, prior_ctx
+        s.nbfate = nbfate; nc = s.ncov = NCOV + (NNF if nbfate else 0)                               # D90: the neighbour-fate channels widen every covariate input
         d = s.d_model = d_model; s.n_layers = layers                                                  # D82: width and depth (defaults: the D55-D80 network)
         s.st_q = Static(nsp, nl3, nmaj, nfty, nspc, d=d); s.ercd = nn.Embedding(10, 4); s.ecc = nn.Embedding(6, 3)
-        s.qin = nn.Linear(NCOV + NQ + 4 + 3 + NDQ, d); s.qtr = tenc(d, layers); s.qout = nn.Linear(d, 2 * DZ)
+        s.qin = nn.Linear(nc + NQ + 4 + 3 + NDQ, d); s.qtr = tenc(d, layers); s.qout = nn.Linear(d, 2 * DZ)
         s.st_p = Static(nsp, nl3, nmaj, nfty, nspc, use_summ=False, d=d)                         # am. 4: no tree-own summaries
         s.prior = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 2 * DZ))
         if prior_ctx:                                                                                 # D57: prior over the known context sequence
-            s.pin = nn.Linear(NCOV, d); s.ptr = tenc(d, layers)
-        s.din = nn.Linear(NCOV, d); s.dz = nn.Linear(DZ, d); s.dtr = tenc(d, layers)
+            s.pin = nn.Linear(nc, d); s.ptr = tenc(d, layers)
+        s.din = nn.Linear(nc, d); s.dz = nn.Linear(DZ, d); s.dtr = tenc(d, layers)
         s.dout = nn.Linear(d, 2 + 3 + 1 + 5 + len(DMG_GROUPS) + 1 + 3)            # dD, dH (flex) | (survive, die, cut) | cr | cclcd | damage | broken | cull
         with torch.no_grad():
             s.dout.bias.zero_(); s.dout.bias[0] = -0.5; s.dout.bias[1] = 1.5; s.dout.bias[2] = 3.0
@@ -216,7 +253,7 @@ class NIMIWAE56(nn.Module):
             s.gv = nn.Linear(DZ, 2)                                                   # vigour (log scale) for DIA, HT
             s.gs = nn.Sequential(nn.Linear(2 + 8, 32), nn.GELU(), nn.Linear(32, 2))   # size response: [log D_prev, log H_prev, species emb]
             s.gsp = nn.Embedding(nspc + 1, 8)
-            s.gc = nn.Sequential(nn.Linear(NCOV + d, 64), nn.GELU(), nn.Linear(64, 2))   # context response (no z)
+            s.gc = nn.Sequential(nn.Linear(nc + d, 64), nn.GELU(), nn.Linear(64, 2))   # context response (no z)
             s.g0 = nn.Linear(DZ + d, 2)                                               # initial size at slot 0 (DIA may be < 1 in)
             with torch.no_grad():
                 for m_ in (s.gs[-1], s.gc[-1]): m_.weight.zero_(); m_.bias.zero_()
@@ -399,7 +436,7 @@ class NIMIWAE56(nn.Module):
 
 def make_model(vocab, censor='known', growth='flex', noise=True, prior_ctx=False):
     m = NIMIWAE56(len(vocab['spgrpcd']), len(vocab['epa_l3']), len(vocab['major_spgrpcd']), len(vocab['fortypcd']) + 1, len(vocab['spcd']),
-                  censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx)
+                  censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx, nbfate=frame_rules(vocab)[1])
     m.vocab = vocab; m.cfg = dict(censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx); return m
 
 def wmedian(X, w):
@@ -427,53 +464,57 @@ def impute(model, B, K=100, bs=512, nsamp=200, w_int=None, age='draws'):
     exact grid and the rest by draws (nimiwae70.posterior_grid).
     D81: per-tree point summaries shrink old trees toward the middle (80+ yr: median bias about -18 yr); never build age distributions or cohort
     birth dates from them, use sample_lineages (docs/NIMIWAE_AGE_LIMITS.md)."""
-    w_int = w_int or {'pre': (1.0, 1.0), 'post': (1.0, 1.0)}
     keys = ('pE', 'pDie', 'pCut', 'lD_u', 'lD_raw', 'BA_raw', 'lD', 'lH', 'q10', 'q90', 'BA', 'in_span')
     out = {k: [] for k in keys}
-    ar = torch.arange(T_MAX); dev = next(model.parameters()).device
+    dev = next(model.parameters()).device
     for i in range(0, B['v'].shape[0], bs):
         b = sub(B, slice(i, i + bs)); bd = {k: v.to(dev) for k, v in b.items()}                        # the network may sit on a GPU; the arithmetic below stays on the CPU
         if age == 'grid': o = model.posterior_grid(bd, K)
         else: assert age == 'draws', age; o = posterior_draws(model, bd, K)
         o = {k: v.cpu() if torch.is_tensor(v) else v for k, v in o.items()}
-        W, WaP1 = o['W'], o['WaP1']                                                                    # [K, n, E, 2], [K, n, T]
-        Kk, n = W.shape[:2]
-        eI = torch.arange(T_MAX + 1)[None, None, :, None]; tI = ar[None, None, None, :]
-        We = W.sum(-1)                                                                                 # [K, n, E]
-        pE = WaP1.sum(0)
-        gone = ((tI >= eI) & (eI < T_MAX)).float()
-        pDie = (W[..., 0][..., None] * gone).sum((0, 2)); pCut = (W[..., 1][..., None] * gone).sum((0, 2))
-        Wk = We.sum(-1)                                                                                # [K, n]
-        D, H = o['D'], o['H']
-        lD_u = torch.log(wmedian(D, Wk).clamp(min=1e-3))
-        Wc = WaP1; wsum = Wc.sum(0); Wc = Wc / wsum[None].clamp(min=1e-12); defined = wsum > 1e-9
-        def cmed(X):
-            Xs, ix = torch.sort(X, 0); cw = torch.cumsum(Wc.gather(0, ix), 0)
-            return Xs.gather(0, (cw < 0.5).sum(0, keepdim=True).clamp(max=X.shape[0] - 1))[0]
-        lDf, lHf = torch.log(D.clamp(min=1e-3)), torch.log(H.clamp(min=1.0))
-        lD, lH = cmed(lDf), cmed(lHf)
-        BA = (Wc * BA_K * D ** 2).sum(0)
-        sdm = torch.sqrt(torch.exp(2 * ls_dia(lDf)) + torch.exp(2 * o['lsdisc']))
-        q10, q90 = [], []
-        typ_pre = (ar[None] < b['f'][:, None]); typ_post = (ar[None] > b['l'][:, None])
-        for tt in range(T_MAX):
-            ks = torch.multinomial(Wc[:, :, tt].T + 1e-12, nsamp, replacement=True); arn = torch.arange(n)[:, None]
-            draw = lDf[:, :, tt].T[arn, ks] + sdm[:, :, tt].T[arn, ks] * torch.randn(n, nsamp)
-            small = lD[:, tt] < math.log(2.0)
-            wpre = torch.where(small, torch.tensor(float(w_int['pre'][0])), torch.tensor(float(w_int['pre'][1])))
-            wpost = torch.where(small, torch.tensor(float(w_int['post'][0])), torch.tensor(float(w_int['post'][1])))
-            wt = torch.where(typ_pre[:, tt], wpre, torch.where(typ_post[:, tt], wpost, torch.ones_like(wpre)))
-            draw = lD[:, tt, None] + wt[:, None] * (draw - lD[:, tt, None])
-            q = torch.quantile(draw, torch.tensor([0.1, 0.9]), dim=1); q10.append(q[0]); q90.append(q[1])
-        lD_b = obs_bounds(lD, b['lD'], b['mD'], monotone=True); lH_b = obs_bounds(lH, b['lH'], b['mH'], monotone=True)
-        lD_ub = obs_bounds(lD_u, b['lD'], b['mD'], lower=False)
-        sh = lD_b - lD; BAb = BA * torch.exp(2 * sh)
-        q10_, q90_ = torch.stack(q10, 1) + sh, torch.stack(q90, 1) + sh
-        undef = lambda X: torch.where(defined | (b['mD'] > 0), X, torch.full_like(X, float('nan')))
-        for k_, v_ in (('pE', pE), ('pDie', pDie), ('pCut', pCut), ('lD_u', lD_ub), ('lD_raw', undef(lD)), ('BA_raw', undef(BA)),
-                       ('lD', undef(lD_b)), ('lH', undef(lH_b)), ('q10', undef(q10_)), ('q90', undef(q90_)), ('BA', undef(BAb)), ('in_span', b['in_span'])):
-            out[k_].append(v_)
+        for k_, v_ in impute_from(o, b, nsamp, w_int).items(): out[k_].append(v_)
     return {k: torch.cat(v) for k, v in out.items()}
+
+def impute_from(o, b, nsamp=200, w_int=None):
+    """impute's per-slot summaries of one batch from its posterior o (posterior_draws, nimiwae70.posterior_grid or nimiwae70.products_batch, on the
+    CPU) and the batch b (CPU). D90: split out of impute so the products can take the summaries and the lineage draws from one draw set."""
+    w_int = w_int or {'pre': (1.0, 1.0), 'post': (1.0, 1.0)}
+    ar = torch.arange(T_MAX)
+    W, WaP1 = o['W'], o['WaP1']                                                                    # [K, n, E, 2], [K, n, T]
+    Kk, n = W.shape[:2]
+    eI = torch.arange(T_MAX + 1)[None, None, :, None]; tI = ar[None, None, None, :]
+    We = W.sum(-1)                                                                                 # [K, n, E]
+    pE = WaP1.sum(0)
+    gone = ((tI >= eI) & (eI < T_MAX)).float()
+    pDie = (W[..., 0][..., None] * gone).sum((0, 2)); pCut = (W[..., 1][..., None] * gone).sum((0, 2))
+    Wk = We.sum(-1)                                                                                # [K, n]
+    D, H = o['D'], o['H']
+    lD_u = torch.log(wmedian(D, Wk).clamp(min=1e-3))
+    Wc = WaP1; wsum = Wc.sum(0); Wc = Wc / wsum[None].clamp(min=1e-12); defined = wsum > 1e-9
+    def cmed(X):
+        Xs, ix = torch.sort(X, 0); cw = torch.cumsum(Wc.gather(0, ix), 0)
+        return Xs.gather(0, (cw < 0.5).sum(0, keepdim=True).clamp(max=X.shape[0] - 1))[0]
+    lDf, lHf = torch.log(D.clamp(min=1e-3)), torch.log(H.clamp(min=1.0))
+    lD, lH = cmed(lDf), cmed(lHf)
+    BA = (Wc * BA_K * D ** 2).sum(0)
+    sdm = torch.sqrt(torch.exp(2 * ls_dia(lDf)) + torch.exp(2 * o['lsdisc']))
+    q10, q90 = [], []
+    typ_pre = (ar[None] < b['f'][:, None]); typ_post = (ar[None] > b['l'][:, None])
+    for tt in range(T_MAX):
+        ks = torch.multinomial(Wc[:, :, tt].T + 1e-12, nsamp, replacement=True); arn = torch.arange(n)[:, None]
+        draw = lDf[:, :, tt].T[arn, ks] + sdm[:, :, tt].T[arn, ks] * torch.randn(n, nsamp)
+        small = lD[:, tt] < math.log(2.0)
+        wpre = torch.where(small, torch.tensor(float(w_int['pre'][0])), torch.tensor(float(w_int['pre'][1])))
+        wpost = torch.where(small, torch.tensor(float(w_int['post'][0])), torch.tensor(float(w_int['post'][1])))
+        wt = torch.where(typ_pre[:, tt], wpre, torch.where(typ_post[:, tt], wpost, torch.ones_like(wpre)))
+        draw = lD[:, tt, None] + wt[:, None] * (draw - lD[:, tt, None])
+        q = torch.quantile(draw, torch.tensor([0.1, 0.9]), dim=1); q10.append(q[0]); q90.append(q[1])
+    lD_b = obs_bounds(lD, b['lD'], b['mD'], monotone=True); lH_b = obs_bounds(lH, b['lH'], b['mH'], monotone=True)
+    lD_ub = obs_bounds(lD_u, b['lD'], b['mD'], lower=False)
+    sh = lD_b - lD; BAb = BA * torch.exp(2 * sh)
+    q10_, q90_ = torch.stack(q10, 1) + sh, torch.stack(q90, 1) + sh
+    undef = lambda X: torch.where(defined | (b['mD'] > 0), X, torch.full_like(X, float('nan')))
+    return {k_: v_ for k_, v_ in (('pE', pE), ('pDie', pDie), ('pCut', pCut), ('lD_u', lD_ub), ('lD_raw', undef(lD)), ('BA_raw', undef(BA)), ('lD', undef(lD_b)), ('lH', undef(lH_b)), ('q10', undef(q10_)), ('q90', undef(q90_)), ('BA', undef(BAb)), ('in_span', b['in_span']))}
 
 def obs_bounds(X, obs, m, monotone=False, lower=True):
     """Observation-consistent bounds (D54 am. 7) for imputed slots: lower = largest measurement at or before t, upper = smallest at or
@@ -523,30 +564,37 @@ def sample_lineages(model, B, n_draws=10, K=100, bs=512, age=None):
         if age == 'grid': d = model.lineage_draws_grid(bd, K, n_draws)
         else: assert age == 'draws', age; d = lineage_draws(model, bd, K, n_draws)
         if dev.type != 'cpu': d = {k: v.cpu() if torch.is_tensor(v) else v for k, v in d.items()}
-        e_, f_, n = d['e'], d['f'], b['v'].shape[0]
-        Dp, Hp = d['Dp'], d['Hp']                                                                      # [n, d, T]
-        nv = b['v'].sum(1).long()[:, None, None]
-        thr = torch.exp(b['lex'][:, :1])[:, None]                                                      # smallest-level threshold (- 0.05)
-        # one contiguous existence interval: from the first slot at the level OR with a visible record, until the end
-        cand = ((Dp >= thr) & d['born']) | ((b['real'] > 0)[:, None].expand(-1, n_draws, -1))          # D70: not before birth
-        first = torch.where(cand.any(-1), torch.argmax(cand.float(), -1), torch.full_like(e_, T_MAX))
-        ex = (ar[None, None] >= first[..., None]) & ((ar[None, None] < e_[..., None]) | (e_[..., None] == T_MAX)) & (ar[None, None] < nv)
-        lDp = torch.log(Dp.clamp(min=1e-3)); lHp = torch.log(Hp.clamp(min=1.0))
-        rs = lambda X: X.reshape(n * n_draws, T_MAX)
-        rep_ = lambda X: X[:, None].expand(-1, n_draws, -1).reshape(n * n_draws, T_MAX)
-        lDb = obs_bounds(rs(lDp), rep_(b['lD']), rep_(b['mD'])).reshape(n, n_draws, T_MAX)
-        lHb = obs_bounds(rs(lHp), rep_(b['lH']), rep_(b['mH'])).reshape(n, n_draws, T_MAX)
-        lDb = torch.maximum(lDb, torch.where(ex, torch.log(thr.expand_as(lDb) + HALF_UNIT), torch.full_like(lDb, -50.0)))   # >= level while existing
-        span = (b['in_span'] > 0)[:, None].expand(-1, n_draws, -1)
-        nan = torch.full_like(lDb, float('nan'))
-        outs['exists'].append(torch.where(span, ex.float(), nan))
-        outs['dia'].append(torch.where(span & ex, torch.exp(lDb), torch.where(span, torch.zeros_like(lDb), nan)))
-        outs['ht'].append(torch.where(span & ex, torch.exp(lHb), torch.where(span, torch.zeros_like(lHb), nan)))
-        start = torch.where(ex.any(-1), torch.argmax(ex.float(), -1), torch.full_like(e_, T_MAX))
-        outs['start'].append(start); outs['end'].append(e_); outs['cause'].append(torch.where(e_ < T_MAX, f_, torch.full_like(f_, -1)))
-        if 'age' in d: outs.setdefault('age', []).append(torch.where(span, d['age'], nan))              # years at every slot of the draw
-        if 'age_known_bias' in b: outs.setdefault('age_known_bias', []).append(b['age_known_bias'] > 0)   # D79: per tree, the age prior is a known exception
+        for k_, v_ in lineages_from(d, b, n_draws).items(): outs.setdefault(k_, []).append(v_)
     return {k: torch.cat(v).numpy() for k, v in outs.items()}
+
+def lineages_from(d, b, n_draws):
+    """sample_lineages' coherent draws of one batch from its lineage draws d (lineage_draws, nimiwae70.lineage_draws_grid or nimiwae70.products_batch,
+    on the CPU) and the batch b (CPU): tensors per key. D90: split out so the products take them from the same draw set as the summaries."""
+    ar = torch.arange(T_MAX); r = {}
+    e_, f_, n = d['e'], d['f'], b['v'].shape[0]
+    Dp, Hp = d['Dp'], d['Hp']                                                                      # [n, d, T]
+    nv = b['v'].sum(1).long()[:, None, None]
+    thr = torch.exp(b['lex'][:, :1])[:, None]                                                      # smallest-level threshold (- 0.05)
+    # one contiguous existence interval: from the first slot at the level OR with a visible record, until the end
+    cand = ((Dp >= thr) & d['born']) | ((b['real'] > 0)[:, None].expand(-1, n_draws, -1))          # D70: not before birth
+    first = torch.where(cand.any(-1), torch.argmax(cand.float(), -1), torch.full_like(e_, T_MAX))
+    ex = (ar[None, None] >= first[..., None]) & ((ar[None, None] < e_[..., None]) | (e_[..., None] == T_MAX)) & (ar[None, None] < nv)
+    lDp = torch.log(Dp.clamp(min=1e-3)); lHp = torch.log(Hp.clamp(min=1.0))
+    rs = lambda X: X.reshape(n * n_draws, T_MAX)
+    rep_ = lambda X: X[:, None].expand(-1, n_draws, -1).reshape(n * n_draws, T_MAX)
+    lDb = obs_bounds(rs(lDp), rep_(b['lD']), rep_(b['mD'])).reshape(n, n_draws, T_MAX)
+    lHb = obs_bounds(rs(lHp), rep_(b['lH']), rep_(b['mH'])).reshape(n, n_draws, T_MAX)
+    lDb = torch.maximum(lDb, torch.where(ex, torch.log(thr.expand_as(lDb) + HALF_UNIT), torch.full_like(lDb, -50.0)))   # >= level while existing
+    span = (b['in_span'] > 0)[:, None].expand(-1, n_draws, -1)
+    nan = torch.full_like(lDb, float('nan'))
+    r['exists'] = torch.where(span, ex.float(), nan)
+    r['dia'] = torch.where(span & ex, torch.exp(lDb), torch.where(span, torch.zeros_like(lDb), nan))
+    r['ht'] = torch.where(span & ex, torch.exp(lHb), torch.where(span, torch.zeros_like(lHb), nan))
+    start = torch.where(ex.any(-1), torch.argmax(ex.float(), -1), torch.full_like(e_, T_MAX))
+    r['start'] = start; r['end'] = e_; r['cause'] = torch.where(e_ < T_MAX, f_, torch.full_like(f_, -1))
+    if 'age' in d: r['age'] = torch.where(span, d['age'], nan)              # years at every slot of the draw
+    if 'age_known_bias' in b: r['age_known_bias'] = b['age_known_bias'] > 0   # D79: per tree, the age prior is a known exception
+    return r
 
 def expansion(exists, tpa_tree):
     """Per-acre expansion of one tree at one visit (D54 am. 9; nothing hard-coded): the TPA_UNADJ of the tree's record on the LARGEST
@@ -569,6 +617,7 @@ def stand_totals(model, seq, n_draws=50, K=100, by=('statecd', 'unitcd', 'county
     tpa_tree = pd.Series(np.where(real, sq.tpa.to_numpy(float), np.nan), index=ti).groupby(level=0).min().reindex(range(B['v'].shape[0])).to_numpy()[ti]
     ex = np.nan_to_num(L['exists'][ti, :, po], nan=0) > 0; dia = np.nan_to_num(L['dia'][ti, :, po], nan=0)    # [rows, draws]
     w = expansion(ex, tpa_tree[:, None])
+    if 'old_list' in B: w = w * (1.0 - B['old_list'].numpy()[ti, po])[:, None]                   # D90 item 3: one sapling list per visit (the moved microplot's)
     ba = BA_K * dia ** 2 * w
     sap = dia < sq.thr_subp.to_numpy(float)[:, None]
     keys = sq[list(by) + list(group_cols)].reset_index(drop=True)
