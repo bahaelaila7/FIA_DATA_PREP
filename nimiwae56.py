@@ -517,10 +517,12 @@ def sample_lineages(model, B, n_draws=10, K=100, bs=512, age=None):
     age = age or ('grid' if getattr(model, 'age', False) else 'draws')
     outs = {k: [] for k in ('exists', 'dia', 'ht', 'start', 'end', 'cause')}
     ar = torch.arange(T_MAX)
+    dev = next(model.parameters()).device
     for i in range(0, B['v'].shape[0], bs):
-        b = sub(B, slice(i, i + bs))
-        if age == 'grid': d = model.lineage_draws_grid(b, K, n_draws)
-        else: assert age == 'draws', age; d = lineage_draws(model, b, K, n_draws)
+        b = sub(B, slice(i, i + bs)); bd = {k: v.to(dev) for k, v in b.items()} if dev.type != 'cpu' else b   # the network may sit on a GPU (as impute); the rest stays on the CPU
+        if age == 'grid': d = model.lineage_draws_grid(bd, K, n_draws)
+        else: assert age == 'draws', age; d = lineage_draws(model, bd, K, n_draws)
+        if dev.type != 'cpu': d = {k: v.cpu() if torch.is_tensor(v) else v for k, v in d.items()}
         e_, f_, n = d['e'], d['f'], b['v'].shape[0]
         Dp, Hp = d['Dp'], d['Hp']                                                                      # [n, d, T]
         nv = b['v'].sum(1).long()[:, None, None]
