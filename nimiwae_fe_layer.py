@@ -60,6 +60,7 @@ def predict_biomass(t, A):
 
 
 TG_DIST_MAX = 4                   # triple-goal size groups: visits before the first / after the last record, 4 = 4 or more
+REF_CLS = [0, 5, 7, 10, 15, 999]  # triple-goal size groups: DIA class of the bounding record (the first for pre slots, the last for post slots)
 D_CLS = [0, 5, 10, 15, 999]       # triple-goal age groups: DIA class at the first record
 
 
@@ -73,7 +74,7 @@ def _triple_goal(df, stat, draws, groups):
     """Shen & Louis (1998): within each group the values reproduce the pooled posterior draws' distribution and keep the order of `stat`
     (here the posterior median): rank r of n -> the ensemble's quantile at (r - 0.5) / n"""
     out = pd.Series(np.nan, index=df.index)
-    for _, g in df.groupby(groups):
+    for _, g in df.groupby(groups, dropna=False):                                                       # a missing key is a group of its own
         u = (g[stat].rank(method='average').to_numpy() - 0.5) / len(g)
         out[g.index] = _quantiles(g[draws].to_numpy().ravel(), u)
     return out
@@ -104,35 +105,40 @@ def rows_tg(L, draws):
     record), made monotone within each tree and kept within its own records; heights follow through the draws' height-diameter slope; ages per
     tree at its first record (wood x planted-model x DIA class), later ages by elapsed time, never younger than breast height at its first row"""
     R, _ = rows_median(L)
-    f = L[L.first_real].groupby(K).agg(f=('slot', 'first'), d_first=('lD_obs', lambda x: np.exp(x.iloc[0])), a50_f=('age_q50', 'first')).reset_index()
-    l_ = L[L.last_real].groupby(K).agg(l=('slot', 'first'), d_last=('lD_obs', lambda x: np.exp(x.iloc[0]))).reset_index()
+    dobs = np.exp(L.lD_obs.where(L.mD > 0))                                                             # recorded DIA (NaN where the record has none)
+    f = L[L.first_real].assign(_d=dobs).groupby(K).agg(f=('slot', 'first'), d_first=('_d', 'first'), a50_f=('age_q50', 'first')).reset_index()
+    l_ = L[L.last_real].assign(_d=dobs).groupby(K).agg(l=('slot', 'first'), d_last=('_d', 'first')).reset_index()
     R = R.merge(f, on=K, how='left').merge(l_, on=K, how='left')
     imp = R.kind.isin(['nimiwae_pre', 'nimiwae_post'])
     R['dist'] = np.where(R.kind == 'nimiwae_pre', R.f - R.slot, np.where(R.kind == 'nimiwae_post', R.slot - R.l, 0)).clip(max=TG_DIST_MAX)
+    R['wood'] = R.sftwd_hrdwd.fillna('U')                                                                # a missing wood type is its own group, never dropped
+    ref = np.where(R.kind == 'nimiwae_pre', R.d_first, R.d_last); R['rcls'] = pd.cut(pd.Series(ref, index=R.index), REF_CLS, right=False, labels=False).fillna(-1)
     lcols = [f'_ld{j}' for j in range(draws)]
     for j in range(draws): R[lcols[j]] = np.log(R[f'dia_d{j}'].where(R[f'dia_d{j}'] > 0))
     R['tg_ld'] = np.nan
-    R.loc[imp, 'tg_ld'] = _triple_goal(R[imp], 'lD', lcols, ['kind', 'sftwd_hrdwd', 'dist'])
+    R.loc[imp, 'tg_ld'] = _triple_goal(R[imp], 'lD', lcols, ['kind', 'wood', 'dist', 'rcls'])
+    R.loc[imp, 'tg_ld'] = R.loc[imp, 'tg_ld'].fillna(R.loc[imp, 'lD'])                                   # a group without draws keeps the median
     pre = R.kind == 'nimiwae_pre'; post = R.kind == 'nimiwae_post'
-    R.loc[pre, 'tg_ld'] = np.minimum(R.loc[pre, 'tg_ld'], np.log(R.loc[pre, 'd_first']))                  # below the first record
-    R.loc[post, 'tg_ld'] = np.maximum(R.loc[post, 'tg_ld'], np.log(R.loc[post, 'd_last']))                # above the last record
+    R.loc[pre, 'tg_ld'] = np.fmin(R.loc[pre, 'tg_ld'], np.log(R.loc[pre, 'd_first']))                    # below the first record (if it has a DIA)
+    R.loc[post, 'tg_ld'] = np.fmax(R.loc[post, 'tg_ld'], np.log(R.loc[post, 'd_last']))                  # above the last record (if it has a DIA)
     R['tg_ld'] = R['tg_ld'].clip(lower=np.log(1.0))
     sp = R[pre].sort_values(K + ['slot'], ascending=[True] * len(K) + [False]); R.loc[sp.index, 'tg_ld'] = sp.groupby(K).tg_ld.cummin()   # earlier never larger
     so = R[post].sort_values(K + ['slot']); R.loc[so.index, 'tg_ld'] = so.groupby(K).tg_ld.cummax()                                      # later never smaller
     x = R[imp & (R.dia_d0 > 0) & (R.ht_d0 > 0)]                                                                                          # the draws' HT-DIA slope
-    slope = {w: float(np.polyfit(np.log(g.dia_d0) - g.lD, np.log(g.ht_d0) - g.lH, 1)[0]) if len(g) > 30 else 0.5 for w, g in x.groupby('sftwd_hrdwd')}
-    b = R.sftwd_hrdwd.map(slope).fillna(0.5)
+    slope = {w: float(np.polyfit(np.log(g.dia_d0) - g.lD, np.log(g.ht_d0) - g.lH, 1)[0]) if len(g) > 30 else 0.5 for w, g in x.groupby('wood')}
+    b = R.wood.map(slope).fillna(0.5)
     R.loc[imp, 'dia'] = np.exp(R.loc[imp, 'tg_ld']); R.loc[imp, 'ht'] = np.exp(R.loc[imp, 'lH'] + b[imp] * (R.loc[imp, 'tg_ld'] - R.loc[imp, 'lD']))
     # ages: one value per tree at its first record
-    fr = L[L.first_real].copy(); fr['dcls'] = pd.cut(np.exp(fr.lD_obs), D_CLS, right=False, labels=False)
+    fr = L[L.first_real].copy(); fr['wood'] = fr.sftwd_hrdwd.fillna('U')
+    fr['dcls'] = pd.cut(np.exp(np.where(fr.mD > 0, fr.lD_obs, fr.lD)), D_CLS, right=False, labels=False)  # the first record's DIA, else its median
     acols = [f'age_d{j}' for j in range(draws)]
-    fr['tg_af'] = _triple_goal(fr, 'age_q50', acols, ['sftwd_hrdwd', 'af_P', 'dcls'])
+    fr['tg_af'] = _triple_goal(fr, 'age_q50', acols, ['wood', 'af_P', 'dcls']).fillna(fr.age_q50)
     R = R.merge(fr[K + ['tg_af']], on=K, how='left')
     first_row = R.groupby(K).age_q50.transform('min')                                                    # the tree's earliest drawn row (median ages are exact offsets)
     lo = (R.a50_f - first_row) + R.l0                                                                     # at its first row it must be past breast height
     R['tg_af'] = np.maximum(R.tg_af, lo.groupby([R[c] for c in K]).transform('max'))
     R['age_calc'] = R.tg_af + (R.age_q50 - R.a50_f)
-    return R.drop(columns=lcols), None
+    return R.drop(columns=lcols + ['wood', 'rcls']), None
 
 
 def build(a):
