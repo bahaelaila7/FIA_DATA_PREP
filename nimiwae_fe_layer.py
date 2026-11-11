@@ -40,6 +40,7 @@ def allometry(rec):
                 if len(x) < ALLO_MIN: continue
                 X = np.column_stack([np.ones(len(x))] + [x[c].to_numpy() for c in cols]); y = x.ly.to_numpy()
                 b, *_ = np.linalg.lstsq(X, y, rcond=None); r = y - X @ b
+                if form == 'dh' and b[2] < 0: continue                                                   # taller never means lighter: the DIA-only form stands in
                 rows.append(dict(level=level, group=str(g), form=form, n=len(x), b0=b[0], b_d=b[1], b_h=b[2] if form == 'dh' else 0.0,
                                  smear=float(np.mean(np.exp(r))), r2=float(1 - r.var() / y.var())))
     return pd.DataFrame(rows)
@@ -184,6 +185,12 @@ def build(a):
         ratio = (R.drybio_fia / allo).where(fia); gk = [R[c] for c in K]
         rr = ratio.groupby(gk).ffill(); rr = rr.fillna(ratio.groupby(gk).bfill()).clip(ANCHOR_MIN, ANCHOR_MAX).fillna(1.0)
         R['drybio_g'] = np.where(fia, R.drybio_fia, allo * rr)
+        # monotone against the tree's own records, as the sizes (the ratio clip can leave an imputed visit just above its record)
+        rb = R.drybio_g.where(fia); fb = rb.groupby(gk).transform('first'); lb = rb.groupby(gk).transform('last')
+        pre_b, post_b = R.intro_type.eq('nimiwae_pre'), R.intro_type.eq('nimiwae_post')
+        R.loc[pre_b, 'drybio_g'] = np.fmin(R.loc[pre_b, 'drybio_g'], fb[pre_b]); R.loc[post_b, 'drybio_g'] = np.fmax(R.loc[post_b, 'drybio_g'], lb[post_b])
+        sp = R[pre_b].iloc[::-1]; R.loc[sp.index, 'drybio_g'] = sp.groupby([sp[c] for c in K]).drybio_g.cummin()
+        so = R[post_b]; R.loc[so.index, 'drybio_g'] = so.groupby([so[c] for c in K]).drybio_g.cummax()
         R['biomass_source'] = np.where(fia, 'fia', np.where(ratio.groupby(gk).transform('count') > 0, asrc + '_anchored', asrc))
         R['plt_cn'] = R['statecd'].astype(int).astype(str) + '_' + R['unitcd'].astype(int).astype(str) + '_' + R['countycd'].astype(int).astype(str) + '_' + R['plot'].astype(int).astype(str)
         R = R.sort_values(K + ['measdate']).reset_index(drop=True)
