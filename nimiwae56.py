@@ -689,6 +689,8 @@ def bench_end(seq: pd.DataFrame) -> pd.DataFrame:
                           else np.where(np.isin(b.terminal_fate, CUT_FATES) | (b.dead_agent == 80), 1.0, 0.0))
         b['end_hidden'] = True; b['terminal_fate'] = 'censored_procedural'; b['dead_invyr'] = np.nan; b['dead_md'] = pd.NaT; b['dead_agent'] = np.nan; b['s0_md'] = pd.NaT
         b['truth_E'] = np.where(at, b._truth, np.nan); b['truth_cut'] = np.where(at & (b._truth == 0), b.truth_cut, np.nan)
+        for c_ in ('d90_meas', 'd90_cut'):                                                        # D90 review: a later closure measurement / cutoff is the tree's own information too
+            if c_ in b: b[c_] = b[c_].fillna(False).astype(bool) & (b.invyr < b._j)
         b['tree'] = b.tree * 16 + int(i)
         out.append(b.drop(columns=['_rk', '_nr', '_truth', '_i']))
     return pd.concat(out, ignore_index=True)

@@ -37,6 +37,8 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  (lineages.parquet + meta.json): one draw set per batch, K = LAYER_K (default 2000), the D90 closure / cutoff rule at inference.
 #                  Then D90's product checks (out/layer_ga_d90/d90_check.json). Build this bundle from the d90 frame. Resumable per chunk.
 #                  Copy out/layer_ga_d90 back; the FE tables are built locally (nimiwae_fe_layer.py).
+#   POST=d90e1     no training (D90 am. 3): E1 of out/d90_frame and out/d90_nbfate at epoch 60 rescored with instance rows (scored + unused held
+#                  plots, 3 scoring seeds), then the paired plot bootstrap of the difference (out/d90_e1.json).
 #   PROBE=d90      DECISIONS D90 on fold 0, D86's setup (Q=flow D74 D76 D85, every fit tree, default network, PyTorch), 60 epochs (checkpoints
 #                  24 / 36 / 48 / 60): arm frame (--d90 1) and arm nbfate (--d90 1 --nbfate 1), into out/d90_{frame,nbfate}; then the bars against
 #                  out/d86_alltrees (it must be here, scored at 60) into out/d90_compare.json. Build this bundle from the d90 frame. Resumable per epoch.
@@ -130,6 +132,15 @@ if [ -n "$LAYER" ]; then
     || { echo "the layer FAILED: rerun LAYER=ga (finished chunks are kept)"; exit 1; }
   python -I nimiwae90_check.py --layer "$LO" --data data | tail -40 || { echo "a D90 product check FAILED: see $LO/d90_check.json (copy $LO back anyway)"; exit 1; }
   echo "done: copy $LO back"
+  exit 0
+fi
+if [ "$POST" = d90e1 ]; then
+  for r in out/d90_frame out/d90_nbfate; do [ -f "$r/f0_age1/model_e60.pt" ] || { echo "missing $r/f0_age1/model_e60.pt"; exit 1; }; done
+  echo "D90 am. 3: E1 instance rows of both arms at epoch 60 (scored and unused held plots, 3 scoring seeds), then the bootstrap"
+  printf '%s\n' out/d90_frame out/d90_nbfate | xargs -P 2 -L 1 --process-slot-var=SLOT bash -c 'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --fold 0 --rescore-e1 $0 --device '"$D --threads $T" \
+    || { echo "an E1 rescore FAILED; rerun POST=d90e1"; exit 1; }
+  python -I nimiwae70_cv.py --out out --compare-e1 || { echo "the E1 comparison FAILED"; exit 1; }
+  echo "done: copy out/d90_e1.json and out/d90_*/f0_age1/e1_e60.parquet back"
   exit 0
 fi
 if [ "$PROBE" = d90 ]; then
