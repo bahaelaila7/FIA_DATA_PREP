@@ -81,7 +81,7 @@ class Context:
         s.tree = r.tree.to_numpy(np.int64); s.len = np.bincount(gid); s.start = np.concatenate([[0], np.cumsum(s.len)[:-1]])
         s.keys = r.loc[np.concatenate([[True], gid[1:] != gid[:-1]]), SUBP_K + ['invyr']].assign(_gid=np.arange(len(s.len))).reset_index(drop=True)
         s.R = torch.cat([torch.zeros(1, len(NB_F)), torch.tensor(X)]); s._dev = {}
-        s.uid = int(zlib.crc32(np.ascontiguousarray(s.tree).tobytes()) ^ len(s.tree))             # which table an index was built against (Level2 checks it)
+        s.uid = int((zlib.crc32(np.ascontiguousarray(s.tree).tobytes()) ^ len(s.tree)) & 0x7fffffff)             # which table an index was built against (Level2 checks it)
         s.own = pd.Series(rec, index=q.index)                                              # the slots at which a lineage has a record of its own
     def R_on(s, dev):
         if dev not in s._dev: s._dev = {dev: s.R.to(dev)}
