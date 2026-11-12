@@ -487,9 +487,14 @@ if len(sys.argv) > 1:
         lk2 = sum(int(o_ in set(ctx.tree[x_[x_ > 0] - 1].tolist())) for o_, x_ in zip(sz.tree.to_numpy(), nz2))
         check('D91: a benchmark copy reads its original\'s neighbours and never its own (hidden) records', lk == 0 and lk2 == 0 and len(sb) > 0, f'{len(sb):,} end-benchmark slots, {len(sz):,} size-benchmark slots')
         Bq_, _, _ = A.build(f9, {**v9, 'frame': {'d90': True, 'nbfate': True}})
+        M.set_context(f9[f9.plot_key.isin(pk9[:30])]); stale = False
+        try: m26p = A.make_model(vp); m26p.l2q(Bp)
+        except AssertionError: stale = True
+        M.set_context(f9)
+        check('D91: tensors built against one record table are refused under another', stale)
         Bh_, _, _ = A.build(f9, {**v9, 'frame': {'d90': True, 'pool': True, 'nohand': True}}); hi_ = [M.COV.index(c_) for c_ in M.HAND_NB]; ot_ = [j_ for j_ in range(M.NCOV) if j_ not in hi_]
         check('D91: nohand zeroes the hand-built neighbour covariates and nothing else; pool leaves every earlier tensor as it was',
-              float(Bh_['cov'][..., hi_].abs().max()) == 0.0 and torch.equal(Bh_['cov'][..., ot_], B1['cov'][..., ot_]) and all(torch.equal(Bp[k_], Bq_[k_]) for k_ in Bq_) and set(Bp) - set(Bq_) == {'nbi', 'nbc'})
+              float(Bh_['cov'][..., hi_].abs().max()) == 0.0 and torch.equal(Bh_['cov'][..., ot_], B1['cov'][..., ot_]) and all(torch.equal(Bp[k_], Bq_[k_]) for k_ in Bq_) and set(Bp) - set(Bq_) == {'nbi', 'nbc', 'ctx_uid'})
     zf = torch.zeros(1, Bf['v'].shape[0], M.DZ)
     mf = A.make_model(vf); af = mf.ages(zf, Bf).detach()[0].numpy(); ti, po = sf_._tid.to_numpy(), sf_._pos.to_numpy(); sa = sf_.assign(a=af[ti, po], yr=(pd.to_datetime(sf_.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=365.25))
     r_ = sa.groupby(M.K_).apply(lambda g: float(((g.a - g.a.iloc[0]) - (g.yr - g.yr.iloc[0])).abs().max()), include_groups=False).max()
