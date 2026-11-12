@@ -12,13 +12,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def read_arm(d, epochs):
     """one arm's state from its folder"""
-    hist, line1 = [], ''
+    hist, line1, stopped = [], '', False
     try:
         for ln in open(f'{d}/run.log', errors='replace'):
             if ln.startswith('{"epoch"') and '"loss"' in ln:
                 try: hist.append(json.loads(ln[:ln.rindex('}') + 1]))
                 except ValueError: pass
             elif ln.startswith('train trees'): line1 = ln.strip()[:260]
+            stopped = ln.startswith('stopped on request')                                    # true when it is the last line: a clean stop, not resumed since
     except OSError: pass
     def js(name, default):
         try: return json.load(open(f'{d}/{name}'))
@@ -35,7 +36,7 @@ def read_arm(d, epochs):
         ck[ep] = {k: c.get(k) for k in ('E1', 'E2', 'E3', 'mae_lD', 'E2_fire', 'E3_nbgone')}
         ck[ep]['G1'] = (s.get('G1') or {}).get('mae_joint'); ck[ep]['G5'] = (s.get('G5') or {}).get('cover80')
     return dict(name=os.path.basename(os.path.dirname(d)) + '/' + os.path.basename(d),
-                epochs_done=n, epochs=epochs, done=done, last_update=last, age_s=time.time() - last if last else None,
+                epochs_done=n, epochs=epochs, done=done, stopped=bool(stopped and not done), last_update=last, age_s=time.time() - last if last else None,
                 typical_epoch_s=typical, eta_s=(epochs - n) * typical if typical and not done and n < epochs else None,
                 setup=dict(backend=q.get('backend', 'torch'), frame=q.get('frame', {}), q=q.get('q')), header=line1,
                 loss=[[h['epoch'] + 1, h['loss']] for h in hist], seconds=[[h['epoch'] + 1, h.get('seconds')] for h in hist if h.get('seconds') is not None],
@@ -117,7 +118,7 @@ async function load() {
   const runs = document.getElementById('runs'); runs.innerHTML = '';
   arms.forEach((a, i) => { const c = css(C[i % C.length]); a.c = c; a.short = short(a);
     const stale = !a.done && a.typical_epoch_s && a.age_s > Math.max(900, 4 * a.typical_epoch_s);
-    const state = a.done ? ['done', 'ok'] : stale ? [`no update for ${fmtT(a.age_s)}`, 'cr'] : a.epochs_done ? ['training', 'ok'] : ['starting', 'wn'];
+    const state = a.done ? ['done', 'ok'] : a.stopped ? ['stopped on request', 'wn'] : stale ? [`no update for ${fmtT(a.age_s)}`, 'cr'] : a.epochs_done ? ['training', 'ok'] : ['starting', 'wn'];
     const fr = Object.keys(a.setup.frame || {}).join(' + ') || 'none';
     runs.insertAdjacentHTML('beforeend', `<div class="run"><div class="nm"><i class="sw" style="background:${c}"></i>${a.name}</div>
       <div class="bar"><i style="width:${Math.min(100, a.epochs_done / a.epochs * 100)}%;background:${c}"></i></div>
