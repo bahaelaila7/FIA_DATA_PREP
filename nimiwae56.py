@@ -90,14 +90,17 @@ def neighbour_index(seq, ctx):
     k = seq[SUBP_K + ['invyr']].merge(ctx.keys, on=SUBP_K + ['invyr'], how='left'); gid = k._gid.fillna(-1).to_numpy(np.int64)
     ok = gid >= 0; st = np.where(ok, ctx.start[np.where(ok, gid, 0)], 0).astype(np.int64); ln = np.where(ok, ctx.len[np.where(ok, gid, 0)], 0).astype(np.int64)
     own = (seq._orig_tree if '_orig_tree' in seq else seq.tree).to_numpy(np.int64)
-    j = np.arange(NB_M, dtype=np.int64)[None]
-    off = np.where(ln[:, None] <= NB_M, j, (j * ln[:, None]) // NB_M); valid = j < np.minimum(ln, NB_M)[:, None]
-    rec = np.where(valid, st[:, None] + off, 0); valid &= ctx.tree[rec] != own[:, None]
+    out = np.zeros((len(seq), NB_M), np.int32); j = np.arange(NB_M, dtype=np.int64)[None]
+    for c0 in range(0, len(seq), 400_000):                                                  # in pieces: [slots, NB_M] int64 work arrays stay under 1 GB
+        sl = slice(c0, c0 + 400_000); l_ = ln[sl, None]
+        off = np.where(l_ <= NB_M, j, (j * l_) // NB_M); valid = j < np.minimum(l_, NB_M)
+        rec = np.where(valid, st[sl, None] + off, 0); valid &= ctx.tree[rec] != own[sl, None]
+        out[sl] = np.where(valid, rec + 1, 0)
     # the count of other trees' records: the group size less the lineage's own record there (found in the group, sampled or not)
     key = pd.DataFrame({c: seq[c].to_numpy() for c in SUBP_K + ['invyr']}); key['tree'] = own
     has = key.merge(pd.DataFrame({**{c: ctx.keys[c].to_numpy()[np.repeat(np.arange(len(ctx.len)), ctx.len)] for c in SUBP_K + ['invyr']}, 'tree': ctx.tree, '_h': 1}).drop_duplicates(SUBP_K + ['invyr', 'tree']),
                     on=SUBP_K + ['invyr', 'tree'], how='left')._h.notna().to_numpy()
-    return np.where(valid, rec + 1, 0).astype(np.int32), np.clip(ln - has, 0, None)
+    return out, np.clip(ln - has, 0, None)
 
 class Level2(nn.Module):
     """D91 stage A: per tree, a state per visit from the pooled records of the other trees on its subplot (deterministic; observed records only)."""

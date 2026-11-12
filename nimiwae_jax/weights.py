@@ -44,6 +44,9 @@ def _transformer(pre_t, tr, d=64, heads=4):
         out += _norm(q + '.norm1', L.norm1) + _norm(q + '.norm2', L.norm2)
     return out
 
+def _level2(pre_t, l2):
+    return _linear(f'{pre_t}.phi.0', l2.phi0) + _linear(f'{pre_t}.phi.2', l2.phi1) + _linear(f'{pre_t}.inp', l2.inp) + _transformer(f'{pre_t}.tr', l2.tr) + _linear(f'{pre_t}.out', l2.out)
+
 def _static(pre_t, st):
     return [x for i, e in enumerate(st.emb) for x in _embed(f'{pre_t}.e.{i}', e)] + _linear(f'{pre_t}.out', st.out)
 
@@ -54,6 +57,7 @@ def pairs(m: NIMIWAE70):
     if enc.flow is not None:
         for i, L in enumerate(enc.flow.layers):
             P += _linear(f'flow.layers.{i}.net.0', L.l0) + _linear(f'flow.layers.{i}.net.2', L.l1) + _linear(f'flow.layers.{i}.net.4', L.l2)
+    if enc.l2 is not None: P += _level2('l2q', enc.l2) + _level2('l2p', gen.l2)                # D91: the subplot level, encoder and decoder
     P += _static('st_p', gen.st) + _linear('prior.0', gen.prior0) + _linear('prior.2', gen.prior1) + _linear('din', gen.din) + _linear('dz', gen.dz)
     P += _transformer('dtr', gen.tr) + _linear('dout', gen.dout)
     P += [('lsdisc', gen.lsdisc, None, None), ('lscr', gen.lscr, None, None), ('lrho', gen.lrho, None, None)]
@@ -70,7 +74,7 @@ def from_torch(tm, rngs=None) -> NIMIWAE70:
     if tm.qfam == 'flow':
         L = tm.flow.layers
         flow_cfg = dict(layers=len(L), hidden=L[0].net[0].out_features, bins=L[0].K, bound=L[0].B)
-    m = NIMIWAE70(sizes, age=tm.age, qfam=tm.qfam, flow_cfg=flow_cfg, height=tm.height, rngs=rngs or nnx.Rngs(0))
+    m = NIMIWAE70(sizes, age=tm.age, qfam=tm.qfam, flow_cfg=flow_cfg, height=tm.height, ncov=getattr(tm, 'ncov', None) or tm.din.in_features, pool=bool(getattr(tm, 'pool', False)), rngs=rngs or nnx.Rngs(0))
     if tm.qfam == 'flow':                                              # the coupling masks are structure: they must agree with PyTorch's buffers
         for Lj, Lt in zip(m.encoder.flow.layers, tm.flow.layers):
             assert Lj.ib == tuple(int(i) for i in torch.nonzero(Lt.mask).flatten()), 'coupling masks differ'
