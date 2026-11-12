@@ -2063,6 +2063,12 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Verdict as registered:** items 1-2 (closure measured, graduation cutoff) are adopted through `frame`; item 4 (neighbour fates) is not adopted. The bar is not loosened. `LAYER=ga` takes `out/d90_frame` epoch 60 (am. 2).
 - **Open:** E1 scores existence at hidden visits before a tree's debut. Neighbour fates describe what happened to trees already in the population, and they are fed at every slot, pre-debut slots included. That is a candidate for the E1 harm, not a finding.
 
+**D90 am. 3 measured (2026-11-12; POST=d90e1, FIA/nimiwae_r8/out_d90/d90_e1.json): the E1 harm is NOT established.** `nbfate - frame` E1 Brier at epoch 60, seed-averaged, paired plot bootstrap 5 / 95 %:
+- **Scored plots (3,307 instances, 888 plots):** +0.0002 (-0.0013 / +0.0016). By scoring seed: +0.0006, -0.0012, +0.0012 (sd 0.0013). The scoring seed alone moves the difference by four times the 0.0003 by which the bar was missed.
+- **Unused held plots (3,561 instances, 951 plots):** -0.0025 (-0.0043 / -0.0006); `nbfate` better on all three seeds.
+- **Pooled (6,868 instances, 1,839 plots):** -0.0012 (-0.0024 / +0.00001).
+- **Reading as fixed:** harm not established; D90's registered verdict (`nbfate` not adopted) is unchanged by this. Adopting `nbfate` is the user's explicit decision or needs a confirmation on another fold. The "candidate" explanation (pre-debut slots) has nothing left to explain.
+
 **D90 amendment 3 (2026-11-12; user: "yes"; after the measured result, so it cannot change the verdict): how noisy is the E1 difference.**
 - **Why:** the two primary bars used a paired plot bootstrap; the no-harm bars are point estimates on one fold, one scoring seed and 3,307 E1 instances. `nbfate` missed E1 by 0.0003. The checkpoints at 48 and 60 are the same run, so they are not independent evidence that the gap is real.
 - **Run (`POST=d90e1`, no training):** both arms' epoch-60 checkpoints; E1 instance rows on the held plots the run scored and on the held plots it never scored (`--score-frac` left out half); 3 scoring seeds each.
