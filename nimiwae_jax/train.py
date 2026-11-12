@@ -91,7 +91,7 @@ def load_state(path, fingerprint, model, optimizer, rng):
 
 
 def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', opt_name='sf', on_epoch=None,
-          q='gauss', flow=None, d74=False, state_path=None, d76=False, sapling=False, arch=None, d85=False, frame=None):
+          q='gauss', flow=None, d74=False, state_path=None, d76=False, sapling=False, arch=None, d85=False, frame=None, stop=None):
     """nimiwae70.train with this step. Returns (a PyTorch NIMIWAE70 with the averaged weights, the history). `device` is where the PyTorch model the
     hook scores lives; JAX trains on its default device. state_path: after every completed epoch (and its hook) the full training state is saved
     there, and an existing file resumes training after its epoch (the setup must match the saved fingerprint)."""
@@ -140,4 +140,6 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
         log(json.dumps(hist[-1]) + f' {time.time() - t0:.0f}s')
         if on_epoch: on_epoch(ep + 1, W.to_torch(model, tm, eval_params(model, opt)), hist[-1])   # the hook scores the averaged weights
         if state_path: save_state(state_path, ep, fp, model, opt, key, rng, hist)                   # after the hook: an interrupted hook redoes its epoch
+        if stop is not None and ep + 1 < epochs and stop():                                         # asked to stop: this epoch (and its hook) is complete and saved
+            assert state_path, 'stop needs state_path (nothing to resume from otherwise)'; log(f'stopped on request after epoch {ep + 1} of {epochs}; the same command resumes'); raise A.Stopped(ep + 1)
     return W.to_torch(model, tm, eval_params(model, opt)).to('cpu'), hist

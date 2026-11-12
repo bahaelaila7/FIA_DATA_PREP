@@ -54,6 +54,13 @@ def run(a):
             if not os.path.exists(f'{d}/train_state_e{done_ep}.pt'): shutil.copy2(sp, f'{d}/train_state_e{done_ep}.pt')   # the state the extension starts from, kept
             os.replace(f'{d}/done.json', f'{d}/done_e{done_ep}.json')
     if os.path.exists(f'{d}/done.json'): print('already done', d); return
+    # a clean stop: `touch <arm folder>/STOP` (this run) or `touch <out's parent>/STOP` (every run under it), or SIGTERM: the epoch in progress
+    # (and its scoring, at a checkpoint) finishes, the state is saved, and the same command resumes. Ctrl-C / SIGKILL stop at once and lose that epoch.
+    stops = (f'{d}/STOP', os.path.join(os.path.dirname(os.path.abspath(a.out)), 'STOP')); asked = {'sig': False}
+    for s_ in stops:                                                                          # a stop request still in place: say so and leave (75, as a stop), without a traceback
+        if os.path.exists(s_): print(f'{d}: not started, {s_} exists (a stop request): remove it and rerun', flush=True); sys.exit(75)
+    import signal; signal.signal(signal.SIGTERM, lambda *_: asked.update(sig=True))
+    stop = lambda: asked['sig'] or any(os.path.exists(s_) for s_ in stops)
     tr = pd.read_parquet(f'{a.data}/seq.parquet', filters=[('split', '==', 'train')])       # TRAIN rows only: several runs load this at once
     site, planted = pd.read_parquet(f'{a.data}/site_refs.parquet'), pd.read_parquet(f'{a.data}/planted_refs.parquet'); site_old = pd.read_parquet(f'{a.data}/site_refs_d70.parquet')
     k = M.K_ + ['invyr']
@@ -95,7 +102,7 @@ def run(a):
     trainer = A.train
     if a.backend == 'jax':                                                                    # D75: the same training in JAX; scoring stays in PyTorch
         from nimiwae_jax import train as JT; trainer = JT.train
-    t0 = time.time(); trainer(fit, epochs=max(ckpts), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=pr, age=bool(a.age), device=a.device, opt_name='sf', on_epoch=hook, q=qc['q'], flow=qc['flow'], d74=bool(a.d74), state_path=sp, d76=bool(a.d76), arch=arch, d85=bool(a.d85), **({'extend': True} if a.extend else {}), **({'censor': a.censor} if a.censor != 'known' else {}), **({'frame': frame} if frame else {}))
+    t0 = time.time(); trainer(fit, epochs=max(ckpts), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=pr, age=bool(a.age), device=a.device, opt_name='sf', on_epoch=hook, q=qc['q'], flow=qc['flow'], d74=bool(a.d74), state_path=sp, d76=bool(a.d76), arch=arch, d85=bool(a.d85), **({'extend': True} if a.extend else {}), **({'censor': a.censor} if a.censor != 'known' else {}), **({'frame': frame} if frame else {}), stop=stop)
     json.dump(dict(seconds=time.time() - t0), open(f'{d}/done.json', 'w')); pr(f'done {time.time() - t0:.0f} s')
 
 def rescore(a):
@@ -554,4 +561,5 @@ if __name__ == '__main__':
     ap.add_argument('--compare90', action='store_true', help='D90 bars from OUT/d90_frame, OUT/d90_nbfate and OUT/d86_alltrees (fold 0, epoch 60)')
     ap.add_argument('--extend', action='store_true', help='continue a saved run of the same setup to max(--ckpts) (Schedule-Free: no length-tied schedule)')
     ap.add_argument('--rescore-grid', help='a finished run: D77 grid completion of its last age-on checkpoint (scores_grid.json)'); ap.add_argument('--d76-base', help='cv74flow: evaluate the D76 bars of --out (cv76flow) against it'); ap.add_argument('--rescore', help='old out/cv: rescore its saved age-off checkpoints'); ap.add_argument('--selftest', action='store_true'); a = ap.parse_args()
-    selftest() if a.selftest else rescore91(a) if a.rescore91 else compare91(a) if a.compare91 else rescore_e1(a) if a.rescore_e1 else compare_e1(a) if a.compare_e1 else compare90(a, epoch=a.compare_epoch or 60) if a.compare90 else compare82(a) if a.compare82 else compare86(a, epoch=a.compare_epoch or 48) if a.compare86 else rescore_grid(a) if a.rescore_grid else compare_d76(a) if a.d76_base else compare(a) if a.compare else summary(a) if a.summary else rescore_g1(a) if a.rescore_g1 else rescore(a) if a.rescore else run(a)
+    try: selftest() if a.selftest else rescore91(a) if a.rescore91 else compare91(a) if a.compare91 else rescore_e1(a) if a.rescore_e1 else compare_e1(a) if a.compare_e1 else compare90(a, epoch=a.compare_epoch or 60) if a.compare90 else compare82(a) if a.compare82 else compare86(a, epoch=a.compare_epoch or 48) if a.compare86 else rescore_grid(a) if a.rescore_grid else compare_d76(a) if a.d76_base else compare(a) if a.compare else summary(a) if a.summary else rescore_g1(a) if a.rescore_g1 else rescore(a) if a.rescore else run(a)
+    except A.Stopped as e: print(f'stopped on request after epoch {e.args[0]}: rerun the same command to resume', flush=True); sys.exit(75)   # 75 = EX_TEMPFAIL: not finished, not broken

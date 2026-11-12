@@ -43,6 +43,7 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   PROBE=d91      DECISIONS D91 stage A on fold 0, D90's setup, 60 epochs, trained with JAX (needs jax[cuda12], flax, optax; the equivalence
 #                  check runs first): ref (--d90 1 --nbfate 1: the adopted setup again, same backend), pool (--d90 1 --pool 1 --nohand 1) and
 #                  pool_nf (--d90 1 --nbfate 1 --pool 1), into out/d91_{ref,pool,pool_nf}. Resumable per epoch. Then POST=d91.
+#                  To stop cleanly: `touch out/STOP` (every arm finishes its epoch, saves and exits); remove out/STOP and rerun to resume.
 #                  Scored checkpoints: CKPTS (default 12,24,36,48,60; the first D91 run used 24,36,48,60, and a resumed run keeps
 #                  whatever was scored before).
 #   POST=d91       no training: out/d91_ref, out/d91_pool, out/d91_pool_nf and out/d90_nbfate (the backend reading) rescored on all held plots with 3 scoring seeds
@@ -155,7 +156,7 @@ if [ "$PROBE" = d91 ]; then
   echo "D91 stage A on fold 0 (JAX): Q=flow D74=1 D76=1 D85=1, every fit tree, 60 epochs; arms ref, pool and pool_nf, $P at a time, $G GPU(s)"
   printf '%s\n' "ref --d90 1 --nbfate 1" "pool --d90 1 --pool 1 --nohand 1" "pool_nf --d90 1 --nbfate 1 --pool 1" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
     'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d91_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts '"$CK"' --backend jax --device '"$D"' --threads '"$T"' "$@"' \
-    || { echo "an arm FAILED: see out/d91_*/f0_age1/run.log; rerun PROBE=d91 (finished epochs are kept)"; exit 1; }
+    || { echo "an arm stopped or FAILED: see out/d91_*/f0_age1/run.log; rerun PROBE=d91 (finished epochs are kept)"; exit 1; }
   echo "done training: now POST=d91 bash run.sh $D"
   exit 0
 fi

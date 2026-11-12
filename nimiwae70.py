@@ -533,11 +533,14 @@ def save_atomic(obj, path):
     """torch.save to a temporary file, then rename: an interruption never leaves a half-written state"""
     tmp = f'{path}.tmp'; torch.save(obj, tmp); os.replace(tmp, path)
 
+class Stopped(Exception):
+    """training was asked to stop (train's `stop`): the state of the last completed epoch is saved; the same call resumes after it"""
+
 def to_dev(b, device):
     return {k: v.to(device, non_blocking=True) for k, v in b.items()}
 
 def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', opt_name='adamw', on_epoch=None, q='gauss', flow=None, d74=False,
-          state_path=None, d76=False, sapling=False, arch=None, d85=False, extend=False, censor='known', frame=None):
+          state_path=None, d76=False, sapling=False, arch=None, d85=False, extend=False, censor='known', frame=None, stop=None):
     """state_path: after every completed epoch (and its hook) the full training state is saved there; if the file exists, training resumes after its
     epoch. It holds the parameters, the optimizer (and scheduler) state, the batch-order and noise RNG states and the history, plus a fingerprint of the
     setup; a different setup refuses to resume. extend (Schedule-Free only): the saved run may have been planned for fewer epochs (D86 am. 1); everything
@@ -620,5 +623,7 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
         if state_path:                                                                       # after the hook: an interrupted hook redoes its epoch
             save_atomic(dict(epoch=ep, fingerprint=fp, model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict() if sched is not None else None,
                              np_rng=rng.bit_generator.state, torch_rng=torch.get_rng_state(), cuda_rng=torch.cuda.get_rng_state(device) if cuda else None, hist=hist), state_path)
+        if stop is not None and ep + 1 < epochs and stop():                                   # asked to stop: this epoch (and its hook) is complete and saved
+            assert state_path, 'stop needs state_path (nothing to resume from otherwise)'; log(f'stopped on request after epoch {ep + 1} of {epochs}; the same command resumes'); raise Stopped(ep + 1)
     if opt_name == 'sf': opt.finish()                                                        # evaluate and save the averaged weights
     return model.to('cpu'), hist
