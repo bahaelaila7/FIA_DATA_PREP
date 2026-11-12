@@ -2063,6 +2063,19 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Verdict as registered:** items 1-2 (closure measured, graduation cutoff) are adopted through `frame`; item 4 (neighbour fates) is not adopted. The bar is not loosened. `LAYER=ga` takes `out/d90_frame` epoch 60 (am. 2).
 - **Open:** E1 scores existence at hidden visits before a tree's debut. Neighbour fates describe what happened to trees already in the population, and they are fed at every slot, pre-debut slots included. That is a candidate for the E1 harm, not a finding.
 
+**D90 amendment 3 (2026-11-12; user: "yes"; after the measured result, so it cannot change the verdict): how noisy is the E1 difference.**
+- **Why:** the two primary bars used a paired plot bootstrap; the no-harm bars are point estimates on one fold, one scoring seed and 3,307 E1 instances. `nbfate` missed E1 by 0.0003. The checkpoints at 48 and 60 are the same run, so they are not independent evidence that the gap is real.
+- **Run (`POST=d90e1`, no training):** both arms' epoch-60 checkpoints; E1 instance rows on the held plots the run scored and on the held plots it never scored (`--score-frac` left out half); 3 scoring seeds each.
+- **Reported (`out/d90_e1.json`):** `nbfate - frame` E1 Brier per part and pooled, per seed and seed-averaged, with a paired plot bootstrap (1,000 resamples).
+- **Reading, fixed now:**
+  - pooled 5th percentile above 0: the harm is real; a targeted fix is worth a run;
+  - otherwise: the harm is not established. D90's verdict stays as registered either way. Adopting `nbfate` would then be the user's explicit decision or need a confirmation on another fold with bars set beforehand.
+- **Found in review, fixed:** the end benchmark hid a tree's records by `slot_kind = 'real'` only, so a measured closure after the hidden interval would stay visible under the rule. No tree is affected in this frame (0 of 45,866 closed TRAIN trees have a third live record); `bench_end` now clears `d90_meas` / `d90_cut` from the instance visit on.
+- **Corrections to earlier statements:**
+  - "the D90 rule cannot change the calibrations" was wrong: eps and rho are identical to D86's, but the planted age-tail width moved 0.691 -> 0.701 and the coupling shifts moved slightly (a measured closure changes a tree's growth rate).
+  - am. 2's cause is now measured: with the trained `frame` model, closed trees have a median `ess_k` of 297 (16 trees, 4 plots; D86 at inference: 1.6). Tree 13_1_179_28 4-3 stays at 3.5-4.6 in both trained models.
+  - Tree 4-3 at 2011, K 2000: `frame` death 0.17 / cut 0.65; `nbfate` death 0.98 / cut 0.00.
+
 ## D90 — Closed saplings, neighbour fates and one candidate set per tree (user, 2026-11-11: "yes, register it and build it"; recorded before any code)
 **Found in the Georgia viewer (D88), plot 13_1_179_28 tree 4-3.** A 1.0 in loblolly in 1999. It was closed RC8 at the 2006 microplot move, measured 3.2 in. A 2008 fire (DSTRBCD 30, STDAGE 25 to 3) killed all 11 trees on subplot 4, AGENTCD 30 in 2011. No loblolly debuts there afterwards. NIMIWAE completed it to 6-17 in, with P(gone by 2011) 1.5 % (K 2000 on the CPU: about 4 %). Three causes:
 - **D65 deferred, never applied.** D65 am. 14 left am. 1's no-candidate signal and am. 2's sized closure to "the NIMIWAE retrain". No later decision picked them up. The frame carries `s0_dia` / `s0_ht` / `s0_kind`, but the model never reads them (pipeline_audit F10 checks only that they are filled). After a procedural closure every slot is `ignore` (nimiwae56 am. 5).

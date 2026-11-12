@@ -52,6 +52,11 @@ def completion(m, val, seed=0, age='draws', inst=None):
         inst.append(x[[c for c in M.K_ + ['invyr', 'plot_key', 'truth_E', 'truth_cut', 'nim_pE', 'nim_pDie', 'nim_pCut'] + END_COLS if c in x]].assign(fire=fire, nbgone=nbg))
     return out
 
+def e1_rows(m, val, seed=0):
+    """D90 am. 3: the E1 benchmark's instance rows (existence at hidden visits, '< limit only'), for a paired plot bootstrap between runs"""
+    torch.manual_seed(seed); x1, _ = M.predictions(m, M.bench_sizes(val, interval=False)); x1 = x1[x1.truth_E.notna()]
+    return x1[M.K_ + ['invyr', 'plot_key', 'truth_E', 'nim_pE']].assign(seed=seed)
+
 @torch.no_grad()
 def lineage_age(m, val, keys, K=100):
     """age at the linked visits: 10, 50, 90 % of the exact grid posterior of z0 (am. 14)"""

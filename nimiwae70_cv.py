@@ -389,6 +389,41 @@ def compare90(a, epoch=60):
     json.dump(R, open(f'{a.out}/d90_compare.json', 'w'), indent=1, default=float); print(json.dumps(R, indent=1, default=float))
     return R
 
+def rescore_e1(a):
+    """D90 am. 3 (no training): E1 instance rows of a finished run's checkpoint, on the held plots the run scored ('scored') and on the held plots
+    it never scored ('unused'), for several scoring seeds -> RUN/f0_age1/e1_e{epoch}.parquet"""
+    ep = a.compare_epoch or 60; d = f'{a.rescore_e1}/f{a.fold}_age1'; out = f'{d}/e1_e{ep}.parquet'
+    if os.path.exists(out): print('already done', out); return
+    tr = pd.read_parquet(f'{a.data}/seq.parquet', filters=[('split', '==', 'train')])
+    tr = tr.merge(pd.read_parquet(f'{a.data}/ht_refs.parquet'), on=M.K_ + ['invyr'], how='left')      # as run() with D74
+    held_k, _, _ = split_plots(sorted(tr.plot_key.unique()), a.fold); held = tr[tr.plot_key.isin(set(held_k))]
+    sk = set(pd.Series(held_k).sample(frac=a.score_frac, random_state=2)); m, _ = S.load(d, f'model_e{ep}.pt'); m.to(a.device); rows = []
+    for part, pl in (('scored', held[held.plot_key.isin(sk)]), ('unused', held[~held.plot_key.isin(sk)])):
+        for seed in (0, 1, 2):
+            r = S.e1_rows(m, pl, seed=seed).assign(part=part); rows.append(r)
+            print(f'[rescore-e1 {a.rescore_e1}] {part} seed {seed}: n {len(r):,}, Brier {float(((r.nim_pE - r.truth_E) ** 2).mean()):.4f}', flush=True)
+    pd.concat(rows).to_parquet(out + '.tmp'); os.replace(out + '.tmp', out)
+
+def compare_e1(a):
+    """D90 am. 3: the E1 difference nbfate - frame with its noise: per part and pooled, the mean over scoring seeds, the spread across seeds, and
+    a paired plot bootstrap (1,000 resamples) of the seed-averaged squared errors. Writes OUT/d90_e1.json. Harm is established when the pooled
+    5th percentile is above 0; this reading does not change D90's verdict."""
+    ep = a.compare_epoch or 60; K = M.K_ + ['invyr', 'part', 'seed']
+    f, n = (pd.read_parquet(f'{a.out}/{arm}/f0_age1/e1_e{ep}.parquet') for arm in ('d90_frame', 'd90_nbfate'))
+    j = f.merge(n[K + ['nim_pE']], on=K, suffixes=('_f', '_n')); assert len(j) == len(f) == len(n), 'the two arms scored different E1 instances'
+    j['se_f'] = (j.nim_pE_f - j.truth_E) ** 2; j['se_n'] = (j.nim_pE_n - j.truth_E) ** 2; rng = np.random.default_rng(0); R = {}
+    for nm, x in (('scored', j[j.part == 'scored']), ('unused', j[j.part == 'unused']), ('pooled', j)):
+        by_seed = x.groupby('seed').apply(lambda g: float(g.se_n.mean() - g.se_f.mean()), include_groups=False)
+        t = x.groupby(M.K_ + ['invyr', 'part', 'plot_key'], as_index=False)[['se_f', 'se_n']].mean()        # seed-averaged, per instance
+        u, inv = np.unique(t.plot_key.to_numpy(), return_inverse=True); dd = np.bincount(inv, (t.se_n - t.se_f).to_numpy(), len(u)); cnt = np.bincount(inv, minlength=len(u)).astype(float)
+        g = [];
+        for _ in range(1000):
+            w = np.bincount(rng.integers(0, len(u), len(u)), minlength=len(u)).astype(float); g.append((w * dd).sum() / max((w * cnt).sum(), 1.0))
+        R[nm] = dict(n=int(len(t)), plots=int(len(u)), frame=float(t.se_f.mean()), nbfate=float(t.se_n.mean()), diff=float(dd.sum() / cnt.sum()),
+                     p05=float(np.quantile(g, 0.05)), p95=float(np.quantile(g, 0.95)), diff_by_seed=by_seed.round(5).tolist(), seed_sd=float(by_seed.std()))
+    R['harm_established'] = bool(R['pooled']['p05'] > 0); R['epoch'] = ep
+    json.dump(R, open(f'{a.out}/d90_e1.json', 'w'), indent=1, default=float); print(json.dumps(R, indent=1, default=float))
+
 def summary(a):
     """fold means per epoch of every score and the D70 bars; with --data also the G1 lookup baselines on the same folds and trees
     (nimiwae70_score.baselines), and per epoch the joint model's G1 MAE next to them"""
@@ -451,7 +486,8 @@ if __name__ == '__main__':
     ap.add_argument('--censor', choices=('known', 'mar'), default='known', help='D89: mar drops the FIA design-rule term (torch only)')
     ap.add_argument('--d90', type=int, default=0, help='D90 items 1-2 in training: sized closures measured, graduation cutoff (needs the d90 frame)')
     ap.add_argument('--nbfate', type=int, default=0, help='D90 item 4: the neighbour-fate channels as model inputs (needs the d90 frame)')
+    ap.add_argument('--rescore-e1', help='D90 am. 3: a finished run dir; E1 instance rows of its checkpoint (--compare-epoch, default 60)'); ap.add_argument('--compare-e1', action='store_true', help='D90 am. 3: E1 nbfate - frame with bootstrap, from OUT/d90_frame and OUT/d90_nbfate')
     ap.add_argument('--compare90', action='store_true', help='D90 bars from OUT/d90_frame, OUT/d90_nbfate and OUT/d86_alltrees (fold 0, epoch 60)')
     ap.add_argument('--extend', action='store_true', help='continue a saved run of the same setup to max(--ckpts) (Schedule-Free: no length-tied schedule)')
     ap.add_argument('--rescore-grid', help='a finished run: D77 grid completion of its last age-on checkpoint (scores_grid.json)'); ap.add_argument('--d76-base', help='cv74flow: evaluate the D76 bars of --out (cv76flow) against it'); ap.add_argument('--rescore', help='old out/cv: rescore its saved age-off checkpoints'); ap.add_argument('--selftest', action='store_true'); a = ap.parse_args()
-    selftest() if a.selftest else compare90(a, epoch=a.compare_epoch or 60) if a.compare90 else compare82(a) if a.compare82 else compare86(a, epoch=a.compare_epoch or 48) if a.compare86 else rescore_grid(a) if a.rescore_grid else compare_d76(a) if a.d76_base else compare(a) if a.compare else summary(a) if a.summary else rescore_g1(a) if a.rescore_g1 else rescore(a) if a.rescore else run(a)
+    selftest() if a.selftest else rescore_e1(a) if a.rescore_e1 else compare_e1(a) if a.compare_e1 else compare90(a, epoch=a.compare_epoch or 60) if a.compare90 else compare82(a) if a.compare82 else compare86(a, epoch=a.compare_epoch or 48) if a.compare86 else rescore_grid(a) if a.rescore_grid else compare_d76(a) if a.d76_base else compare(a) if a.compare else summary(a) if a.summary else rescore_g1(a) if a.rescore_g1 else rescore(a) if a.rescore else run(a)
