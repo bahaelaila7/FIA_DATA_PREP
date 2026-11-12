@@ -2048,6 +2048,21 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Reading:** the Gaussian lower tail makes "not yet born" cheap (z0 = -3.2 costs 5 nats where such ages essentially never occur). Site trees are dominants, the youngest trees for their size, so other trees' young tail should be lighter still: calibrating on site trees is conservative.
 - **Correction:** the D85 idea of an age lower bound from the height path does not work: an unborn tree has no size, so nothing penalizes "unborn but 45 ft by the decoder"; the only cost is the prior's lower tail.
 
+## D90 measured (2026-11-12; PROBE=d90 on the d90 frame, fold 0, 60 epochs, both arms; FIA/nimiwae_r8/out_d90/d90_compare.json): `frame` adopted; `nbfate` NOT adopted (fails one no-harm bar by 0.0003)
+- **`frame` vs `d86_alltrees`, no harm: PASS.** E1 -0.0012, E2 +0.0003, E3 +0.0002, size ratio 0.986, G1 -0.012 yr. 9,614 of 258,155 held trees have changed inputs (a measured closure or cutoff slots).
+- **`nbfate` vs `frame`, primary: both PASS.**
+  - E2 on 6,935 fire instances (247 plots): 0.1132 -> 0.1078, gain 0.0054 (5th percentile 0.0027).
+  - E3 on 13,931 neighbour-gone instances (790 plots): 0.0352 -> 0.0198, gain 0.0154 (5th percentile 0.0120).
+- **`nbfate` vs `frame`, no harm: FAIL on E1 only.**
+  - E1 +0.0023, above the bar of 0.002 by 0.0003.
+  - The other bars pass: E2 -0.0025, E3 -0.0157 (0.0380 -> 0.0223, 41 % lower), size ratio 0.971, G1 +0.0005 yr.
+- **Readings (not bars).**
+  - E1 by checkpoint, `frame` / `nbfate`: 24: 0.0483 / 0.0475; 36: 0.0474 / 0.0482; 48: 0.0459 / 0.0490; 60: 0.0457 / 0.0481. `frame` keeps improving E1; `nbfate` stays flat near 0.048, so the gap is not one noisy checkpoint (above the bar at 48 and 60).
+  - E2, E3 and size are better for `nbfate` at every checkpoint.
+  - Held-out (monitor) bound at 24 / 36 / 48 / 60: `frame` 0.834 / 0.932 / 0.993 / 1.036, `nbfate` 0.937 / 1.046 / 1.099 / 1.136 (about +0.10 nats throughout). Both are still rising; the fit - monitor gap narrows alike (-0.052 / -0.038 at 60).
+- **Verdict as registered:** items 1-2 (closure measured, graduation cutoff) are adopted through `frame`; item 4 (neighbour fates) is not adopted. The bar is not loosened. `LAYER=ga` takes `out/d90_frame` epoch 60 (am. 2).
+- **Open:** E1 scores existence at hidden visits before a tree's debut. Neighbour fates describe what happened to trees already in the population, and they are fed at every slot, pre-debut slots included. That is a candidate for the E1 harm, not a finding.
+
 ## D90 — Closed saplings, neighbour fates and one candidate set per tree (user, 2026-11-11: "yes, register it and build it"; recorded before any code)
 **Found in the Georgia viewer (D88), plot 13_1_179_28 tree 4-3.** A 1.0 in loblolly in 1999. It was closed RC8 at the 2006 microplot move, measured 3.2 in. A 2008 fire (DSTRBCD 30, STDAGE 25 to 3) killed all 11 trees on subplot 4, AGENTCD 30 in 2011. No loblolly debuts there afterwards. NIMIWAE completed it to 6-17 in, with P(gone by 2011) 1.5 % (K 2000 on the CPU: about 4 %). Three causes:
 - **D65 deferred, never applied.** D65 am. 14 left am. 1's no-candidate signal and am. 2's sized closure to "the NIMIWAE retrain". No later decision picked them up. The frame carries `s0_dia` / `s0_ht` / `s0_kind`, but the model never reads them (pipeline_audit F10 checks only that they are filled). After a procedural closure every slot is `ignore` (nimiwae56 am. 5).
