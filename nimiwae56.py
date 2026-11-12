@@ -36,7 +36,7 @@ def frame_rules(vocab):
 
 # D91 stage A: the subplot level. Each tree slot reads the records of the OTHER trees of its subplot at that visit (live records, measured
 # closures, and ends with their cause), pooled by a learned embedding and passed through a transformer over the tree's visits (Level2).
-NB_M = 32                                   # records read per slot (99.9 % of subplot visits have <= 35; more: evenly spaced by tree number)
+NB_M = 60                                   # records read per slot = the largest subplot visit in R4 (60): none is truncated; larger ones: evenly spaced by tree number
 NB_F = ['live', 'closure', 'gone', 'cut', 'fire', 'wthr', 'biot', 'othr', 'ld', 'lh', 'mh', 'cr', 'mcr', 'soft', 'small']
 HAND_NB = ['comp', 'stems', 'nbs', 'mnbs', 'nbp', 'mnbp', 'nbn']      # the hand-built neighbour covariates the `nohand` rule zeroes
 SUBP_K = ['statecd', 'unitcd', 'countycd', 'plot', 'subp']
