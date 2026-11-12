@@ -42,6 +42,8 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   PROBE=d91      DECISIONS D91 stage A on fold 0, D90's setup, 60 epochs, trained with JAX (needs jax[cuda12], flax, optax; the equivalence
 #                  check runs first): ref (--d90 1 --nbfate 1: the adopted setup again, same backend), pool (--d90 1 --pool 1 --nohand 1) and
 #                  pool_nf (--d90 1 --nbfate 1 --pool 1), into out/d91_{ref,pool,pool_nf}. Resumable per epoch. Then POST=d91.
+#                  Scored checkpoints: CKPTS (default 12,24,36,48,60; the first D91 run used 24,36,48,60, and a resumed run keeps
+#                  whatever was scored before).
 #   POST=d91       no training: out/d91_ref, out/d91_pool, out/d91_pool_nf and out/d90_nbfate (the backend reading) rescored on all held plots with 3 scoring seeds
 #                  (rows91_e60.parquet each), then the registered bars with paired plot bootstraps (out/d91_compare.json).
 #   PROBE=d90      DECISIONS D90 on fold 0, D86's setup (Q=flow D74 D76 D85, every fit tree, default network, PyTorch), 60 epochs (checkpoints
@@ -70,6 +72,7 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 set -uo pipefail
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-jax}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
+CK=${CKPTS:-12,24,36,48,60}                                                        # scored checkpoints of new probes (D91 on); earlier probes keep their own lists
 case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
 [ -n "$POST$LAYER$XCHECK$DUMP$TEST$G1R$GRR" ] && BK=torch                          # no training in these modes: scoring is PyTorch, JAX is not needed
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
@@ -144,7 +147,7 @@ if [ "$PROBE" = d91 ]; then
   python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 frame"; exit 1; }
   echo "D91 stage A on fold 0 (JAX): Q=flow D74=1 D76=1 D85=1, every fit tree, 60 epochs; arms ref, pool and pool_nf, $P at a time, $G GPU(s)"
   printf '%s\n' "ref --d90 1 --nbfate 1" "pool --d90 1 --pool 1 --nohand 1" "pool_nf --d90 1 --nbfate 1 --pool 1" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
-    'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d91_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts 24,36,48,60 --backend jax --device '"$D"' --threads '"$T"' "$@"' \
+    'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d91_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts '"$CK"' --backend jax --device '"$D"' --threads '"$T"' "$@"' \
     || { echo "an arm FAILED: see out/d91_*/f0_age1/run.log; rerun PROBE=d91 (finished epochs are kept)"; exit 1; }
   echo "done training: now POST=d91 bash run.sh $D"
   exit 0
