@@ -11,6 +11,7 @@ Structure missing sizes = the decoder's latent path D(z) (no second encoder, as 
 At risk   from the first slot at which the tree exists; competing per-interval (survive, die, cut).
 Bound     IWAE; encoder gradients DReG."""
 import math, time, json
+import zlib
 from torch.func import functional_call
 import numpy as np, pandas as pd, torch, torch.nn as nn, torch.nn.functional as F
 
@@ -37,8 +38,8 @@ def frame_rules(vocab):
 # D91 stage A: the subplot level. Each tree slot reads the records of the OTHER trees of its subplot at that visit (live records, measured
 # closures, and ends with their cause), pooled by a learned embedding and passed through a transformer over the tree's visits (Level2).
 NB_M = 60                                   # records read per slot = the largest subplot visit in R4 (60): none is truncated; larger ones: evenly spaced by tree number
-NB_F = ['live', 'closure', 'gone', 'cut', 'fire', 'wthr', 'biot', 'othr', 'ld', 'lh', 'mh', 'cr', 'mcr', 'soft', 'small']
-HAND_NB = ['comp', 'stems', 'nbs', 'mnbs', 'nbp', 'mnbp', 'nbn']      # the hand-built neighbour covariates the `nohand` rule zeroes
+NB_F = ['live', 'closure', 'gone', 'cut', 'fire', 'wthr', 'biot', 'othr', 'ld', 'lh', 'mh', 'cr', 'mcr', 'soft', 'small', 'inc', 'minc']   # inc: the record's own annual log-DIA increment since the tree's previous measured record (pooling cannot pair a neighbour's visits)
+HAND_NB = ['comp', 'stems', 'nbs', 'mnbs']                            # the hand-built SUBPLOT-level neighbour covariates the `nohand` rule zeroes (the plot-level ones stay: level 2 reads one subplot)
 SUBP_K = ['statecd', 'unitcd', 'countycd', 'plot', 'subp']
 CONTEXT = None
 
@@ -59,6 +60,11 @@ class Context:
         dia = np.where(clo & ~live, q.s0_dia.to_numpy(float) if 's0_dia' in q else np.nan, q.dia.to_numpy(float))
         ht = np.where(clo & ~live, q.s0_ht.to_numpy(float) if 's0_ht' in q else np.nan, q.ht.to_numpy(float))
         last = pd.Series(np.where(live | clo, dia, np.nan), index=q.index).groupby([q[c] for c in K_]).ffill().to_numpy()   # an end carries the last measured size
+        meas = (live | clo) & ~np.isnan(dia); gk = [q[c] for c in K_]                               # the record's own growth: per year since the tree's previous measured record
+        pd_ = pd.Series(np.where(meas, dia, np.nan), index=q.index).groupby(gk).shift(1).groupby(gk).ffill().to_numpy()
+        pt_ = pd.Series(np.where(meas, md.to_numpy().astype('datetime64[D]').astype(float), np.nan), index=q.index).groupby(gk).shift(1).groupby(gk).ffill().to_numpy()
+        yrs = (md.to_numpy().astype('datetime64[D]').astype(float) - pt_) / 365.25; minc = meas & ~np.isnan(pd_) & (yrs > 0.5)
+        inc = np.where(minc, np.clip((np.log(np.clip(np.nan_to_num(dia, nan=1.0), 0.05, None)) - np.log(np.clip(np.nan_to_num(pd_, nan=1.0), 0.05, None))) / np.where(minc, yrs, 1.0), -0.05, 0.5) * 10, 0.0)
         dia = np.where(gone, last, dia)
         cut = gone & ((q.end_cause.to_numpy(object) == 'cut') if 'end_cause' in q else np.zeros(len(q), bool))
         ag = np.where(gone & ~cut, np.nan_to_num(q.dead_agent.to_numpy(float), nan=0), -1)
@@ -66,7 +72,7 @@ class Context:
                  biot=((ag >= 10) & (ag < 30)) | ((ag >= 40) & (ag < 50)), othr=(ag >= 0) & ~(((ag >= 10) & (ag < 60))),
                  ld=np.log(np.clip(np.nan_to_num(dia, nan=1.0), 0.05, None)), lh=np.where(np.isnan(ht) | gone, 0.0, np.log(np.clip(np.nan_to_num(ht, nan=4.5), 1.0, None))),
                  mh=~np.isnan(ht) & ~gone, cr=np.where(live, np.nan_to_num(q.cr.to_numpy(float), nan=0) / 100, 0.0), mcr=live & q.cr.notna().to_numpy(),
-                 soft=(q.sftwd_hrdwd.to_numpy(object) == 'S'), small=np.nan_to_num(dia, nan=0) < q.thr_subp.to_numpy(float))
+                 soft=(q.sftwd_hrdwd.to_numpy(object) == 'S'), small=np.nan_to_num(dia, nan=0) < q.thr_subp.to_numpy(float), inc=inc, minc=minc)
         rec = live | clo | gone
         r = q.loc[rec, SUBP_K + ['invyr', 'tree']].copy(); X = np.stack([np.asarray(F[c], np.float32)[rec] for c in NB_F], 1)
         o = np.lexsort((r.tree.to_numpy(), r.invyr.to_numpy(), *[r[c].to_numpy() for c in SUBP_K[::-1]]))      # by subplot, visit, then tree number
@@ -75,6 +81,7 @@ class Context:
         s.tree = r.tree.to_numpy(np.int64); s.len = np.bincount(gid); s.start = np.concatenate([[0], np.cumsum(s.len)[:-1]])
         s.keys = r.loc[np.concatenate([[True], gid[1:] != gid[:-1]]), SUBP_K + ['invyr']].assign(_gid=np.arange(len(s.len))).reset_index(drop=True)
         s.R = torch.cat([torch.zeros(1, len(NB_F)), torch.tensor(X)]); s._dev = {}
+        s.uid = int(zlib.crc32(np.ascontiguousarray(s.tree).tobytes()) ^ len(s.tree))             # which table an index was built against (Level2 checks it)
         s.own = pd.Series(rec, index=q.index)                                              # the slots at which a lineage has a record of its own
     def R_on(s, dev):
         if dev not in s._dev: s._dev = {dev: s.R.to(dev)}
@@ -109,6 +116,7 @@ class Level2(nn.Module):
         s.phi = nn.Sequential(nn.Linear(len(NB_F), d), nn.GELU(), nn.Linear(d, d)); s.inp = nn.Linear(d + 2 + ncov, d); s.tr = tenc(d, 1); s.out = nn.Linear(d, d)
         with torch.no_grad(): s.out.weight.zero_(); s.out.bias.zero_()                           # starts as the model without a subplot level
     def forward(s, B):
+        assert int(B['ctx_uid'][0]) == CONTEXT.uid, 'these tensors were built against another record table (set_context was called since)'
         i = B['nbi'].long(); m = (i > 0).float()[..., None]; e = s.phi(CONTEXT.R_on(i.device)[i])
         mean = (e * m).sum(2) / m.sum(2).clamp(min=1.0)
         x = s.inp(torch.cat([mean, B['nbc'][..., None], (m.sum(2) > 0).float(), B['cov']], -1))
@@ -290,7 +298,7 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
     T['ev'] = T['ev'].long(); T['mode'] = T['mode'].long(); T['cl'] = T['cl'].long()
     if pool:                                                                                         # D91: the other trees' records per slot
         ni, nc = neighbour_index(seq, CONTEXT); nbi = np.zeros((n, T_MAX, NB_M), np.int32); nbi[tid, pos] = ni
-        T['nbi'] = torch.from_numpy(nbi); T['nbc'] = torch.tensor(mat(np.log1p(nc) / 3))
+        T['nbi'] = torch.from_numpy(nbi); T['nbc'] = torch.tensor(mat(np.log1p(nc) / 3)); T['ctx_uid'] = torch.full((n,), CONTEXT.uid, dtype=torch.long)
     return T, vocab, seq.assign(_tid=tid, _pos=pos)
 
 def sub(B, ix): return {k: v[ix] for k, v in B.items()}
