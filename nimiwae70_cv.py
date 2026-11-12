@@ -430,7 +430,7 @@ def compare_e1(a):
 def rescore91(a):
     """D91 (no training): the run's checkpoint scored on ALL held plots with 3 scoring seeds; instance rows with losses -> RUN/f0_age1/rows91_e{epoch}.parquet"""
     ep = a.compare_epoch or 60; d = f'{a.rescore91}/f{a.fold}_age1'; out = f'{d}/rows91_e{ep}.parquet'
-    if os.path.exists(out): print('already done', out); return
+    if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(f'{d}/model_e{ep}.pt'): print('already done', out); return   # rows older than the checkpoint are redone
     tr = pd.read_parquet(f'{a.data}/seq.parquet', filters=[('split', '==', 'train')]).merge(pd.read_parquet(f'{a.data}/ht_refs.parquet'), on=M.K_ + ['invyr'], how='left')
     held_k, _, _ = split_plots(sorted(tr.plot_key.unique()), a.fold); held = tr[tr.plot_key.isin(set(held_k))]; del tr
     m, _ = S.load(d, f'model_e{ep}.pt'); m.to(a.device)
