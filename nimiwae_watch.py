@@ -1,0 +1,160 @@
+"""nimiwae_watch.py — a read-only web page that follows the training runs under an `out` folder. No dependencies beyond Python.
+
+  python -I nimiwae_watch.py --out out                    # http://127.0.0.1:8090 on the training machine
+  python -I nimiwae_watch.py --out out --host 0.0.0.0     # reachable from other machines (no login: anyone on the network can read it)
+
+It only reads what the runs already write (nimiwae70_cv.py): per arm folder out/<arm>/f<fold>_age<a>/ the run.log (one JSON line per
+epoch: loss, seconds, ...), curve.json (fit and held-out monitor bounds), scores.json (checkpoint scores) and done.json. So it can be
+started or stopped at any time, also for runs already in progress, and never touches a run. The page refreshes itself every 30 s."""
+import sys, os, json, glob, time, argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def read_arm(d, epochs):
+    """one arm's state from its folder"""
+    hist, line1 = [], ''
+    try:
+        for ln in open(f'{d}/run.log', errors='replace'):
+            if ln.startswith('{"epoch"') and '"loss"' in ln:
+                try: hist.append(json.loads(ln[:ln.rindex('}') + 1]))
+                except ValueError: pass
+            elif ln.startswith('train trees'): line1 = ln.strip()[:260]
+    except OSError: pass
+    def js(name, default):
+        try: return json.load(open(f'{d}/{name}'))
+        except (OSError, ValueError): return default
+    curve, scores, q = js('curve.json', []), js('scores.json', {}), js('q.json', {})
+    done = os.path.exists(f'{d}/done.json')
+    last = max((os.path.getmtime(p) for p in glob.glob(f'{d}/*') if os.path.isfile(p)), default=0.0)
+    secs = [h['seconds'] for h in hist if 'seconds' in h]
+    typical = sorted(secs[1:] or secs)[len(secs[1:] or secs) // 2] if secs else None       # the first epoch includes compilation
+    n = len(hist)
+    ck = {}
+    for ep, s in scores.items():
+        c = s.get('completion', {})
+        ck[ep] = {k: c.get(k) for k in ('E1', 'E2', 'E3', 'mae_lD', 'E2_fire', 'E3_nbgone')}
+        ck[ep]['G1'] = (s.get('G1') or {}).get('mae_joint'); ck[ep]['G5'] = (s.get('G5') or {}).get('cover80')
+    return dict(name=os.path.basename(os.path.dirname(d)) + '/' + os.path.basename(d),
+                epochs_done=n, epochs=epochs, done=done, last_update=last, age_s=time.time() - last if last else None,
+                typical_epoch_s=typical, eta_s=(epochs - n) * typical if typical and not done and n < epochs else None,
+                setup=dict(backend=q.get('backend', 'torch'), frame=q.get('frame', {}), q=q.get('q')), header=line1,
+                loss=[[h['epoch'] + 1, h['loss']] for h in hist], seconds=[[h['epoch'] + 1, h.get('seconds')] for h in hist if h.get('seconds') is not None],
+                ess=[[h['epoch'] + 1, h.get('ess_last_batch')] for h in hist if h.get('ess_last_batch') is not None],
+                monitor=[[c['epoch'], c['monitor_bound']] for c in curve], fit=[[c['epoch'], c['fit_bound']] for c in curve], checkpoints=ck)
+
+
+def collect(out, epochs):
+    arms = [read_arm(os.path.dirname(p), epochs) for p in sorted(glob.glob(f'{out}/*/f*_age*/run.log'))]
+    extra = {os.path.basename(p): json.load(open(p)).get('adopt', json.load(open(p)).get('verdict')) for p in glob.glob(f'{out}/d9*_compare.json')}
+    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra)
+
+
+PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NIMIWAE training</title>
+<style>
+/* One column: status per run, then small multiples (one measure per chart, runs as series), then the checkpoint table. */
+:root { --bg:#f4f5f3; --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --line:#d9dad5; --grid:#e8e9e4;
+  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --s5:#e87ba4; --s6:#008300; --good:#0ca30c; --warn:#b97a00; --crit:#d03b3b;
+  --f:"Inter","Segoe UI",system-ui,sans-serif; --m:ui-monospace,"SFMono-Regular",Menlo,monospace; }
+@media (prefers-color-scheme: dark) { :root { --bg:#111211; --surface:#1a1a19; --ink:#f0efec; --ink2:#c3c2b7; --line:#383835; --grid:#2a2a28;
+  --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --s5:#d55181; --s6:#008300; --good:#3fbf3f; --warn:#fab219; --crit:#e66767; color-scheme: dark } }
+* { box-sizing: border-box } body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 var(--f); }
+.wrap { max-width:1180px; margin:0 auto; padding:20px 16px 48px; display:grid; gap:18px; }
+h1 { font-size:22px; margin:0; } h2 { font-size:15px; margin:0 0 6px; } .sub { color:var(--ink2); font-size:13px; }
+.runs { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:10px; }
+.run { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:10px 12px; display:grid; gap:4px; min-width:0; }
+.run .nm { font-weight:600; display:flex; align-items:center; gap:8px; overflow-wrap:anywhere; } .sw { width:12px; height:12px; border-radius:3px; flex:none; }
+.bar { height:6px; background:var(--grid); border-radius:3px; overflow:hidden; } .bar i { display:block; height:100%; }
+.st { font-size:13px; color:var(--ink2); } .pill { font:600 11px var(--m); padding:1px 7px; border-radius:99px; border:1px solid currentColor; }
+.ok { color:var(--good) } .wn { color:var(--warn) } .cr { color:var(--crit) }
+.charts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr)); gap:12px; }
+.card { background:var(--surface); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; position:relative; }
+svg { display:block; width:100%; height:auto; } .ax { stroke:var(--line); } .gr { stroke:var(--grid); } .tk { font:11px var(--m); fill:var(--ink2); }
+.ln { fill:none; stroke-width:2; } .dl { font:600 11px var(--f); fill:var(--ink); } .xh { stroke:var(--ink2); stroke-dasharray:3 3; }
+.tip { position:absolute; pointer-events:none; background:var(--surface); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:12px var(--m); box-shadow:0 4px 14px rgba(0,0,0,.18); white-space:nowrap; }
+.tw { overflow-x:auto; background:var(--surface); border:1px solid var(--line); border-radius:8px; } table { border-collapse:collapse; width:100%; font-size:13px; font-variant-numeric:tabular-nums; }
+th,td { text-align:right; padding:6px 10px; border-bottom:1px solid var(--line); white-space:nowrap; } th:first-child,td:first-child { text-align:left; } th { font:600 11px var(--m); color:var(--ink2); }
+.legend { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:13px; color:var(--ink2); } .legend span { display:inline-flex; gap:6px; align-items:center; }
+</style></head><body><div class="wrap">
+<header><h1>NIMIWAE training</h1><div class="sub" id="meta">loading…</div></header>
+<section class="runs" id="runs"></section>
+<div class="legend" id="legend"></div>
+<section class="charts" id="charts"></section>
+<section><h2>Checkpoint scores</h2><div class="sub">Lower is better except G5 (target 0.75–0.85). E1–E3 are Brier scores, size is the mean |log DIA error|, G1 is age MAE in years.</div><div class="tw"><table id="ck"></table></div></section>
+</div>
+<script>
+const C = ['--s1','--s2','--s3','--s4','--s5','--s6'], css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const fmtT = s => s == null ? '–' : s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
+const NS = 'http://www.w3.org/2000/svg', el = (n, a, p) => { const e = document.createElementNS(NS, n); for (const k in a) e.setAttribute(k, a[k]); p && p.appendChild(e); return e; };
+function chart(host, title, note, series, opt) {
+  const card = document.createElement('div'); card.className = 'card'; card.innerHTML = `<h2>${title}</h2><div class="sub">${note}</div>`; host.appendChild(card);
+  const W = 560, H = 250, m = {l: 54, r: 92, t: 10, b: 26}, svg = el('svg', {viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': title}); card.appendChild(svg);
+  const pts = series.flatMap(s => s.d); if (!pts.length) { card.insertAdjacentHTML('beforeend', '<div class="sub">no data yet</div>'); return; }
+  let xs = pts.map(p => p[0]), ys = pts.map(p => p[1]).filter(Number.isFinite);
+  if (opt.robust && ys.length > 8) { const s = [...ys].sort((a, b) => a - b); const lo = s[Math.floor(s.length * (opt.robust === 'hi' ? 0.25 : 0))], hi = s[Math.ceil(s.length * (opt.robust === 'lo' ? 0.75 : 1)) - 1]; ys = ys.filter(y => y >= lo && y <= hi); }
+  let x0 = Math.min(...xs), x1 = Math.max(...xs, x0 + 1), y0 = Math.min(...ys), y1 = Math.max(...ys); if (y1 - y0 < 1e-9) { y0 -= 1; y1 += 1; } const pad = (y1 - y0) * 0.06; y0 -= pad; y1 += pad;
+  const X = x => m.l + (x - x0) / (x1 - x0) * (W - m.l - m.r), Y = y => H - m.b - (Math.min(Math.max(y, y0), y1) - y0) / (y1 - y0) * (H - m.t - m.b);
+  for (let i = 0; i <= 4; i++) { const y = y0 + (y1 - y0) * i / 4; el('line', {x1: m.l, x2: W - m.r, y1: Y(y), y2: Y(y), class: 'gr'}, svg); el('text', {x: m.l - 6, y: Y(y) + 4, 'text-anchor': 'end', class: 'tk'}, svg).textContent = Math.abs(y) >= 100 ? y.toFixed(0) : y.toFixed(Math.abs(y1 - y0) < 0.2 ? 3 : 2); }
+  const step = Math.max(1, Math.ceil((x1 - x0) / 6)); for (let x = Math.ceil(x0 / step) * step; x <= x1; x += step) el('text', {x: X(x), y: H - 8, 'text-anchor': 'middle', class: 'tk'}, svg).textContent = x;
+  el('line', {x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, class: 'ax'}, svg); el('text', {x: W - m.r, y: H - 8, 'text-anchor': 'end', class: 'tk'}, svg).textContent = '';
+  const ends = [];
+  series.forEach(s => { if (!s.d.length) return; el('path', {d: s.d.map((p, i) => (i ? 'L' : 'M') + X(p[0]).toFixed(1) + ',' + Y(p[1]).toFixed(1)).join(''), class: 'ln', stroke: s.c}, svg);
+    const p = s.d[s.d.length - 1]; el('circle', {cx: X(p[0]), cy: Y(p[1]), r: 4, fill: s.c, stroke: css('--surface'), 'stroke-width': 2}, svg); ends.push({y: Y(p[1]), s}); });
+  ends.sort((a, b) => a.y - b.y); for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 13) ends[i].y = ends[i - 1].y + 13;      // direct labels, kept apart
+  ends.forEach(e => el('text', {x: W - m.r + 8, y: e.y + 4, class: 'dl'}, svg).textContent = e.s.short);
+  const xh = el('line', {y1: m.t, y2: H - m.b, class: 'xh', visibility: 'hidden'}, svg), tip = document.createElement('div'); tip.className = 'tip'; tip.hidden = true; card.appendChild(tip);
+  svg.addEventListener('pointermove', ev => { const r = svg.getBoundingClientRect(), x = x0 + ((ev.clientX - r.left) / r.width * W - m.l) / (W - m.l - m.r) * (x1 - x0), ep = Math.round(x);
+    const rows = series.map(s => { const p = s.d.reduce((b, q) => Math.abs(q[0] - ep) < Math.abs(b[0] - ep) ? q : b, s.d[0] || [1e9, 0]); return s.d.length ? `<span style="color:${s.c}">■</span> ${s.short}: ${p[1].toFixed(4)} <span style="opacity:.6">(epoch ${p[0]})</span>` : null; }).filter(Boolean);
+    if (!rows.length || ep < x0 - 1 || ep > x1 + 1) { tip.hidden = true; xh.setAttribute('visibility', 'hidden'); return; }
+    xh.setAttribute('x1', X(ep)); xh.setAttribute('x2', X(ep)); xh.setAttribute('visibility', 'visible'); tip.innerHTML = `epoch ${ep}<br>` + rows.join('<br>'); tip.hidden = false;
+    const cr = card.getBoundingClientRect(); tip.style.left = Math.min(ev.clientX - cr.left + 12, cr.width - tip.offsetWidth - 8) + 'px'; tip.style.top = (ev.clientY - cr.top + 12) + 'px'; });
+  svg.addEventListener('pointerleave', () => { tip.hidden = true; xh.setAttribute('visibility', 'hidden'); });
+}
+async function load() {
+  let D; try { D = await (await fetch('data.json', {cache: 'no-store'})).json(); } catch (e) { document.getElementById('meta').textContent = 'cannot read the server: ' + e; return; }
+  const arms = D.arms, short = a => a.name.split('/')[0].replace(/^d\d+_/, '');
+  document.getElementById('meta').textContent = `${D.out} · ${arms.length} run${arms.length == 1 ? '' : 's'} · read ${new Date(D.now * 1000).toLocaleTimeString()} · refreshes every 30 s` + (Object.keys(D.verdicts).length ? ' · verdicts: ' + JSON.stringify(D.verdicts) : '');
+  const runs = document.getElementById('runs'); runs.innerHTML = '';
+  arms.forEach((a, i) => { const c = css(C[i % C.length]); a.c = c; a.short = short(a);
+    const stale = !a.done && a.typical_epoch_s && a.age_s > Math.max(900, 4 * a.typical_epoch_s);
+    const state = a.done ? ['done', 'ok'] : stale ? [`no update for ${fmtT(a.age_s)}`, 'cr'] : a.epochs_done ? ['training', 'ok'] : ['starting', 'wn'];
+    const fr = Object.keys(a.setup.frame || {}).join(' + ') || 'none';
+    runs.insertAdjacentHTML('beforeend', `<div class="run"><div class="nm"><i class="sw" style="background:${c}"></i>${a.name}</div>
+      <div class="bar"><i style="width:${Math.min(100, a.epochs_done / a.epochs * 100)}%;background:${c}"></i></div>
+      <div class="st">epoch ${a.epochs_done} / ${a.epochs} · <span class="pill ${state[1]}">${state[0]}</span></div>
+      <div class="st">${fmtT(a.typical_epoch_s)} per epoch · ${a.done ? 'finished' : 'about ' + fmtT(a.eta_s) + ' of training left'}</div>
+      <div class="st">${a.setup.backend} · rules: ${fr} · last write ${fmtT(a.age_s)} ago</div></div>`); });
+  document.getElementById('legend').innerHTML = arms.map(a => `<span><i class="sw" style="background:${a.c}"></i>${a.short} (${a.name})</span>`).join('');
+  const ch = document.getElementById('charts'); ch.innerHTML = ''; const S = k => arms.map(a => ({d: a[k].filter(p => Number.isFinite(p[1])), c: a.c, short: a.short}));
+  chart(ch, 'Held-out bound', 'Nats per tree on monitor plots the run never fits. Higher is better; a fall while the fit bound rises means overfitting.', S('monitor'), {});
+  chart(ch, 'Fit bound', 'The same bound on a sample of fitted plots.', S('fit'), {});
+  chart(ch, 'Training loss', 'Mean loss per epoch (the first epochs are off the scale so the later ones can be read).', S('loss'), {robust: 'lo'});
+  chart(ch, 'Seconds per epoch', 'Wall time; the first epoch includes compilation.', S('seconds'), {robust: 'lo'});
+  const eps = [...new Set(arms.flatMap(a => Object.keys(a.checkpoints)))].sort((x, y) => x - y), cols = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['mae_lD', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone'], ['G1', 'G1 yr'], ['G5', 'G5']];
+  const f = v => v == null ? '–' : (+v).toFixed(4);
+  document.getElementById('ck').innerHTML = '<tr><th>run</th><th>epoch</th>' + cols.map(c => `<th>${c[1]}</th>`).join('') + '</tr>' +
+    (eps.length ? eps.flatMap(e => arms.filter(a => a.checkpoints[e]).map(a => `<tr><td><i class="sw" style="display:inline-block;background:${a.c}"></i> ${a.name}</td><td>${e}</td>` + cols.map(c => `<td>${f(a.checkpoints[e][c[0]])}</td>`).join('') + '</tr>')).join('') : '<tr><td colspan="10">no checkpoint scored yet</td></tr>');
+}
+load(); setInterval(load, 30000);
+</script></body></html>"""
+
+
+def serve(a):
+    class H(BaseHTTPRequestHandler):
+        def do_GET(s):
+            if s.path.split('?')[0] in ('/', '/index.html'): body, ct = PAGE.encode(), 'text/html; charset=utf-8'
+            elif s.path.split('?')[0] == '/data.json': body, ct = json.dumps(collect(a.out, a.epochs), default=float).encode(), 'application/json'
+            else: s.send_error(404); return
+            s.send_response(200); s.send_header('Content-Type', ct); s.send_header('Content-Length', str(len(body))); s.send_header('Cache-Control', 'no-store'); s.end_headers(); s.wfile.write(body)
+        def log_message(s, *x): pass
+    srv = ThreadingHTTPServer((a.host, a.port), H)
+    print(f'watching {os.path.abspath(a.out)}: http://{a.host}:{a.port}  (Ctrl-C to stop; read-only)', flush=True)
+    try: srv.serve_forever()
+    except KeyboardInterrupt: pass
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(); ap.add_argument('--out', default='out'); ap.add_argument('--host', default='127.0.0.1'); ap.add_argument('--port', type=int, default=8090)
+    ap.add_argument('--epochs', type=int, default=60, help='planned epochs per run (for progress and time left)'); ap.add_argument('--dump', action='store_true', help='print the data once and exit')
+    a = ap.parse_args()
+    print(json.dumps(collect(a.out, a.epochs), default=float)[:3000]) if a.dump else serve(a)
