@@ -57,6 +57,19 @@ def e1_rows(m, val, seed=0):
     torch.manual_seed(seed); x1, _ = M.predictions(m, M.bench_sizes(val, interval=False)); x1 = x1[x1.truth_E.notna()]
     return x1[M.K_ + ['invyr', 'plot_key', 'truth_E', 'nim_pE']].assign(seed=seed)
 
+def rows91(m, val, seed=0):
+    """D91: instance rows of every completion benchmark with a per-instance loss (for paired plot bootstraps): size (|log DIA error| on hidden
+    visits), E1, E2 (squared error of P(exists)), E3 (squared error of the cut share on gone instances; fire / nbgone flags as end_subsets)"""
+    torch.manual_seed(seed); P = lambda b: M.predictions(m, b); K = M.K_ + ['invyr', 'plot_key']; out = []
+    h, _ = P(M.bench_sizes(val)); h = h[h.hidden & h.dia.notna() & h.nim_lD.notna()]
+    out.append(h[K].assign(bench='size', loss=(h.nim_lD - np.log(h.dia)).abs().to_numpy()))
+    x1, _ = P(M.bench_sizes(val, interval=False)); x1 = x1[x1.truth_E.notna()]; out.append(x1[K].assign(bench='E1', loss=((x1.nim_pE - x1.truth_E) ** 2).to_numpy()))
+    e, _ = P(M.bench_end(val)); x = e[e.truth_E.notna()]; fire, nbg = end_subsets(x)
+    out.append(x[K].assign(bench='E2', loss=((x.nim_pE - x.truth_E) ** 2).to_numpy(), fire=fire.astype(float), nbgone=nbg.astype(float)))
+    g = (x.truth_E == 0) & x.truth_cut.notna(); sh = (x.nim_pCut / (x.nim_pCut + x.nim_pDie).clip(lower=1e-9))
+    out.append(x[K][g].assign(bench='E3', loss=((sh - x.truth_cut) ** 2).to_numpy()[g.to_numpy()], fire=fire[g.to_numpy()].astype(float), nbgone=nbg[g.to_numpy()].astype(float)))
+    return pd.concat(out, ignore_index=True).assign(seed=seed)
+
 @torch.no_grad()
 def lineage_age(m, val, keys, K=100):
     """age at the linked visits: 10, 50, 90 % of the exact grid posterior of z0 (am. 14)"""

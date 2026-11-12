@@ -415,6 +415,11 @@ check('D90: products_batch: every lineage draw is a row of the summaries\' draw 
       bool(hit.all()) and bool(((ess25 >= 1 - 1e-4) & (ess25 <= 16 * 9 + 1e-4)).all()) and bool(((essk25 >= 1 - 1e-4) & (essk25 <= 16 + 1e-4)).all())
       and tuple(ages25.shape) == (3, B25['v'].shape[0], M.T_MAX) and bool((ages25[0] <= ages25[1] + 1e-5).all() and (ages25[1] <= ages25[2] + 1e-5).all()),
       f'{int(hit.sum())} of {hit.numel()} draws matched; ess_k {essk25.min():.1f}-{essk25.max():.1f}')
+# 26. D91: the subplot level exists only when the vocabulary asks for it, and starts as a no-op
+m26 = A.make_model({**v24, 'frame': {'d90': True, 'pool': True}})
+check('D91: pool adds one Level2 to the encoder and one to the decoder (zero-initialised output); the default model has none; l2q is an encoder parameter',
+      m26.pool and not m24.pool and not hasattr(m24, 'l2q') and float(m26.l2p.out.weight.abs().max()) == 0.0 and float(m26.l2q.out.weight.abs().max()) == 0.0
+      and any(p_ is q_ for p_ in m26.enc_params() for q_ in m26.l2q.parameters()) and not any(p_ is q_ for p_ in m26.enc_params() for q_ in m26.l2p.parameters()))
 # 14. on the real frame: the prior comes from the first visible live record, a hidden record never feeds it, and age steps match the dates
 if len(sys.argv) > 1:
     sq0 = pd.read_parquet(f'{sys.argv[1]}/seq.parquet'); pk = sq0[sq0.split == 'val'].plot_key.drop_duplicates().sample(100, random_state=1); f_ = sq0[sq0.plot_key.isin(pk)].copy()
@@ -466,6 +471,25 @@ if len(sys.argv) > 1:
             ok43 = (t43.d90_meas.tolist() == [False, False, True, False, False, False] and t43.d90_cut.tolist() == [False, False, False, True, True, True]
                     and t43.nf_fire_s.tolist()[3] == 2 and t43.nf_n_s.tolist()[3] == 2 and t43.nf_fire_t.tolist()[3] == 9 and t43.nf_n_t.tolist()[3] == 9)
             check('D90 fixture 13_1_179_28 tree 4-3: closure 2006 measured, cutoff 2011-2021, 2011 neighbours 2 / 2 saplings and 9 / 9 trees dead by fire', ok43)
+    if 'd90_cut' in sq0:                                                                 # D91 stage A on the same plots: the other trees' records per slot
+        ctx = M.set_context(f9); vp = {**v9, 'frame': {'d90': True, 'nbfate': True, 'pool': True}}
+        Bp, _, sp_ = A.build(f9, vp); ti, po = sp_._tid.to_numpy(), sp_._pos.to_numpy(); nbi = Bp['nbi'].numpy()[ti, po]; cnt = np.round(np.expm1(Bp['nbc'].numpy()[ti, po] * 3)).astype(int)
+        qs = f9.sort_values(M.K_ + ['measdate']); gset = qs[ctx.own.reindex(qs.index).to_numpy()].groupby(M.SUBP_K + ['invyr']).tree.apply(set)
+        bs_ = bc_ = bn_ = 0
+        for i_, row in enumerate(sp_[M.SUBP_K + ['invyr', 'tree']].itertuples(index=False)):
+            oth = gset.get(tuple(row[:6]), set()) - {row[6]}; got = set(ctx.tree[nbi[i_][nbi[i_] > 0] - 1].tolist())
+            bs_ += row[6] in got; bc_ += cnt[i_] != len(oth); bn_ += (got != oth) if len(oth) < M.NB_M else (not got <= oth or len(got) < M.NB_M - 1)
+        check('D91: a slot reads exactly the other trees\' records of its subplot visit (never its own), and their count', bs_ == 0 and bc_ == 0 and bn_ == 0 and int((nbi > 0).sum()) > 0,
+              f'{len(sp_):,} slots, {int((nbi > 0).sum()):,} neighbour records read; self {bs_}, counts {bc_}, sets {bn_}')
+        be9 = M.bench_end(f9[f9.plot_key.isin(pk9[:15])]); Bb, _, sb = A.build(be9, vp); tb, pb = sb._tid.to_numpy(), sb._pos.to_numpy(); nb2 = Bb['nbi'].numpy()[tb, pb]
+        lk = sum(int(o_ in set(ctx.tree[x_[x_ > 0] - 1].tolist())) for o_, x_ in zip(sb._orig_tree.to_numpy(), nb2))
+        bz = M.bench_sizes(f9[f9.plot_key.isin(pk9[:15])]); Bz2, _, sz = A.build(bz, vp); tz, pz = sz._tid.to_numpy(), sz._pos.to_numpy(); nz2 = Bz2['nbi'].numpy()[tz, pz]
+        lk2 = sum(int(o_ in set(ctx.tree[x_[x_ > 0] - 1].tolist())) for o_, x_ in zip(sz.tree.to_numpy(), nz2))
+        check('D91: a benchmark copy reads its original\'s neighbours and never its own (hidden) records', lk == 0 and lk2 == 0 and len(sb) > 0, f'{len(sb):,} end-benchmark slots, {len(sz):,} size-benchmark slots')
+        Bq_, _, _ = A.build(f9, {**v9, 'frame': {'d90': True, 'nbfate': True}})
+        Bh_, _, _ = A.build(f9, {**v9, 'frame': {'d90': True, 'pool': True, 'nohand': True}}); hi_ = [M.COV.index(c_) for c_ in M.HAND_NB]; ot_ = [j_ for j_ in range(M.NCOV) if j_ not in hi_]
+        check('D91: nohand zeroes the hand-built neighbour covariates and nothing else; pool leaves every earlier tensor as it was',
+              float(Bh_['cov'][..., hi_].abs().max()) == 0.0 and torch.equal(Bh_['cov'][..., ot_], B1['cov'][..., ot_]) and all(torch.equal(Bp[k_], Bq_[k_]) for k_ in Bq_) and set(Bp) - set(Bq_) == {'nbi', 'nbc'})
     zf = torch.zeros(1, Bf['v'].shape[0], M.DZ)
     mf = A.make_model(vf); af = mf.ages(zf, Bf).detach()[0].numpy(); ti, po = sf_._tid.to_numpy(), sf_._pos.to_numpy(); sa = sf_.assign(a=af[ti, po], yr=(pd.to_datetime(sf_.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=365.25))
     r_ = sa.groupby(M.K_).apply(lambda g: float(((g.a - g.a.iloc[0]) - (g.yr - g.yr.iloc[0])).abs().max()), include_groups=False).max()

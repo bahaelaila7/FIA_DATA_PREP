@@ -39,6 +39,10 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  Copy out/layer_ga_d90 back; the FE tables are built locally (nimiwae_fe_layer.py).
 #   POST=d90e1     no training (D90 am. 3): E1 of out/d90_frame and out/d90_nbfate at epoch 60 rescored with instance rows (scored + unused held
 #                  plots, 3 scoring seeds), then the paired plot bootstrap of the difference (out/d90_e1.json).
+#   PROBE=d91      DECISIONS D91 stage A on fold 0, D90's setup, 60 epochs: arm pool (--d90 1 --pool 1 --nohand 1) and arm pool_nf
+#                  (--d90 1 --nbfate 1 --pool 1), into out/d91_{pool,pool_nf}. Resumable per epoch. Then POST=d91.
+#   POST=d91       no training: out/d90_nbfate, out/d91_pool and out/d91_pool_nf rescored on all held plots with 3 scoring seeds
+#                  (rows91_e60.parquet each), then the registered bars with paired plot bootstraps (out/d91_compare.json).
 #   PROBE=d90      DECISIONS D90 on fold 0, D86's setup (Q=flow D74 D76 D85, every fit tree, default network, PyTorch), 60 epochs (checkpoints
 #                  24 / 36 / 48 / 60): arm frame (--d90 1) and arm nbfate (--d90 1 --nbfate 1), into out/d90_{frame,nbfate}; then the bars against
 #                  out/d86_alltrees (it must be here, scored at 60) into out/d90_compare.json. Build this bundle from the d90 frame. Resumable per epoch.
@@ -65,7 +69,7 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 set -uo pipefail
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-torch}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
-case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; esac                     # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
+case "$PROBE" in d86|d86x|d89|d90|d91) D76=1; BK=torch;; esac                     # D86: D76 + D85 always, PyTorch only (the JAX trainer refuses D85)
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
 [ "$Q" = flow ] && O=${O}flow
@@ -132,6 +136,23 @@ if [ -n "$LAYER" ]; then
     || { echo "the layer FAILED: rerun LAYER=ga (finished chunks are kept)"; exit 1; }
   python -I nimiwae90_check.py --layer "$LO" --data data | tail -40 || { echo "a D90 product check FAILED: see $LO/d90_check.json (copy $LO back anyway)"; exit 1; }
   echo "done: copy $LO back"
+  exit 0
+fi
+if [ "$PROBE" = d91 ]; then
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 frame"; exit 1; }
+  echo "D91 stage A on fold 0: Q=flow D74=1 D76=1 D85=1, every fit tree, 60 epochs; arms pool and pool_nf, $P at a time, $G GPU(s)"
+  printf '%s\n' "pool --d90 1 --pool 1 --nohand 1" "pool_nf --d90 1 --nbfate 1 --pool 1" | xargs -P "$P" -L 1 --process-slot-var=SLOT bash -c \
+    'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d91_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts 24,36,48,60 --device '"$D"' --threads '"$T"' "$@"' \
+    || { echo "an arm FAILED: see out/d91_*/f0_age1/run.log; rerun PROBE=d91 (finished epochs are kept)"; exit 1; }
+  echo "done training: now POST=d91 bash run.sh $D"
+  exit 0
+fi
+if [ "$POST" = d91 ]; then
+  for r in out/d90_nbfate out/d91_pool out/d91_pool_nf; do [ -f "$r/f0_age1/model_e60.pt" ] || { echo "missing $r/f0_age1/model_e60.pt"; exit 1; }; done
+  printf '%s\n' out/d90_nbfate out/d91_pool out/d91_pool_nf | xargs -P 3 -L 1 --process-slot-var=SLOT bash -c 'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --fold 0 --rescore91 $0 --device '"$D --threads $T" \
+    || { echo "a rescore FAILED; rerun POST=d91 (finished runs are kept)"; exit 1; }
+  python -I nimiwae70_cv.py --out out --compare91 | tail -150 || { echo "the D91 comparison FAILED"; exit 1; }
+  echo "done: copy out/d91_pool, out/d91_pool_nf, out/d91_compare.json and out/d90_nbfate/f0_age1/rows91_e60.parquet back"
   exit 0
 fi
 if [ "$POST" = d90e1 ]; then

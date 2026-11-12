@@ -34,6 +34,83 @@ def frame_rules(vocab):
     """(d90, nbfate) of a vocabulary (D90); both off when it has no 'frame' entry"""
     fr = (vocab or {}).get('frame', {}); return bool(fr.get('d90')), bool(fr.get('nbfate'))
 
+# D91 stage A: the subplot level. Each tree slot reads the records of the OTHER trees of its subplot at that visit (live records, measured
+# closures, and ends with their cause), pooled by a learned embedding and passed through a transformer over the tree's visits (Level2).
+NB_M = 32                                   # records read per slot (99.9 % of subplot visits have <= 35; more: evenly spaced by tree number)
+NB_F = ['live', 'closure', 'gone', 'cut', 'fire', 'wthr', 'biot', 'othr', 'ld', 'lh', 'mh', 'cr', 'mcr', 'soft', 'small']
+HAND_NB = ['comp', 'stems', 'nbs', 'mnbs', 'nbp', 'mnbp', 'nbn']      # the hand-built neighbour covariates the `nohand` rule zeroes
+SUBP_K = ['statecd', 'unitcd', 'countycd', 'plot', 'subp']
+CONTEXT = None
+
+def pool_rules(vocab):
+    """(pool, nohand) of a vocabulary (D91)"""
+    fr = (vocab or {}).get('frame', {}); return bool(fr.get('pool')), bool(fr.get('nohand'))
+
+class Context:
+    """The record table of a set of ORIGINAL lineages (never benchmark copies): R [1 + records, len(NB_F)] (row 0 = padding), the records
+    of each subplot visit contiguous and ordered by tree number, and the lookup from (subplot, invyr)."""
+    def __init__(s, seq):
+        q = seq.sort_values(K_ + ['measdate'])
+        md = pd.to_datetime(q.measdate); dm = pd.to_datetime(q.dead_md) if 'dead_md' in q else pd.Series(pd.NaT, index=q.index)
+        live = (q.slot_kind == 'real').to_numpy()
+        clo = q.d90_meas.fillna(False).to_numpy(bool) if 'd90_meas' in q else np.zeros(len(q), bool)
+        after = (md >= dm).to_numpy()                                                       # the end: the first slot on or after the dead / cut record
+        gone = after & ~pd.Series(after, index=q.index).groupby([q[c] for c in K_]).shift(1, fill_value=False).to_numpy() & ~live
+        dia = np.where(clo & ~live, q.s0_dia.to_numpy(float) if 's0_dia' in q else np.nan, q.dia.to_numpy(float))
+        ht = np.where(clo & ~live, q.s0_ht.to_numpy(float) if 's0_ht' in q else np.nan, q.ht.to_numpy(float))
+        last = pd.Series(np.where(live | clo, dia, np.nan), index=q.index).groupby([q[c] for c in K_]).ffill().to_numpy()   # an end carries the last measured size
+        dia = np.where(gone, last, dia)
+        cut = gone & ((q.end_cause.to_numpy(object) == 'cut') if 'end_cause' in q else np.zeros(len(q), bool))
+        ag = np.where(gone & ~cut, np.nan_to_num(q.dead_agent.to_numpy(float), nan=0), -1)
+        F = dict(live=live, closure=clo & ~live, gone=gone, cut=cut, fire=(ag >= 30) & (ag < 40), wthr=(ag >= 50) & (ag < 60),
+                 biot=((ag >= 10) & (ag < 30)) | ((ag >= 40) & (ag < 50)), othr=(ag >= 0) & ~(((ag >= 10) & (ag < 60))),
+                 ld=np.log(np.clip(np.nan_to_num(dia, nan=1.0), 0.05, None)), lh=np.where(np.isnan(ht) | gone, 0.0, np.log(np.clip(np.nan_to_num(ht, nan=4.5), 1.0, None))),
+                 mh=~np.isnan(ht) & ~gone, cr=np.where(live, np.nan_to_num(q.cr.to_numpy(float), nan=0) / 100, 0.0), mcr=live & q.cr.notna().to_numpy(),
+                 soft=(q.sftwd_hrdwd.to_numpy(object) == 'S'), small=np.nan_to_num(dia, nan=0) < q.thr_subp.to_numpy(float))
+        rec = live | clo | gone
+        r = q.loc[rec, SUBP_K + ['invyr', 'tree']].copy(); X = np.stack([np.asarray(F[c], np.float32)[rec] for c in NB_F], 1)
+        o = np.lexsort((r.tree.to_numpy(), r.invyr.to_numpy(), *[r[c].to_numpy() for c in SUBP_K[::-1]]))      # by subplot, visit, then tree number
+        r = r.iloc[o].reset_index(drop=True); X = X[o]
+        gid = r.groupby(SUBP_K + ['invyr'], sort=False).ngroup().to_numpy()
+        s.tree = r.tree.to_numpy(np.int64); s.len = np.bincount(gid); s.start = np.concatenate([[0], np.cumsum(s.len)[:-1]])
+        s.keys = r.loc[np.concatenate([[True], gid[1:] != gid[:-1]]), SUBP_K + ['invyr']].assign(_gid=np.arange(len(s.len))).reset_index(drop=True)
+        s.R = torch.cat([torch.zeros(1, len(NB_F)), torch.tensor(X)]); s._dev = {}
+        s.own = pd.Series(rec, index=q.index)                                              # the slots at which a lineage has a record of its own
+    def R_on(s, dev):
+        if dev not in s._dev: s._dev = {dev: s.R.to(dev)}
+        return s._dev[dev]
+
+def set_context(seq):
+    """D91: the record table every later build reads its subplot neighbours from. Pass the ORIGINAL rows of every plot that will be built
+    (benchmark copies read their original's neighbours and never their own records)."""
+    global CONTEXT; CONTEXT = Context(seq); return CONTEXT
+
+def neighbour_index(seq, ctx):
+    """per slot of seq: up to NB_M indices into ctx.R of the OTHER trees' records at that subplot visit (0 = none), and how many there are"""
+    k = seq[SUBP_K + ['invyr']].merge(ctx.keys, on=SUBP_K + ['invyr'], how='left'); gid = k._gid.fillna(-1).to_numpy(np.int64)
+    ok = gid >= 0; st = np.where(ok, ctx.start[np.where(ok, gid, 0)], 0).astype(np.int64); ln = np.where(ok, ctx.len[np.where(ok, gid, 0)], 0).astype(np.int64)
+    own = (seq._orig_tree if '_orig_tree' in seq else seq.tree).to_numpy(np.int64)
+    j = np.arange(NB_M, dtype=np.int64)[None]
+    off = np.where(ln[:, None] <= NB_M, j, (j * ln[:, None]) // NB_M); valid = j < np.minimum(ln, NB_M)[:, None]
+    rec = np.where(valid, st[:, None] + off, 0); valid &= ctx.tree[rec] != own[:, None]
+    # the count of other trees' records: the group size less the lineage's own record there (found in the group, sampled or not)
+    key = pd.DataFrame({c: seq[c].to_numpy() for c in SUBP_K + ['invyr']}); key['tree'] = own
+    has = key.merge(pd.DataFrame({**{c: ctx.keys[c].to_numpy()[np.repeat(np.arange(len(ctx.len)), ctx.len)] for c in SUBP_K + ['invyr']}, 'tree': ctx.tree, '_h': 1}).drop_duplicates(SUBP_K + ['invyr', 'tree']),
+                    on=SUBP_K + ['invyr', 'tree'], how='left')._h.notna().to_numpy()
+    return np.where(valid, rec + 1, 0).astype(np.int32), np.clip(ln - has, 0, None)
+
+class Level2(nn.Module):
+    """D91 stage A: per tree, a state per visit from the pooled records of the other trees on its subplot (deterministic; observed records only)."""
+    def __init__(s, ncov, d):
+        super().__init__()
+        s.phi = nn.Sequential(nn.Linear(len(NB_F), d), nn.GELU(), nn.Linear(d, d)); s.inp = nn.Linear(d + 2 + ncov, d); s.tr = tenc(d, 1); s.out = nn.Linear(d, d)
+        with torch.no_grad(): s.out.weight.zero_(); s.out.bias.zero_()                           # starts as the model without a subplot level
+    def forward(s, B):
+        i = B['nbi'].long(); m = (i > 0).float()[..., None]; e = s.phi(CONTEXT.R_on(i.device)[i])
+        mean = (e * m).sum(2) / m.sum(2).clamp(min=1.0)
+        x = s.inp(torch.cat([mean, B['nbc'][..., None], (m.sum(2) > 0).float(), B['cov']], -1))
+        return s.out(s.tr(x, src_key_padding_mask=(1 - B['v']).bool()))
+
 def nf_channels(seq):
     """the NNF neighbour-fate channels, in NF_RAW order: shares of counted neighbours (0 when none were counted), then log1p(counted) / 3"""
     out = []
@@ -63,11 +140,13 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
         vocab = {c: {v: i + 1 for i, v in enumerate(sorted(seq[c].dropna().unique()))} for c in ('spcd', 'spgrpcd', 'epa_l3', 'major_spgrpcd', 'fortypcd')}
         vocab['_norm'] = {c: (float(seq[c].mean()), float(seq[c].std()) or 1.0) for c in NORM_COLS}
         fr = {k: True for k, v in (frame or {}).items() if v}
-        assert set(fr) <= {'d90', 'nbfate'}, f'unknown frame rule {fr}'
+        assert set(fr) <= {'d90', 'nbfate', 'pool', 'nohand'}, f'unknown frame rule {fr}'
         if fr: vocab['frame'] = fr                                                                    # recorded only when on: older vocabularies stay identical
     else:
         assert not frame, 'frame rules are fixed by the vocabulary (set vocab["frame"] for inference with another rule)'
-    d90, nbf = frame_rules(vocab)
+    d90, nbf = frame_rules(vocab); pool, nohand = pool_rules(vocab)
+    assert not (nohand and (nbf or not pool)), 'nohand replaces the hand-built neighbour inputs by the subplot level: it needs pool and excludes nbfate'
+    if pool: assert CONTEXT is not None, 'D91: set_context(original rows) before building with the subplot level'
     if d90: assert {'d90_meas', 'd90_cut', 'old_list', 's0_dia', 's0_ht', 'thr_subp'} <= set(seq.columns), 'D90 frame rule on a frame without its columns (nimiwae90_frame.py)'
     if nbf: assert set(NF_RAW) <= set(seq.columns), 'neighbour fates on a frame without them (nimiwae90_frame.py)'
     t = (pd.to_datetime(seq.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=1) / 365.25
@@ -182,7 +261,7 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
              cc=mat(np.where(mcc, seq.cclcd.to_numpy(float), 0)), mcc=mat(mcc), v=mat(np.ones(N)), hid=mat(hid), real=mat(real),
              sampled=mat(sampled), psamp=mat(psamp), llim=mat(np.log(limit - HALF_UNIT)), llo=mat(np.log(lo - HALF_UNIT), -20.0), fmp=mat(fmp),
              lex=mat(np.log(thr_micro - HALF_UNIT)),                                                   # existence = qualifies at the smallest level
-             ev=mat(ev), mode=mat(mode), cov=np.stack([mat(cov[c]) for c in COV] + ([mat(x) for x in nf_channels(seq)] if nbf else []), -1),
+             ev=mat(ev), mode=mat(mode), cov=np.stack([mat(np.zeros(N) if nohand and c in HAND_NB else cov[c]) for c in COV] + ([mat(x) for x in nf_channels(seq)] if nbf else []), -1),
              in_span=mat(in_span),
              dmg=np.stack([mat(dmg[:, j]) for j in range(len(DMG_GROUPS))], -1), m_dmg=mat(m_dmg), brk=mat(brk), m_brk=mat(m_brk),
              cl=mat(cl), m_cl=mat(m_cl))
@@ -206,6 +285,9 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
     if d90: X['old_list'] = mat(seq.old_list.fillna(False).to_numpy(bool))                          # D90 item 3: stand totals use one list per visit
     T = {k: torch.tensor(np.array(v), dtype=torch.long if k in longs else torch.float32) for k, v in {**X, **S}.items()}
     T['ev'] = T['ev'].long(); T['mode'] = T['mode'].long(); T['cl'] = T['cl'].long()
+    if pool:                                                                                         # D91: the other trees' records per slot
+        ni, nc = neighbour_index(seq, CONTEXT); nbi = np.zeros((n, T_MAX, NB_M), np.int32); nbi[tid, pos] = ni
+        T['nbi'] = torch.from_numpy(nbi); T['nbc'] = torch.tensor(mat(np.log1p(nc) / 3))
     return T, vocab, seq.assign(_tid=tid, _pos=pos)
 
 def sub(B, ix): return {k: v[ix] for k, v in B.items()}
@@ -233,10 +315,11 @@ NQ = 15 + len(EV) + len(MODE)
 class NIMIWAE56(nn.Module):
     """censor: 'known' (FIA design rule as an observed inequality, no learned missingness) | 'mar' (existence labels only).
     growth: 'flex' (per-slot increments from the decoder on z + context) | 'struct' (Δt · exp(vigour(z) + g(size, species) + c(context)))."""
-    def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False):
+    def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False, pool=False):
         super().__init__()
         assert censor in ('known', 'mar') and growth in ('flex', 'struct')
         s.censor, s.growth, s.noise, s.prior_ctx = censor, growth, noise, prior_ctx
+        s.pool = pool
         s.nbfate = nbfate; nc = s.ncov = NCOV + (NNF if nbfate else 0)                               # D90: the neighbour-fate channels widen every covariate input
         d = s.d_model = d_model; s.n_layers = layers                                                  # D82: width and depth (defaults: the D55-D80 network)
         s.st_q = Static(nsp, nl3, nmaj, nfty, nspc, d=d); s.ercd = nn.Embedding(10, 4); s.ecc = nn.Embedding(6, 3)
@@ -258,6 +341,7 @@ class NIMIWAE56(nn.Module):
             with torch.no_grad():
                 for m_ in (s.gs[-1], s.gc[-1]): m_.weight.zero_(); m_.bias.zero_()
                 s.gv.bias.copy_(torch.tensor([math.log(0.1), math.log(0.8)])); s.g0.bias.copy_(torch.tensor([0.0, 2.0]))
+        if pool: s.l2q = Level2(nc, d); s.l2p = Level2(nc, d)                                     # D91: one for the encoder, one for the decoder
         s.lsdisc, s.lsH, s.lscr = nn.Parameter(torch.tensor(-4.0)), nn.Parameter(torch.tensor(-2.0)), nn.Parameter(torch.tensor(-2.0))
         s.lrho = nn.Parameter(torch.tensor(-2.0))
         if noise:                                                                                     # D56: process noise + encoder 2
@@ -284,7 +368,7 @@ class NIMIWAE56(nn.Module):
         if detach: mq, lq = mq.detach(), lq.detach()
         return (-0.5 * (z - mq) ** 2 / torch.exp(lq) - 0.5 * lq - 0.5 * math.log(2 * math.pi)).sum(-1)
     def enc_params(s):
-        mods = (s.st_q, s.ercd, s.ecc, s.qin, s.qtr, s.qout) + ((s.u_net,) if s.noise else ())
+        mods = (s.st_q, s.ercd, s.ecc, s.qin, s.qtr, s.qout) + ((s.u_net,) if s.noise else ()) + ((s.l2q,) if s.pool else ())
         return [p for m in mods for p in m.parameters()]
     def qu(s, hs, z, params=None):
         """q(u_t | z, x_obs, r): hs [n, T, d] per-slot encoder states, z [K, n, DZ] -> μ_u, log σ²_u [K, n, T, 2].
@@ -305,6 +389,7 @@ class NIMIWAE56(nn.Module):
                        B['dmg'], B['m_dmg'][..., None], (B['brk'] * B['m_brk'])[..., None], B['m_brk'][..., None],
                        F.one_hot(B['cl'], 3).float() * B['m_cl'][..., None], B['m_cl'][..., None]], -1)
         h = s.qin(x); cls = s.st_q(B)[:, None]
+        if s.pool: h = h + s.l2q(B)
         pad = torch.cat([torch.zeros_like(B['v'][:, :1]), 1 - B['v']], 1).bool()
         oo = s.qtr(torch.cat([cls, h], 1), src_key_padding_mask=pad)
         mu, lv = s.qout(oo[:, 0]).chunk(2, -1); s._hs = oo[:, 1:]; s._hq = oo[:, 0]                  # per-slot states for encoder 2; tree state for a flow q (D73)
@@ -323,6 +408,7 @@ class NIMIWAE56(nn.Module):
         K, n = z.shape[:2]; mu_ = s.mult(u, B)
         tok = s.st_p(B)
         h = s.din(B['cov'])[None] + s.dz(z)[:, :, None] + tok[None, :, None]
+        if s.pool: h = h + s.l2p(B)[None]
         pad = (1 - B['v']).bool()[None].expand(K, -1, -1).reshape(K * n, T_MAX)
         o = s.dout(s.dtr(h.reshape(K * n, T_MAX, s.d_model), src_key_padding_mask=pad)).reshape(K, n, T_MAX, -1)
         nd = len(DMG_GROUPS)
@@ -436,7 +522,7 @@ class NIMIWAE56(nn.Module):
 
 def make_model(vocab, censor='known', growth='flex', noise=True, prior_ctx=False):
     m = NIMIWAE56(len(vocab['spgrpcd']), len(vocab['epa_l3']), len(vocab['major_spgrpcd']), len(vocab['fortypcd']) + 1, len(vocab['spcd']),
-                  censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx, nbfate=frame_rules(vocab)[1])
+                  censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx, nbfate=frame_rules(vocab)[1], pool=pool_rules(vocab)[0])
     m.vocab = vocab; m.cfg = dict(censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx); return m
 
 def wmedian(X, w):
@@ -691,7 +777,7 @@ def bench_end(seq: pd.DataFrame) -> pd.DataFrame:
         b['truth_E'] = np.where(at, b._truth, np.nan); b['truth_cut'] = np.where(at & (b._truth == 0), b.truth_cut, np.nan)
         for c_ in ('d90_meas', 'd90_cut'):                                                        # D90 review: a later closure measurement / cutoff is the tree's own information too
             if c_ in b: b[c_] = b[c_].fillna(False).astype(bool) & (b.invyr < b._j)
-        b['tree'] = b.tree * 16 + int(i)
+        b['_orig_tree'] = b.tree; b['tree'] = b.tree * 16 + int(i)                                 # D91: a copy reads its original's neighbours
         out.append(b.drop(columns=['_rk', '_nr', '_truth', '_i']))
     return pd.concat(out, ignore_index=True)
 

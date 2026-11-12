@@ -25,6 +25,7 @@ SLOT_COLS = ['plot_key', 'split', 'invyr', 'measdate', 'slot_kind']
 def complete(m, rows, dev, K, seed, n_draws=9, bs=None):
     """one chunk of plots -> one row per slot of every lineage in it. D90 item 5: per batch ONE draw set (nimiwae70.products_batch) gives the
     per-slot summaries, the lineage draws and the age quantiles; each tree's effective number of draws is kept (ess, ess_k)."""
+    if M.pool_rules(m.vocab)[0]: M.set_context(rows)                                         # D91: whole plots per chunk, so every neighbour is here
     B, _, sq = A.build(rows, m.vocab); torch.manual_seed(seed)
     bs = bs or batch_size(K); n = B['v'].shape[0]
     cpu = lambda d: {k: v.cpu() if torch.is_tensor(v) else v for k, v in d.items()}
