@@ -5,7 +5,8 @@ Folds: crc32(plot_key|ncv) % 5, the D54 rule, on TRAIN plots. VAL carried design
 --d74 1 (D74): measured-age anchors on fit plots, the calibrated age-vigour coupling and the HTCD height model; its own --out (cv74).
 --rescore-g1 SRC: score SRC's saved age-on checkpoints on both G1 sets (am. 17 and the D70 set), so cv72 and cv74 compare on the same trees.
 --d76 1 (D76): a crew-miss rate for not-yet-listed trees at pre-debut subplot-level slots, fixed from the fit plots; its own --out (cv76flow).
---backend jax (D75): train with nimiwae_jax (JAX / Flax NNX / optax), score with the same PyTorch code; its own --out.
+--backend jax (D75; the default since D91 am. 1): train with nimiwae_jax (JAX / Flax NNX / optax), score with the same PyTorch code; its own --out.
+--backend torch: the PyTorch trainer (needed for --censor mar, --layers / --width and --extend).
 --q flow (D73): the proposal's non-age dimensions go through a conditional spline flow; give it its own --out, a run directory refuses a different q.
 Schedule-Free AdamW, so the same run can be read at any epoch with no decay schedule tied to its length: epoch 12 of a 36-epoch run is a real 12-epoch model. The curve file answers overtraining directly: bound on fitted trees against bound on monitor trees."""
 import sys, os, json, argparse, time, zlib, glob, shutil
@@ -38,7 +39,8 @@ def run(a):
     if a.d85: qc['d85'] = True                                                                 # D85: the same rule
     if a.censor != 'known': qc['censor'] = a.censor                                            # D89: recorded only off the default
     frame = {k: True for k, v in (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand)) if v}   # D90 / D91: frame rules, recorded only when on
-    if frame: qc['frame'] = frame; assert a.backend == 'torch', 'the D90 frame rules are in the PyTorch model only'
+    if frame: qc['frame'] = frame
+    assert a.backend == 'torch' or arch is None, 'the JAX port covers the default network only (--backend torch for --layers / --width)'
     if os.path.exists(f'{d}/q.json'): assert {'d74': False, 'backend': 'torch', 'd76': False, **json.load(open(f'{d}/q.json'))} == qc, f'{d} holds a run with another setup: {open(f"{d}/q.json").read()}'
     elif os.path.exists(f'{d}/run.log'): assert a.q == 'gauss' and not a.d74 and a.backend == 'torch' and not a.d76, f'{d} holds a run from before D73 (Gaussian q, no D74, PyTorch)'
     json.dump(qc, open(f'{d}/q.json', 'w'))
@@ -453,7 +455,7 @@ def _boot91(t, rng, n=1000):
                 diff_p05=float(np.quantile(d, 0.05)), diff_p95=float(np.quantile(d, 0.95)), ratio=float(sb.sum() / sa.sum() - 1), ratio_p05=float(np.quantile(r, 0.05)), ratio_p95=float(np.quantile(r, 0.95)))
 
 def compare91(a):
-    """D91 stage A bars (registered): each arm against OUT/d90_nbfate at epoch 60, every measure with a paired plot bootstrap over seed-averaged
+    """D91 stage A bars (registered): each arm against OUT/d91_ref (the adopted nbfate setup trained with the same backend, am. 1) at epoch 60, every measure with a paired plot bootstrap over seed-averaged
     instance losses. No harm: 95th percentile of (arm - reference) <= +0.002 Brier (E1, E2, E3), <= +1 % size MAE, <= +0.05 yr G1. Gain: 5th
     percentile of the gain above 0 on at least one of E2 on fire instances, E3 on neighbour-gone instances, E1, size MAE. Writes OUT/d91_compare.json."""
     ep = a.compare_epoch or 60; K = M.K_ + ['invyr', 'bench']; rng = np.random.default_rng(0)
@@ -463,17 +465,18 @@ def compare91(a):
     def g1(arm):
         g = pd.read_parquet(f'{a.out}/{arm}/f0_age1/g1_e{ep}.parquet'); g['plot_key'] = g[M.K_[:4]].astype(int).astype(str).agg('_'.join, axis=1)
         return g.assign(loss=(g.q50 - g.truth).abs())[M.K_ + ['invyr', 'plot_key', 'loss']]
-    ref, gref = rows('d90_nbfate'), g1('d90_nbfate'); R = dict(epoch=ep, bars=D91_BARS, arms={})
-    for arm in ('d91_pool', 'd91_pool_nf'):
+    ref, gref = rows('d91_ref'), g1('d91_ref'); R = dict(epoch=ep, bars=D91_BARS, reference='d91_ref', arms={})
+    for arm in ('d91_pool', 'd91_pool_nf', 'd90_nbfate'):                                      # d90_nbfate: the PyTorch-trained twin of the reference (the backend reading, am. 1)
         if not os.path.exists(f'{a.out}/{arm}/f0_age1/rows91_e{ep}.parquet'): continue
         x = ref.merge(rows(arm), on=K + ['plot_key'], suffixes=('_a', '_b')).rename(columns={'loss_a': 'la', 'loss_b': 'lb'})
-        assert len(x) == len(ref), f'{arm}: scored {len(x)} of the reference\'s {len(ref)} instances'
+        assert len(x) >= 0.995 * len(ref), f'{arm}: only {len(x)} of the reference\'s {len(ref)} instances are scored by both'      # a size row is dropped where a model's median is undefined
         m_ = {b: _boot91(x[x.bench == b], rng) for b in ('E1', 'E2', 'E3', 'size')}
         m_['E2_fire'] = _boot91(x[(x.bench == 'E2') & (x.fire_a > 0)], rng); m_['E3_nbgone'] = _boot91(x[(x.bench == 'E3') & (x.nbgone_a > 0)], rng)
         gx = gref.merge(g1(arm), on=M.K_ + ['invyr', 'plot_key'], suffixes=('_a', '_b')).rename(columns={'loss_a': 'la', 'loss_b': 'lb'}); m_['G1'] = _boot91(gx, rng)
         noharm = bool(all(m_[b]['diff_p95'] <= D91_BARS['brier'] for b in ('E1', 'E2', 'E3')) and m_['size']['ratio_p95'] <= D91_BARS['size'] and m_['G1']['diff_p95'] <= D91_BARS['g1'])
         gains = {b: bool(m_[b]['diff_p95'] < 0) for b in ('E2_fire', 'E3_nbgone', 'E1', 'size')}                 # gain 5th percentile > 0 = difference 95th percentile < 0
-        R['arms'][arm] = dict(measures=m_, no_harm=noharm, gains=gains, passes=bool(noharm and any(gains.values())))
+        R['arms'][arm] = dict(measures=m_, no_harm=noharm, gains=gains, passes=bool(noharm and any(gains.values())), instances_both=int(len(x)), instances_reference=int(len(ref)))
+    R['backend_reading'] = R['arms'].pop('d90_nbfate', None)                                    # PyTorch vs JAX on the same setup: a reading, not an arm
     ok = [k for k, v in R['arms'].items() if v['passes']]
     if len(ok) == 2:                                                                            # both pass: pool unless pool_nf beats it on a gain measure
         p, q_ = (rows(k) for k in ('d91_pool', 'd91_pool_nf')); x = p.merge(q_, on=K + ['plot_key'], suffixes=('_a', '_b')).rename(columns={'loss_a': 'la', 'loss_b': 'lb'})
@@ -540,14 +543,14 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('--data'); ap.add_argument('--out'); ap.add_argument('--fold', type=int, default=0); ap.add_argument('--age', type=int, default=1); ap.add_argument('--device', default='cpu')
     ap.add_argument('--trees', type=int, default=400000); ap.add_argument('--ckpts', default='12,24,36'); ap.add_argument('--curve-every', type=int, default=2); ap.add_argument('--curve-plots', type=int, default=500); ap.add_argument('--score-frac', type=float, default=0.5); ap.add_argument('--planted-frac', type=float, default=0.25)
     ap.add_argument('--k', type=int, default=32); ap.add_argument('--bs', type=int, default=512); ap.add_argument('--threads', type=int, default=8); ap.add_argument('--seed', type=int, default=0)
-    ap.add_argument('--d74', type=int, default=0); ap.add_argument('--d76', type=int, default=0); ap.add_argument('--backend', choices=('torch', 'jax'), default='torch'); ap.add_argument('--compare', help='cv72 rescored with --rescore-g1: evaluate the D74 bars of --out against it'); ap.add_argument('--rescore-g1', help='a finished run without D74: score its age-on checkpoints on both G1 sets'); ap.add_argument('--q', choices=('gauss', 'flow'), default='gauss'); ap.add_argument('--flow-layers', type=int, default=6); ap.add_argument('--flow-hidden', type=int, default=64); ap.add_argument('--flow-bins', type=int, default=8)
+    ap.add_argument('--d74', type=int, default=0); ap.add_argument('--d76', type=int, default=0); ap.add_argument('--backend', choices=('torch', 'jax'), default='jax'); ap.add_argument('--compare', help='cv72 rescored with --rescore-g1: evaluate the D74 bars of --out against it'); ap.add_argument('--rescore-g1', help='a finished run without D74: score its age-on checkpoints on both G1 sets'); ap.add_argument('--q', choices=('gauss', 'flow'), default='gauss'); ap.add_argument('--flow-layers', type=int, default=6); ap.add_argument('--flow-hidden', type=int, default=64); ap.add_argument('--flow-bins', type=int, default=8)
     ap.add_argument('--summary', action='store_true'); ap.add_argument('--d85', type=int, default=0); ap.add_argument('--layers', type=int, default=2); ap.add_argument('--width', type=int, default=64); ap.add_argument('--compare82', action='store_true', help='D82: compare out/d82_* (fold 0)'); ap.add_argument('--compare86', action='store_true', help='D86: compare out/d86_* (fold 0)'); ap.add_argument('--compare-epoch', type=int, default=None, help='--compare86 at another epoch: a reading (extended runs)')
     ap.add_argument('--censor', choices=('known', 'mar'), default='known', help='D89: mar drops the FIA design-rule term (torch only)')
     ap.add_argument('--d90', type=int, default=0, help='D90 items 1-2 in training: sized closures measured, graduation cutoff (needs the d90 frame)')
     ap.add_argument('--nbfate', type=int, default=0, help='D90 item 4: the neighbour-fate channels as model inputs (needs the d90 frame)')
     ap.add_argument('--rescore-e1', help='D90 am. 3: a finished run dir; E1 instance rows of its checkpoint (--compare-epoch, default 60)'); ap.add_argument('--compare-e1', action='store_true', help='D90 am. 3: E1 nbfate - frame with bootstrap, from OUT/d90_frame and OUT/d90_nbfate')
     ap.add_argument('--pool', type=int, default=0, help='D91 stage A: the subplot level (trees read the other records of their subplot)'); ap.add_argument('--nohand', type=int, default=0, help='D91: zero the hand-built neighbour covariates (needs --pool, excludes --nbfate)')
-    ap.add_argument('--rescore91', help='D91: a finished run dir; instance rows of every completion benchmark at --compare-epoch (default 60), all held plots, 3 scoring seeds'); ap.add_argument('--compare91', action='store_true', help='D91 stage A bars: OUT/d91_pool and OUT/d91_pool_nf against OUT/d90_nbfate')
+    ap.add_argument('--rescore91', help='D91: a finished run dir; instance rows of every completion benchmark at --compare-epoch (default 60), all held plots, 3 scoring seeds'); ap.add_argument('--compare91', action='store_true', help='D91 stage A bars: OUT/d91_pool and OUT/d91_pool_nf against OUT/d91_ref; OUT/d90_nbfate as the backend reading')
     ap.add_argument('--compare90', action='store_true', help='D90 bars from OUT/d90_frame, OUT/d90_nbfate and OUT/d86_alltrees (fold 0, epoch 60)')
     ap.add_argument('--extend', action='store_true', help='continue a saved run of the same setup to max(--ckpts) (Schedule-Free: no length-tied schedule)')
     ap.add_argument('--rescore-grid', help='a finished run: D77 grid completion of its last age-on checkpoint (scores_grid.json)'); ap.add_argument('--d76-base', help='cv74flow: evaluate the D76 bars of --out (cv76flow) against it'); ap.add_argument('--rescore', help='old out/cv: rescore its saved age-off checkpoints'); ap.add_argument('--selftest', action='store_true'); a = ap.parse_args()

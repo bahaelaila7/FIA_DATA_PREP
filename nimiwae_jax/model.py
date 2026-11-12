@@ -4,14 +4,15 @@ The split is the gradient split of the PyTorch training loop: the generative sid
 surrogate (Tucker et al. 2018, arXiv 1810.04152). With the two subtrees separate, train.py routes the two gradients by subtree.
 
 Every function here mirrors a method of nimiwae56.NIMIWAE56 / nimiwae70.NIMIWAE70 for the configuration the cross-validation trains:
-censor 'known', growth 'flex', no process noise, static prior. Shapes: n trees, T = 8 slots, K samples of z, DZ = 16 latent dimensions,
+censor 'known', growth 'flex', no process noise, static prior; D85 (lower age tail, correlated crew misses), D90 (neighbour-fate channels) and
+D91 stage A (the subplot level, Level2) included. Shapes: n trees, T = 8 slots, K samples of z, DZ = 16 latent dimensions,
 D_MODEL = 64. A batch `B` is the dict nimiwae70.build produces, as jnp arrays."""
 import math
 import jax, jax.numpy as jnp
 from flax import nnx
 
 import nimiwae56 as M, nimiwae70 as A
-from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ
+from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F
 from .flow import CondFlow
 
 C2 = 0.5 * math.log(2 * math.pi)
@@ -53,6 +54,24 @@ class Transformer(nnx.Module):
         return x
 
 
+class Level2(nnx.Module):
+    """nimiwae56.Level2 (D91 stage A): per tree, a state per visit from the pooled records of the OTHER trees on its subplot at that visit.
+    R [1 + records, len(NB_F)] is the context's record table (row 0 = padding); B['nbi'] [n, T, M] indexes it (0 = none)."""
+
+    def __init__(self, ncov: int, *, rngs: nnx.Rngs):
+        self.phi0 = nnx.Linear(len(NB_F), D_MODEL, rngs=rngs); self.phi1 = nnx.Linear(D_MODEL, D_MODEL, rngs=rngs)
+        self.inp = nnx.Linear(D_MODEL + 2 + ncov, D_MODEL, rngs=rngs)
+        self.tr = Transformer(layers=1, rngs=rngs)
+        self.out = nnx.Linear(D_MODEL, D_MODEL, rngs=rngs)
+
+    def __call__(self, B, R):
+        i = B['nbi']; m = (i > 0).astype(jnp.float32)[..., None]            # [n, T, M, 1]
+        e = self.phi1(gelu(self.phi0(R[i])))                                # every neighbour record embedded
+        cnt = m.sum(2); mean = (e * m).sum(2) / jnp.maximum(cnt, 1.0)       # mean over the records present
+        x = self.inp(jnp.concatenate([mean, B['nbc'][..., None], (cnt > 0).astype(jnp.float32), B['cov']], -1))
+        return self.out(self.tr(x, B['v'] > 0.5))
+
+
 class Static(nnx.Module):
     """nimiwae70.Static70: per-tree statics -> a 64-d tree token. Embeddings of species, ecoregion, groups, forest type, site and physiographic
     classes, then the numeric statics and soil; the encoder's version adds the (coupled) age prior and the tree's record summaries."""
@@ -79,23 +98,24 @@ class Encoder(nnx.Module):
     """q(z | x_obs, r, c): a bidirectional transformer over a tree token and every slot's inputs. Optionally (D73) the non-age dimensions go
     through a conditional spline flow on the tree token; z0 (age) stays a separate Gaussian, so the exact age grid keeps working."""
 
-    def __init__(self, vocab_sizes, age: bool, qfam: str, flow_cfg, *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool, qfam: str, flow_cfg, ncov: int = NCOV, pool: bool = False, *, rngs: nnx.Rngs):
         self.st = Static(vocab_sizes, use_summ=True, use_af=age, rngs=rngs)
+        self.l2 = Level2(ncov, rngs=rngs) if pool else None             # D91: the encoder's subplot level
         self.ercd = nnx.Embed(10, 4, rngs=rngs)                       # RECONCILECD of the tree's debut
         self.ecc = nnx.Embed(6, 3, rngs=rngs)                         # crown class at a visible record
-        self.qin = nnx.Linear(NCOV + NQ + 4 + 3 + NDQ, D_MODEL, rngs=rngs)
+        self.qin = nnx.Linear(ncov + NQ + 4 + 3 + NDQ, D_MODEL, rngs=rngs)
         self.tr = Transformer(rngs=rngs)
         self.qout = nnx.Linear(D_MODEL, 2 * DZ, rngs=rngs)
         self.qfam, self.f0 = qfam, (1 if age else 0)
         self.flow = CondFlow(DZ - self.f0, D_MODEL, **flow_cfg, rngs=rngs) if qfam == 'flow' else None
 
-    def __call__(self, B):
-        """-> mean, log variance [n, DZ] of the Gaussian, and the tree token [n, 64] (the flow's context)"""
+    def __call__(self, B, R=None):
+        """-> mean, log variance [n, DZ] of the Gaussian, and the tree token [n, 64] (the flow's context). R: the D91 record table (pool models)"""
         n, T = B['v'].shape; ar = jnp.arange(T)[None]; f32 = lambda a: a.astype(jnp.float32)
         m = B['mD']; haslo = f32(B['mode'] == MODE['interval'])
         cc = self.ecc(jnp.clip(B['cc'].astype(jnp.int32), 0, 5)) * B['mcc'][..., None]
         x = jnp.concatenate([
-            B['cov'],                                                 # known context, 28 channels
+            B['cov'],                                                 # known context: 28 channels (+ 12 neighbour fates, D90)
             jnp.stack([B['lD'] * m, m, B['lH'] * B['mH'], B['mH'], B['cr'], B['mcr'], B['mcc'], B['real'], B['psamp'], B['llim'], haslo,
                        jnp.maximum(B['llo'], -1) * haslo, f32(ar == B['f'][:, None]), f32(ar == B['l'][:, None]), B['v']], -1),
             jax.nn.one_hot(B['ev'], len(EV)), jax.nn.one_hot(B['mode'], len(MODE)),   # existence evidence and missingness mode
@@ -104,7 +124,9 @@ class Encoder(nnx.Module):
             jax.nn.one_hot(B['cl'], 3) * B['m_cl'][..., None], B['m_cl'][..., None]], -1)                    # cull class
         tok = self.st(B)[:, None]
         keep = jnp.concatenate([jnp.ones((n, 1), bool), B['v'] > 0.5], 1)  # the tree token is never padded
-        oo = self.tr(jnp.concatenate([tok, self.qin(x)], 1), keep)
+        h = self.qin(x)
+        if self.l2 is not None: h = h + self.l2(B, R)
+        oo = self.tr(jnp.concatenate([tok, h], 1), keep)
         mu, lv = jnp.split(self.qout(oo[:, 0]), 2, -1)
         return mu, jnp.clip(lv, -8, 4), oo[:, 0]
 
@@ -128,10 +150,11 @@ class Encoder(nnx.Module):
 class Generative(nnx.Module):
     """p(z | statics) and p(x | z, c): the conditional prior, the decoder (never sees the tree's own records), and the likelihood's scales."""
 
-    def __init__(self, vocab_sizes, age: bool, height: str, *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool, height: str, ncov: int = NCOV, pool: bool = False, *, rngs: nnx.Rngs):
         self.st = Static(vocab_sizes, use_summ=False, use_af=False, rngs=rngs)   # prior / decoder token: no tree-own information (B10)
+        self.l2 = Level2(ncov, rngs=rngs) if pool else None             # D91: the decoder's subplot level (other trees' records only)
         self.prior0 = nnx.Linear(D_MODEL, D_MODEL, rngs=rngs); self.prior1 = nnx.Linear(D_MODEL, 2 * DZ, rngs=rngs)
-        self.din = nnx.Linear(NCOV, D_MODEL, rngs=rngs); self.dz = nnx.Linear(DZ, D_MODEL, rngs=rngs)
+        self.din = nnx.Linear(ncov, D_MODEL, rngs=rngs); self.dz = nnx.Linear(DZ, D_MODEL, rngs=rngs)
         self.tr = Transformer(rngs=rngs)
         nd = len(DMG_GROUPS)
         self.dout = nnx.Linear(D_MODEL, 2 + 3 + 1 + 5 + nd + 1 + 3, rngs=rngs)   # dD, dH | survive, die, cut | CR | CCLCD | damage | broken | cull
@@ -148,11 +171,12 @@ class Generative(nnx.Module):
             keep = jnp.ones(DZ).at[0].set(0.0); mu, lv = mu * keep, lv * keep
         return mu, lv
 
-    def decode(self, z, B):
+    def decode(self, z, B, R=None):
         """-> D, H [K, n, T] latent size paths (cumulative softplus increments), log hazards [K, n, T, 3], CR, CCLCD, damage, broken, cull logits"""
         K, n = z.shape[:2]
         if self.age: z = z.at[..., 0].set(0.0)                        # the decoder never reads z0: growth cannot be read as age
         h = self.din(B['cov'])[None] + self.dz(z)[:, :, None] + self.st(B)[None, :, None]
+        if self.l2 is not None: h = h + self.l2(B, R)[None]
         keep = jnp.broadcast_to(B['v'][None] > 0.5, (K, n, T_MAX)).reshape(K * n, T_MAX)
         o = self.dout(self.tr(h.reshape(K * n, T_MAX, D_MODEL), keep)).reshape(K, n, T_MAX, -1)
         nd = len(DMG_GROUPS)
@@ -172,34 +196,37 @@ class NIMIWAE70(nnx.Module):
     """The joint model. `joint(B, eps)` returns the IWAE log weights, the DReG log weights and the draws, exactly as nimiwae56.NIMIWAE56.joint
     with nimiwae70.NIMIWAE70's hooks (birth gate, gated cut-off term, anchors, height model, flow)."""
 
-    def __init__(self, vocab_sizes, age: bool = True, qfam: str = 'gauss', flow_cfg=None, height: str = 'gauss', *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool = True, qfam: str = 'gauss', flow_cfg=None, height: str = 'gauss', ncov: int = NCOV, pool: bool = False, *, rngs: nnx.Rngs):
         self.age = age
-        self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, rngs=rngs)
-        self.generative = Generative(vocab_sizes, age, height, rngs=rngs)
+        self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, ncov, pool, rngs=rngs)
+        self.generative = Generative(vocab_sizes, age, height, ncov, pool, rngs=rngs)
 
     # --- age (D70): one birth date per tree
     def ages(self, z, B):
         """a_t [K, n, T]: log a_l = af_mu + shift + af_sd w z0 at the prior's slot la; every other slot adds elapsed years exactly"""
         mu = B['af_mu'] + B['af_shift']; sd = B['af_sd'] * B['af_sdf']
-        al = jnp.exp(jnp.minimum(mu[None] + sd[None] * z[..., 0], 7.0))
+        z0 = z[..., 0]; za = jnp.where(z0 < 0, B['age_sl'][None] * z0, z0)   # D85: sigma_L z0 below the prior median (age_sl = 1: no tail)
+        al = jnp.exp(jnp.minimum(mu[None] + sd[None] * za, 7.0))
         t = B['cov'][..., A.ITYR] * 20.0                              # years since 2000, from measurement dates
         return al[..., None] + (t - jnp.take_along_axis(t, B['la'][:, None], 1))[None]
 
-    def joint(self, B, eps):
-        """eps [K, n, DZ] standard normal -> (lw, lw_dreg) [K, n] and z [K, n, DZ]. The end slot e and the cause f are summed out exactly."""
+    def joint(self, B, eps, R=None):
+        """eps [K, n, DZ] standard normal -> (lw, lw_dreg) [K, n] and z [K, n, DZ]. The end slot e and the cause f are summed out exactly.
+        R: the D91 record table for pool models."""
         enc, gen = self.encoder, self.generative
-        mq, lq, hq = enc(B); mp, lp = gen.prior(B); K = eps.shape[0]; T = T_MAX; ar = jnp.arange(T)
+        mq, lq, hq = enc(B, R); mp, lp = gen.prior(B); K = eps.shape[0]; T = T_MAX; ar = jnp.arange(T)
         z, lqz = enc.sample(mq, lq, hq, eps)
-        D, H, lend, crm, ccl, dml, brl, cll = gen.decode(z, B)
+        D, H, lend, crm, ccl, dml, brl, cll = gen.decode(z, B, R)
         lDp, lHp = jnp.log(jnp.maximum(D, 1e-3)), jnp.log(jnp.maximum(H, 1.0))
         # existence: the size step at the smallest tally level, gated by breast height when age is on (D70 am. 16)
         xe = KAPPA * (lDp - B['lex'][None])
         lp1, lp0 = jax.nn.log_sigmoid(xe), jax.nn.log_sigmoid(-xe)
         if self.age:
             bh = self.ages(z, B) - B['l0'][None, :, None]              # years since breast height
-            lp1 = lp1 + jax.nn.log_sigmoid(A.KAPPA_B * bh); lp0 = jnp.log(-jnp.expm1(jnp.minimum(lp1, -1e-6))); born = bh > 0
+            lgate = jax.nn.log_sigmoid(A.KAPPA_B * bh)
+            lp1 = lp1 + lgate; lp0 = jnp.log(-jnp.expm1(jnp.minimum(lp1, -1e-6))); born = bh > 0
         else:
-            born = jnp.ones_like(lp1, bool)
+            born = jnp.ones_like(lp1, bool); lgate = jnp.zeros_like(lp1)
         nl = lambda x, mu, ls: -0.5 * ((x - mu) / jnp.exp(ls)) ** 2 - ls - C2
         rho = RHO_MAX * jax.nn.sigmoid(gen.lrho[...]); lr, l1r = jnp.log(rho), jnp.log(1 - rho)   # soft-label error rate
         v, real, ev, mode = B['v'][None], B['real'][None], B['ev'][None], B['mode'][None]
@@ -217,8 +244,18 @@ class NIMIWAE70(nnx.Module):
         above_ex = ((B['llim'] > B['lex'] + 1e-6) | (ar[None] > B['l'][:, None]))[None]
         unrec = (1 - real) * B['sampled'][None]
         ps = jnp.broadcast_to((B['psamp'] * B['miss_keep'])[None], xt.shape)  # D76: x (1 - eps) where a not-yet-listed tree can be missed (1 elsewhere)
+        # D85: correlated crew misses. eps_t = eps + (rho - eps) Q_t at the eligible slots, Q_t = P(already missed at an earlier one | absences);
+        # with no eligible slot (miss_elig = 0) the keep factor is 1 everywhere (nimiwae70.corr_keep)
+        el = B['miss_elig'][None]; qm = jnp.minimum(jnp.clip(ps, 0.0, 1.0) * jnp.exp(lgate) * jax.nn.sigmoid(xt) * el, 1 - 1e-6)
+        e0, r0 = B['miss_eps_t'][None], B['miss_rho_t'][None]; Q = jnp.zeros_like(qm[..., 0]); keep = []
+        for t in range(T):
+            e_t = e0 + (r0 - e0) * Q; elt = el[..., t] > 0
+            keep.append(jnp.where(elt, 1 - e_t, 1.0))
+            m_t = qm[..., t] * e_t / jnp.maximum(1 - qm[..., t] * (1 - e_t), 1e-12)
+            Q = jnp.where(elt, 1 - (1 - Q) * (1 - m_t), Q)
+        ps = ps * jnp.stack(keep, -1)
         if self.age:                                                   # D72: sampled, no record: log(1 - p_s g_t sigma(x_t))
-            lq_ = jnp.log(jnp.clip(ps, 1e-6, 1.0)) + jax.nn.log_sigmoid(A.KAPPA_B * bh)
+            lq_ = jnp.log(jnp.clip(ps, 1e-6, 1.0)) + lgate
             lcutoff = jnp.logaddexp(jnp.log(jnp.maximum(-jnp.expm1(lq_), 1e-12)), lq_ + jax.nn.log_sigmoid(-xt))
         else:                                                          # D55 am. 6: the spot was sampled with probability p_s
             psc = jnp.clip(ps, 1e-6, 1 - 1e-6)

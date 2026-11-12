@@ -24,8 +24,9 @@ def check(tm, B, K=4, seed=0, log=print):
     torch.manual_seed(seed); noise = torch.randn(K, B['v'].shape[0], M.DZ)
     torch.manual_seed(seed); o = tm.joint(B, K, dreg=True)              # PyTorch's first random draw is exactly `noise`
     Bj = TR.to_device(B); eps = jnp.asarray(noise.numpy())
+    R_ = jnp.asarray(M.CONTEXT.R.numpy()) if getattr(tm, 'pool', False) else None             # D91: the record table (PyTorch reads M.CONTEXT)
     gdef, params, rest = nnx.split(m, nnx.Param, ...)
-    f = lambda p: nnx.merge(gdef, p, rest).joint(Bj, eps)
+    f = lambda p: nnx.merge(gdef, p, rest).joint(Bj, eps, R_)
     lw, lwd, z = jax.jit(f)(params)
     R = dict(z=_rel(z, o['z'].detach()), lw=_rel(lw, o['lw'].detach()), lw_dreg=_rel(lwd, o['lw_dreg'].detach()))
     # PyTorch gradients exactly as nimiwae70.train computes them
@@ -110,5 +111,17 @@ if __name__ == '__main__':
     for q in ('gauss', 'flow'):
         torch.manual_seed(0); tm = _perturb(A.make_model(vocab, age=True, q=q, height='t'))
         print(f'forced branches (20 moved, 30 interval slots), q {q}:', end=' '); ok &= check(tm, Bf)['pass']
+    # D85: correlated crew misses and the lower age tail (per direct model), on the same batch
+    B85 = {k_: v.clone() for k_, v in B.items()}; A.apply_corr_miss(B85, 0.05, 0.4); A.apply_tail(B85, dict(N=0.9, P=0.7))
+    for q in ('gauss', 'flow'):
+        torch.manual_seed(0); tm = _perturb(A.make_model(vocab, age=True, q=q, height='t'))
+        print(f'D85 ({int(B85["miss_elig"].sum())} eligible slots, tail widths {sorted(set(B85["age_sl"].tolist()))}), q {q}:', end=' '); ok &= check(tm, B85)['pass']
+    # D90 / D91 frame rules, when the frame has their columns: neighbour fates, the subplot level with and without the hand-built inputs
+    if 'd90_cut' in tr.columns:
+        full = tr[tr.plot_key.isin(set(plots))].merge(pd.read_parquet(f'{data}/ht_refs.parquet'), on=k, how='left'); M.set_context(full)
+        for fr in (dict(d90=True, nbfate=True), dict(d90=True, pool=True, nohand=True), dict(d90=True, nbfate=True, pool=True)):
+            Bf_, vf_, _ = A.build(b, frame=fr); A.apply_coupling(Bf_, cp); A.apply_corr_miss(Bf_, 0.05, 0.4); A.apply_tail(Bf_, dict(N=0.9, P=0.7))
+            torch.manual_seed(0); tm = _perturb(A.make_model(vf_, age=True, q='flow', height='t'))
+            print(f'frame {sorted(fr)} (cov {Bf_["cov"].shape[-1]}' + (f', {int((Bf_["nbi"] > 0).sum())} neighbour records read' if 'nbi' in Bf_ else '') + '):', end=' '); ok &= check(tm, Bf_)['pass']
     print('optimizer:', end=' '); ok &= check_optimizer()['pass']
     print('equivalence', 'PASS' if ok else 'FAIL'); sys.exit(0 if ok else 1)
