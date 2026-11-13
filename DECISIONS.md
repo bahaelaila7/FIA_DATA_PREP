@@ -2154,6 +2154,22 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Bundle:** `PROBE=d92` trains `cr` and `cfc` on the frame rules of the arm D91 adopted, one at a time (`P_D92` for more); `POST=d92` rescores them and the D91 base run one at a time and writes `out/d92_compare.json`. If D91 left an arm undecided (am. 4 below), both stop until `D92_BASE` is set. `POST=d91` now rescores one run at a time (`P_POST` for more): four at once on one card was never measured.
 - **Checks:** flex decode identical to the commit before (8 outputs); verify 129 / 129 (4 new: step consistency, monotone and held paths for both laws, z0 not read, config round trip); JAX against PyTorch PASS in 16 configurations, `cr` and `cfc` with the subplot level and neighbour fates among them; CV selftest PASS; a 900-plot stub of a flex reference, `cr` and `cfc` (JAX, 2 epochs) through rescoring, the readings and `--compare92`, no error; the am. 4 statuses on constructed rows (inconclusive, fail).
 
+**D91 stage A, measured (2026-11-13; fold 0, epoch 60, all 5,492 held plots, 3 scoring seeds, paired plot bootstrap; `out_d91/d91_compare.json`, read through the watcher): `pool` passes and is adopted; `pool_nf` fails the E1 no-harm bar.**
+
+| arm - `d91_ref` (5 %, 95 %) | E1 | E2 | E3 | size | E2 fire | E3 neighbours gone | G1 |
+|---|---|---|---|---|---|---|---|
+| `pool` | +0.0005 (-0.0007, +0.0017) | -0.0017 (-0.0019, -0.0014) | +0.0006 (+0.0001, +0.0010) | -6.3 % (-7.9, -4.7) | -0.0034 (-0.0046, -0.0022) | +0.0006 (+0.0002, +0.0010) | +0.0001 yr |
+| `pool_nf` | **+0.0018 (+0.0004, +0.0031)** | -0.0020 (-0.0022, -0.0018) | -0.0004 (-0.0007, -0.0001) | -3.4 % (-5.1, -1.5) | -0.0033 (-0.0045, -0.0022) | -0.0004 (-0.0007, -0.0002) | +0.0001 yr |
+| backend reading (PyTorch `d90_nbfate` - `d91_ref`) | +0.0007 (-0.0004, +0.0019) | -0.0002 | +0.0000 | +0.6 % (-0.9, +2.1) | -0.0014 (-0.0023, -0.0006) | +0.0000 | +0.0005 yr |
+
+- Levels of `d91_ref`: E1 0.0486, E2 0.0839, E3 0.0233, size 0.1431, E2 fire 0.1071, E3 neighbours gone 0.0198, G1 8.427 yr. 273,970 instances, all scored by every run.
+- **`pool`:** every no-harm bar met; gains on size and on E2 at fire instances. Adopted by the registered rule (the only arm that passes).
+- **`pool_nf`:** E1's 95th percentile is +0.0031 against the +0.002 margin. E1 is not inconclusive: the backend reading stays inside the margin on it (am. 4). It fails.
+- **Inconclusive bar (am. 4): size only** (the backend reading reaches +2.1 %, past +1 %). It decided nothing: both arms improve size.
+- **What `pool` gives up:** the cause scores are slightly worse than the reference (E3 +0.0006, E3 where neighbours are gone +0.0006, both intervals above 0, inside the +0.002 margin), where `pool_nf` improves them (-0.0004). The hand-built neighbour fates carry cause information that the pooled records do not fully replace; the registered bars accept the loss.
+- **Corrections to the readings reported before the verdict:** the size gain is 6.3 % on all held plots and three seeds, not the 11 % of the training hook's half sample and single seed; and `ref`'s E1 (0.0451 in the hook) is 0.0486 here, so the E1 gap between the backends was scoring noise of the half sample.
+- **Follows:** D92 runs on `pool`'s frame rules (`--d90 1 --pool 1 --nohand 1`) with `d91_pool` as its reference; the layer (`LAYER=ga`) takes `d91_pool`.
+
 **D91 amendment 7 (2026-11-13; fourth read, before the user's `POST=d91`).**
 - **Nothing found in the scoring path.** Read again: `--rescore91`, the instance rows, `--compare91` with am. 4.
 - **Run end to end as the user will run it,** with the bundle's own `run.sh` (`POST=d91`, CPU) on four stand-in runs of 900 plots and 2 epochs each: a JAX reference, the stub `pool`, a JAX `pool_nf` and a PyTorch reference, on the d92 data. The start-up verifier and selftest, four rescorings one after the other, the comparison and `out/d91_compare.json`: exit 0, no traceback. (The stand-ins are noisy, so every bar came out inconclusive and both arms undecided: the am. 4 path.)
