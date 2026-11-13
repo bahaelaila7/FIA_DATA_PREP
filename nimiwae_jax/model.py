@@ -28,7 +28,7 @@ def log_normal(x, mean, logvar):
 def cr_step(Dp, A_, k, p, dt):
     """nimiwae56.cr_step (D92): one Chapman-Richards step in state form, u = (D / A)^(1/p), u(t + dt) = 1 - (1 - u(t)) exp(-k dt), D = A u^p"""
     u = jnp.clip(Dp / A_, 1e-6, 1 - 1e-6) ** (1.0 / p)
-    return A_ * (1 - (1 - u) * jnp.exp(-k * dt)) ** p
+    return jnp.maximum(A_ * (u + (1 - u) * (-jnp.expm1(-k * dt))) ** p, Dp)       # the stable form and the exact floor, as nimiwae56.cr_step
 
 
 class EncoderLayer(nnx.Module):

@@ -62,7 +62,7 @@ def rows91(m, val, seed=0):
     """D91: instance rows of every completion benchmark with a per-instance loss (for paired plot bootstraps): size (|log DIA error| on hidden
     visits), E1, E2 (squared error of P(exists)), E3 (squared error of the cut share on gone instances; fire / nbgone flags as end_subsets)"""
     torch.manual_seed(seed); P = lambda b: M.predictions(m, b); K = M.K_ + ['invyr', 'plot_key']; out = []
-    h, _ = P(M.bench_sizes(val)); h = h.assign(_md=pd.to_datetime(h.measdate)); real = h[h.slot_kind == 'real'].sort_values(M.K_ + ['_md'])
+    h, _ = P(M.bench_sizes(val)); assert h.index.is_unique; h = h.assign(_md=pd.to_datetime(h.measdate)); real = h[h.slot_kind == 'real'].sort_values(M.K_ + ['_md'])
     # D92 readings: years from the hidden visit to the tree's first visible record, and to the tree's next record
     fv = real[~real.hidden].groupby(M.K_)._md.min().rename('_fv'); nx = real.groupby(M.K_)._md.shift(-1).rename('_nx')
     h = h.join(fv, on=M.K_).join(nx); yr = lambda d: (d - h._md).dt.days / 365.25

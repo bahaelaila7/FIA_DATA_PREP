@@ -116,7 +116,9 @@ def cr_step(Dp, A, k, p, dt):
     before the step (below the ceiling A), k the rate per year, p the shape, dt years. Never decreases, never passes A, and with fixed
     (A, k, p) a step over dt1 + dt2 equals the two steps in a row; dt = 0 returns Dp."""
     u = (Dp / A).clamp(1e-6, 1 - 1e-6) ** (1.0 / p)
-    return A * (1 - (1 - u) * torch.exp(-k * dt)) ** p
+    # 1 - (1 - u) e^(-k dt) written as u + (1 - u)(1 - e^(-k dt)): no cancellation at small u or small k dt (float32 lost up to 1e-3 there and
+    # could step down by round-off); the max keeps the path non-decreasing exactly
+    return torch.maximum(A * (u + (1 - u) * (-torch.expm1(-k * dt))) ** p, Dp)
 
 class Level2(nn.Module):
     """D91 stage A: per tree, a state per visit from the pooled records of the other trees on its subplot (deterministic; observed records only)."""
