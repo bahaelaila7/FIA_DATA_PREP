@@ -109,6 +109,15 @@ def neighbour_index(seq, ctx):
                     on=SUBP_K + ['invyr', 'tree'], how='left')._h.notna().to_numpy()
     return out, np.clip(ln - has, 0, None)
 
+CFC_M = 32                                  # D92: state size of the cfc growth cell
+
+def cr_step(Dp, A, k, p, dt):
+    """D92: one Chapman-Richards step in state form. With u = (D / A)^(1/p): u(t + dt) = 1 - (1 - u(t)) exp(-k dt), D = A u^p. Dp the size
+    before the step (below the ceiling A), k the rate per year, p the shape, dt years. Never decreases, never passes A, and with fixed
+    (A, k, p) a step over dt1 + dt2 equals the two steps in a row; dt = 0 returns Dp."""
+    u = (Dp / A).clamp(1e-6, 1 - 1e-6) ** (1.0 / p)
+    return A * (1 - (1 - u) * torch.exp(-k * dt)) ** p
+
 class Level2(nn.Module):
     """D91 stage A: per tree, a state per visit from the pooled records of the other trees on its subplot (deterministic; observed records only)."""
     def __init__(s, ncov, d):
@@ -328,7 +337,8 @@ class NIMIWAE56(nn.Module):
     growth: 'flex' (per-slot increments from the decoder on z + context) | 'struct' (Δt · exp(vigour(z) + g(size, species) + c(context)))."""
     def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False, pool=False):
         super().__init__()
-        assert censor in ('known', 'mar') and growth in ('flex', 'struct')
+        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc')
+        assert growth in ('flex', 'struct') or not noise, 'the D92 growth laws have no process noise'
         s.censor, s.growth, s.noise, s.prior_ctx = censor, growth, noise, prior_ctx
         s.pool = pool
         s.nbfate = nbfate; nc = s.ncov = NCOV + (NNF if nbfate else 0)                               # D90: the neighbour-fate channels widen every covariate input
@@ -343,6 +353,12 @@ class NIMIWAE56(nn.Module):
         s.dout = nn.Linear(d, 2 + 3 + 1 + 5 + len(DMG_GROUPS) + 1 + 3)            # dD, dH (flex) | (survive, die, cut) | cr | cclcd | damage | broken | cull
         with torch.no_grad():
             s.dout.bias.zero_(); s.dout.bias[0] = -0.5; s.dout.bias[1] = 1.5; s.dout.bias[2] = 3.0
+        if growth == 'cr':                                                            # D92: Chapman-Richards in state form; dout[0:2] = initial size, then the ceiling's excess
+            s.grk = nn.Linear(d, 2); s.grp = nn.Embedding(nspc + 1, 2)                # rate per year (DIA, HT) from the decoder state; log shape per species
+            with torch.no_grad(): s.grk.weight.mul_(0.1); s.grk.bias.fill_(-3.0); s.grp.weight.fill_(0.5)   # starts near k = 0.05 / yr, p = 1.65
+        if growth == 'cfc':                                                           # D92: closed-form continuous-time cell between the transformer and the increments
+            s.cf_b = nn.Linear(CFC_M + d, CFC_M); s.cf_f = nn.Linear(CFC_M, CFC_M); s.cf_g = nn.Linear(CFC_M, CFC_M); s.cf_h = nn.Linear(CFC_M, CFC_M); s.cf_o = nn.Linear(CFC_M, 2)
+            with torch.no_grad(): s.cf_o.bias.copy_(torch.tensor([-0.5, 1.5]))        # the increments start where flex starts
         if growth == 'struct':                                                        # shared responses + per-tree vigour
             s.gv = nn.Linear(DZ, 2)                                                   # vigour (log scale) for DIA, HT
             s.gs = nn.Sequential(nn.Linear(2 + 8, 32), nn.GELU(), nn.Linear(32, 2))   # size response: [log D_prev, log H_prev, species emb]
@@ -421,9 +437,24 @@ class NIMIWAE56(nn.Module):
         h = s.din(B['cov'])[None] + s.dz(z)[:, :, None] + tok[None, :, None]
         if s.pool: h = h + s.l2p(B)[None]
         pad = (1 - B['v']).bool()[None].expand(K, -1, -1).reshape(K * n, T_MAX)
-        o = s.dout(s.dtr(h.reshape(K * n, T_MAX, s.d_model), src_key_padding_mask=pad)).reshape(K, n, T_MAX, -1)
+        hh = s.dtr(h.reshape(K * n, T_MAX, s.d_model), src_key_padding_mask=pad).reshape(K, n, T_MAX, s.d_model); o = s.dout(hh)
         nd = len(DMG_GROUPS)
-        if s.growth == 'flex':
+        if s.growth == 'cr':                                                          # D92: a closed-form step per visit over the real interval, toward a ceiling above the current size
+            dt = (B['cov'][..., COV.index('dt')] * 10.0).clamp(min=0.0) * B['v']            # years since the previous slot; 0 on padding: the path holds
+            kk = F.softplus(s.grk(hh)); pp = torch.exp(s.grp(B['spc']).clamp(-1.0, 1.5))   # [K, n, T, 2] per year; [n, 2] shape per species
+            Ds, Hs = [F.softplus(o[:, :, 0, 0])], [F.softplus(o[:, :, 0, 1])]
+            for t in range(1, T_MAX):
+                Ds.append(cr_step(Ds[-1], Ds[-1] + F.softplus(o[:, :, t, 0]) + 1e-3, kk[:, :, t, 0], pp[None, :, 0], dt[None, :, t]))
+                Hs.append(cr_step(Hs[-1], Hs[-1] + F.softplus(o[:, :, t, 1]) + 1e-3, kk[:, :, t, 1], pp[None, :, 1], dt[None, :, t]))
+            D, H = torch.stack(Ds, -1), torch.stack(Hs, -1)
+        elif s.growth == 'cfc':                                                       # D92: x_t = sigma(-f dt) g + (1 - sigma(-f dt)) h; increments from x_t
+            dt = B['cov'][..., COV.index('dt')].clamp(min=0.0); x = torch.zeros(K, n, CFC_M, device=z.device); inc = []
+            for t in range(T_MAX):
+                bb = torch.tanh(s.cf_b(torch.cat([x, hh[:, :, t]], -1))); gate = torch.sigmoid(-s.cf_f(bb) * dt[None, :, t, None])
+                xn = gate * torch.tanh(s.cf_g(bb)) + (1 - gate) * torch.tanh(s.cf_h(bb))
+                x = torch.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(F.softplus(s.cf_o(x)))
+            inc = torch.stack(inc, 2); D, H = torch.cumsum(inc[..., 0] * B['v'], -1), torch.cumsum(inc[..., 1] * B['v'], -1)
+        elif s.growth == 'flex':
             dD, dH = F.softplus(o[..., 0]), F.softplus(o[..., 1])
             if mu_ is not None: dD, dH = dD * mu_[..., 0], dH * mu_[..., 1]
             D, H = torch.cumsum(dD * B['v'], -1), torch.cumsum(dH * B['v'], -1)

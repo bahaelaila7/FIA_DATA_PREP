@@ -60,6 +60,8 @@ def pairs(m: NIMIWAE70):
     if enc.l2 is not None: P += _level2('l2q', enc.l2) + _level2('l2p', gen.l2)                # D91: the subplot level, encoder and decoder
     P += _static('st_p', gen.st) + _linear('prior.0', gen.prior0) + _linear('prior.2', gen.prior1) + _linear('din', gen.din) + _linear('dz', gen.dz)
     P += _transformer('dtr', gen.tr) + _linear('dout', gen.dout)
+    if gen.growth == 'cr': P += _linear('grk', gen.grk) + _embed('grp', gen.grp)                 # D92
+    if gen.growth == 'cfc': P += _linear('cf_b', gen.cf_b) + _linear('cf_f', gen.cf_f) + _linear('cf_g', gen.cf_g) + _linear('cf_h', gen.cf_h) + _linear('cf_o', gen.cf_o)
     P += [('lsdisc', gen.lsdisc, None, None), ('lscr', gen.lscr, None, None), ('lrho', gen.lrho, None, None)]
     P += [('lsHc', gen.lsHc, None, None)] if gen.height == 't' else [('lsH', gen.lsH, None, None)]
     return P
@@ -67,14 +69,14 @@ def pairs(m: NIMIWAE70):
 
 def from_torch(tm, rngs=None) -> NIMIWAE70:
     """a Flax NIMIWAE70 holding the weights of the PyTorch nimiwae70.NIMIWAE70 `tm` (same architecture, built from its attributes)"""
-    assert tm.censor == 'known' and tm.growth == 'flex' and not tm.noise and not tm.prior_ctx, 'the JAX port covers the D70 configuration only'
+    assert tm.censor == 'known' and tm.growth in ('flex', 'cr', 'cfc') and not tm.noise and not tm.prior_ctx, 'the JAX port covers the known rule, no noise, static prior; growth flex / cr / cfc'
     assert getattr(tm, 'd_model', 64) == 64 and getattr(tm, 'n_layers', 2) == 2, 'the JAX port covers the default network only (D82)'
     sizes = (tm.st_q.e[0].num_embeddings - 1, tm.st_q.e[1].num_embeddings - 1, tm.st_q.e[2].num_embeddings - 1, tm.st_q.e[3].num_embeddings - 1, tm.st_q.e[6].num_embeddings - 1)
     flow_cfg = None
     if tm.qfam == 'flow':
         L = tm.flow.layers
         flow_cfg = dict(layers=len(L), hidden=L[0].net[0].out_features, bins=L[0].K, bound=L[0].B)
-    m = NIMIWAE70(sizes, age=tm.age, qfam=tm.qfam, flow_cfg=flow_cfg, height=tm.height, ncov=getattr(tm, 'ncov', None) or tm.din.in_features, pool=bool(getattr(tm, 'pool', False)), rngs=rngs or nnx.Rngs(0))
+    m = NIMIWAE70(sizes, age=tm.age, qfam=tm.qfam, flow_cfg=flow_cfg, height=tm.height, ncov=getattr(tm, 'ncov', None) or tm.din.in_features, pool=bool(getattr(tm, 'pool', False)), growth=tm.growth, rngs=rngs or nnx.Rngs(0))
     if tm.qfam == 'flow':                                              # the coupling masks are structure: they must agree with PyTorch's buffers
         for Lj, Lt in zip(m.encoder.flow.layers, tm.flow.layers):
             assert Lj.ib == tuple(int(i) for i in torch.nonzero(Lt.mask).flatten()), 'coupling masks differ'

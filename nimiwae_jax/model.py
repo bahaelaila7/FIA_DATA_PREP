@@ -12,7 +12,7 @@ import jax, jax.numpy as jnp
 from flax import nnx
 
 import nimiwae56 as M, nimiwae70 as A
-from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F
+from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F, COV, CFC_M
 from .flow import CondFlow
 
 C2 = 0.5 * math.log(2 * math.pi)
@@ -25,6 +25,12 @@ def log_normal(x, mean, logvar):
 
 
 # ---------------------------------------------------------------------------------------------------------------------- building blocks
+def cr_step(Dp, A_, k, p, dt):
+    """nimiwae56.cr_step (D92): one Chapman-Richards step in state form, u = (D / A)^(1/p), u(t + dt) = 1 - (1 - u(t)) exp(-k dt), D = A u^p"""
+    u = jnp.clip(Dp / A_, 1e-6, 1 - 1e-6) ** (1.0 / p)
+    return A_ * (1 - (1 - u) * jnp.exp(-k * dt)) ** p
+
+
 class EncoderLayer(nnx.Module):
     """torch.nn.TransformerEncoderLayer(d, 4 heads, ff 2d, dropout 0, batch_first, norm_first=True, activation relu):
     x + SelfAttention(LayerNorm(x)), then x + FF(LayerNorm(x))."""
@@ -150,7 +156,13 @@ class Encoder(nnx.Module):
 class Generative(nnx.Module):
     """p(z | statics) and p(x | z, c): the conditional prior, the decoder (never sees the tree's own records), and the likelihood's scales."""
 
-    def __init__(self, vocab_sizes, age: bool, height: str, ncov: int = NCOV, pool: bool = False, *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool, height: str, ncov: int = NCOV, pool: bool = False, growth: str = 'flex', *, rngs: nnx.Rngs):
+        self.growth = growth                                             # D92: 'flex' | 'cr' (Chapman-Richards, state form) | 'cfc'
+        if growth == 'cr':
+            self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs); self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)   # rate per year; log shape per species
+        if growth == 'cfc':
+            self.cf_b = nnx.Linear(CFC_M + D_MODEL, CFC_M, rngs=rngs); self.cf_f = nnx.Linear(CFC_M, CFC_M, rngs=rngs)
+            self.cf_g = nnx.Linear(CFC_M, CFC_M, rngs=rngs); self.cf_h = nnx.Linear(CFC_M, CFC_M, rngs=rngs); self.cf_o = nnx.Linear(CFC_M, 2, rngs=rngs)
         self.st = Static(vocab_sizes, use_summ=False, use_af=False, rngs=rngs)   # prior / decoder token: no tree-own information (B10)
         self.l2 = Level2(ncov, rngs=rngs) if pool else None             # D91: the decoder's subplot level (other trees' records only)
         self.prior0 = nnx.Linear(D_MODEL, D_MODEL, rngs=rngs); self.prior1 = nnx.Linear(D_MODEL, 2 * DZ, rngs=rngs)
@@ -178,9 +190,25 @@ class Generative(nnx.Module):
         h = self.din(B['cov'])[None] + self.dz(z)[:, :, None] + self.st(B)[None, :, None]
         if self.l2 is not None: h = h + self.l2(B, R)[None]
         keep = jnp.broadcast_to(B['v'][None] > 0.5, (K, n, T_MAX)).reshape(K * n, T_MAX)
-        o = self.dout(self.tr(h.reshape(K * n, T_MAX, D_MODEL), keep)).reshape(K, n, T_MAX, -1)
-        nd = len(DMG_GROUPS)
-        D = jnp.cumsum(jax.nn.softplus(o[..., 0]) * B['v'], -1); H = jnp.cumsum(jax.nn.softplus(o[..., 1]) * B['v'], -1)
+        hh = self.tr(h.reshape(K * n, T_MAX, D_MODEL), keep).reshape(K, n, T_MAX, D_MODEL); o = self.dout(hh)
+        nd = len(DMG_GROUPS); sp = jax.nn.softplus
+        if self.growth == 'cr':                                        # D92: a closed-form step per visit toward a ceiling above the current size
+            dt = jnp.maximum(B['cov'][..., COV.index('dt')] * 10.0, 0.0) * B['v']       # years; 0 on padding: the path holds
+            kk = sp(self.grk(hh)); pp = jnp.exp(jnp.clip(self.grp(B['spc']), -1.0, 1.5))
+            Ds, Hs = [sp(o[:, :, 0, 0])], [sp(o[:, :, 0, 1])]
+            for t in range(1, T_MAX):
+                Ds.append(cr_step(Ds[-1], Ds[-1] + sp(o[:, :, t, 0]) + 1e-3, kk[:, :, t, 0], pp[None, :, 0], dt[None, :, t]))
+                Hs.append(cr_step(Hs[-1], Hs[-1] + sp(o[:, :, t, 1]) + 1e-3, kk[:, :, t, 1], pp[None, :, 1], dt[None, :, t]))
+            D, H = jnp.stack(Ds, -1), jnp.stack(Hs, -1)
+        elif self.growth == 'cfc':                                     # D92: x_t = sigma(-f dt) g + (1 - sigma(-f dt)) h; increments from x_t
+            dt = jnp.maximum(B['cov'][..., COV.index('dt')], 0.0); x = jnp.zeros((K, n, CFC_M)); inc = []
+            for t in range(T_MAX):
+                bb = jnp.tanh(self.cf_b(jnp.concatenate([x, hh[:, :, t]], -1))); gate = jax.nn.sigmoid(-self.cf_f(bb) * dt[None, :, t, None])
+                xn = gate * jnp.tanh(self.cf_g(bb)) + (1 - gate) * jnp.tanh(self.cf_h(bb))
+                x = jnp.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(sp(self.cf_o(x)))
+            inc = jnp.stack(inc, 2); D = jnp.cumsum(inc[..., 0] * B['v'], -1); H = jnp.cumsum(inc[..., 1] * B['v'], -1)
+        else:
+            D = jnp.cumsum(sp(o[..., 0]) * B['v'], -1); H = jnp.cumsum(sp(o[..., 1]) * B['v'], -1)
         return D, H, jax.nn.log_softmax(o[..., 2:5], -1), jax.nn.sigmoid(o[..., 5]), o[..., 6:11], o[..., 11:11 + nd], o[..., 11 + nd], o[..., 12 + nd:15 + nd]
 
     def height_ll(self, lHp, B):
@@ -196,10 +224,10 @@ class NIMIWAE70(nnx.Module):
     """The joint model. `joint(B, eps)` returns the IWAE log weights, the DReG log weights and the draws, exactly as nimiwae56.NIMIWAE56.joint
     with nimiwae70.NIMIWAE70's hooks (birth gate, gated cut-off term, anchors, height model, flow)."""
 
-    def __init__(self, vocab_sizes, age: bool = True, qfam: str = 'gauss', flow_cfg=None, height: str = 'gauss', ncov: int = NCOV, pool: bool = False, *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool = True, qfam: str = 'gauss', flow_cfg=None, height: str = 'gauss', ncov: int = NCOV, pool: bool = False, growth: str = 'flex', *, rngs: nnx.Rngs):
         self.age = age
         self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, ncov, pool, rngs=rngs)
-        self.generative = Generative(vocab_sizes, age, height, ncov, pool, rngs=rngs)
+        self.generative = Generative(vocab_sizes, age, height, ncov, pool, growth, rngs=rngs)
 
     # --- age (D70): one birth date per tree
     def ages(self, z, B):

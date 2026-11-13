@@ -420,6 +420,24 @@ m26 = A.make_model({**v24, 'frame': {'d90': True, 'pool': True}})
 check('D91: pool adds one Level2 to the encoder and one to the decoder (zero-initialised output); the default model has none; l2q is an encoder parameter',
       m26.pool and not m24.pool and not hasattr(m24, 'l2q') and float(m26.l2p.out.weight.abs().max()) == 0.0 and float(m26.l2q.out.weight.abs().max()) == 0.0
       and any(p_ is q_ for p_ in m26.enc_params() for q_ in m26.l2q.parameters()) and not any(p_ is q_ for p_ in m26.enc_params() for q_ in m26.l2p.parameters()))
+# 27. D92: the growth laws. Chapman-Richards in state form and the cfc cell give non-decreasing paths, hold on padding, never read z0, and
+#     the Chapman-Richards step is consistent in time; the default stays flex
+D27 = torch.tensor([0.5, 2.0, 7.0]); A27 = D27 + torch.tensor([3.0, 5.0, 0.4]); k27 = torch.tensor([0.03, 0.08, 0.2]); p27 = torch.tensor([1.2, 1.65, 3.0])
+one27 = M.cr_step(D27, A27, k27, p27, torch.tensor(11.0)); two27 = M.cr_step(M.cr_step(D27, A27, k27, p27, torch.tensor(4.0)), A27, k27, p27, torch.tensor(7.0))
+check('D92: a Chapman-Richards step over dt1 + dt2 equals the two steps; dt = 0 returns the size; it stays between the size and its ceiling',
+      float((one27 - two27).abs().max()) < 1e-5 and float((M.cr_step(D27, A27, k27, p27, torch.tensor(0.0)) - D27).abs().max()) < 1e-5 and bool(((one27 >= D27) & (one27 < A27)).all()),
+      f'one vs two steps {float((one27 - two27).abs().max()):.1e}')
+B27 = batch(); z27 = torch.randn(4, B27['v'].shape[0], M.DZ); z27b = z27.clone(); z27b[..., 0] += 2.0
+check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc')))
+for g_ in ('cr', 'cfc'):
+    torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
+    with torch.no_grad():
+        for p_ in mg.parameters(): p_.add_(0.05 * torch.randn_like(p_))                    # off the zero-initialised heads
+        Dg, Hg = mg.decode(z27, B27)[:2]; Dg2 = mg.decode(z27b, B27)[0]
+    nv = int(B27['v'][0].sum())
+    check(f'D92 {g_}: DIA and HT paths never decrease, hold on padded slots, and do not read z0',
+          float((Dg[..., 1:] - Dg[..., :-1]).min()) >= -1e-6 and float((Hg[..., 1:] - Hg[..., :-1]).min()) >= -1e-6
+          and float((Dg[..., nv:] - Dg[..., nv - 1:nv]).abs().max()) < 1e-5 and float((Dg - Dg2).abs().max()) == 0.0, f'D range {float(Dg.min()):.2f}-{float(Dg.max()):.2f}')
 # 14. on the real frame: the prior comes from the first visible live record, a hidden record never feeds it, and age steps match the dates
 if len(sys.argv) > 1:
     sq0 = pd.read_parquet(f'{sys.argv[1]}/seq.parquet'); pk = sq0[sq0.split == 'val'].plot_key.drop_duplicates().sample(100, random_state=1); f_ = sq0[sq0.plot_key.isin(pk)].copy()
