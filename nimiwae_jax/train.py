@@ -8,6 +8,9 @@ nimiwae70.ScheduleFreeAdamW (y = beta x + (1 - beta) z, averaging weight lr^2, A
 optax's warmup starts at learning rate 0 where the PyTorch one starts at lr / warmup. Evaluation and checkpoints use the averaged x
 (optax.contrib.schedule_free_eval_params), as PyTorch's opt.averaged()."""
 import os, math, json, time, pickle
+# JAX would reserve 75 % of the GPU at start (D91: 17 GB held by one arm, and the PyTorch scoring in the same process and a second arm ran out).
+# It now takes memory as it needs it; set XLA_PYTHON_CLIENT_PREALLOCATE=true to get the old behaviour.
+os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
 import numpy as np, torch
 import jax, jax.numpy as jnp, optax
 from flax import nnx

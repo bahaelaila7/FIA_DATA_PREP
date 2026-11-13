@@ -100,6 +100,11 @@ def run(a):
             state['ckpt'][str(ep)] = o; json.dump(state['ckpt'], open(f'{d}/scores.json', 'w'), indent=1, default=float); pr(f'scored epoch {ep} in {time.time() - t0:.0f} s: {json.dumps(o, default=float)[:300]}')
             torch.save(dict(state={k: v.cpu() for k, v in m.state_dict().items()}, vocab=m.vocab, cfg=m.cfg), f'{d}/model_e{ep}.pt')
         m.train()
+        if str(a.device).startswith('cuda'): torch.cuda.empty_cache()                         # PyTorch keeps freed scoring memory otherwise; JAX and other arms share the card
+    if str(a.device).startswith('cuda'):                                                      # refuse to start on a card without room rather than fail at a checkpoint
+        free, tot = (x / 2 ** 30 for x in torch.cuda.mem_get_info()); need = float(os.environ.get('NIMIWAE_MIN_FREE_GB', 10))
+        pr(f'GPU memory: {free:.1f} of {tot:.1f} GB free (needs {need:g}; NIMIWAE_MIN_FREE_GB)')
+        if free < need: pr(f'not started: {free:.1f} GB free on the GPU, {need:g} needed. Wait for the other run, or lower NIMIWAE_MIN_FREE_GB'); sys.exit(1)
     trainer = A.train
     if a.backend == 'jax':                                                                    # D75: the same training in JAX; scoring stays in PyTorch
         from nimiwae_jax import train as JT; trainer = JT.train
