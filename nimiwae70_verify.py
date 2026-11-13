@@ -428,6 +428,9 @@ check('D92: a Chapman-Richards step over dt1 + dt2 equals the two steps; dt = 0 
       float((one27 - two27).abs().max()) < 1e-5 and float((M.cr_step(D27, A27, k27, p27, torch.tensor(0.0)) - D27).abs().max()) < 1e-5 and bool(((one27 >= D27) & (one27 < A27)).all()),
       f'one vs two steps {float((one27 - two27).abs().max()):.1e}')
 B27 = batch(); z27 = torch.randn(4, B27['v'].shape[0], M.DZ); z27b = z27.clone(); z27b[..., 0] += 2.0
+g27 = torch.Generator().manual_seed(0); n27 = 500000; Dr = torch.rand(n27, generator=g27) * 30 + 0.05; Ar = Dr + F.softplus(torch.randn(n27, generator=g27) * 3) + 1e-3
+or27 = M.cr_step(Dr, Ar, F.softplus(torch.randn(n27, generator=g27) * 4 - 6), torch.exp(torch.empty(n27).uniform_(-1, 1.5, generator=g27)), torch.rand(n27, generator=g27) * 12)
+check('D92: over 500,000 random steps (tiny rates and tiny size / ceiling ratios among them) none steps down or passes its ceiling', bool((or27 >= Dr).all() and (or27 <= Ar).all()))
 check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc')))
 for g_ in ('cr', 'cfc'):
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
@@ -436,7 +439,7 @@ for g_ in ('cr', 'cfc'):
         Dg, Hg = mg.decode(z27, B27)[:2]; Dg2 = mg.decode(z27b, B27)[0]
     nv = int(B27['v'][0].sum())
     check(f'D92 {g_}: DIA and HT paths never decrease, hold on padded slots, and do not read z0',
-          float((Dg[..., 1:] - Dg[..., :-1]).min()) >= -1e-6 and float((Hg[..., 1:] - Hg[..., :-1]).min()) >= -1e-6
+          float((Dg[..., 1:] - Dg[..., :-1]).min()) >= 0.0 and float((Hg[..., 1:] - Hg[..., :-1]).min()) >= 0.0
           and float((Dg[..., nv:] - Dg[..., nv - 1:nv]).abs().max()) < 1e-5 and float((Dg - Dg2).abs().max()) == 0.0, f'D range {float(Dg.min()):.2f}-{float(Dg.max()):.2f}')
 # 14. on the real frame: the prior comes from the first visible live record, a hidden record never feeds it, and age steps match the dates
 if len(sys.argv) > 1:
