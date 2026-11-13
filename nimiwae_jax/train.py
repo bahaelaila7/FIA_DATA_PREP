@@ -86,7 +86,7 @@ def save_state(path, epoch, fingerprint, model, optimizer, key, rng, hist):
 def load_state(path, fingerprint, model, optimizer, rng):
     """restore what save_state wrote into model, optimizer and rng; -> (next epoch, key, history)"""
     with open(path, 'rb') as f: blob = pickle.load(f)
-    assert blob['fingerprint'] == fingerprint, f'{path} was saved by another setup: {blob["fingerprint"]} vs {fingerprint}'
+    assert A.same_setup(blob['fingerprint'], fingerprint), f'{path} was saved by another setup: {blob["fingerprint"]} vs {fingerprint}'
     for obj, pure in ((model, blob['model']), (optimizer, blob['optimizer'])):
         st = nnx.state(obj); nnx.replace_by_pure_dict(st, pure); nnx.update(obj, st)
     rng.bit_generator.state = blob['np_rng']; torch.set_rng_state(blob['torch_rng'])
@@ -104,19 +104,20 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
     torch.manual_seed(seed); torch.set_num_threads(threads); rng = np.random.default_rng(seed)
     # the same build, D74 calibration and subsample as nimiwae70.train (PyTorch / NumPy preprocessing)
     B, vocab, _ = A.build(tr, frame=frame); n = B['v'].shape[0]                                # D90 / D91 frame rules, recorded in vocab['frame']
+    sv = A.saved_constants(state_path, 'jax')                                                  # a resumed run keeps the saved run's calibrated constants
     if d74: assert 'htcd' in tr, 'D74 needs HTCD in the fitting rows'
     if d74 and age:
         assert 'anc_agedia' in tr, 'D74 age on needs anchors in the fitting rows'
-        vocab['age_coupling'] = A.calibrate_coupling(B, log=log, sapling=sapling); A.apply_coupling(B, vocab['age_coupling'])
+        vocab['age_coupling'] = A.keep_saved(sv, 'coupling', A.calibrate_coupling(B, log=log, sapling=sapling), log); A.apply_coupling(B, vocab['age_coupling'])
         log(f'D74 coupling shifts {int((B["af_shift"] != 0).sum()):,} of {n:,} trees; anchors on {int((B["anc_m"].sum(1) > 0).sum()):,} trees')
     else:
         assert float(B['anc_m'].sum()) == 0, 'anchors in the fitting rows without D74 age on'
     if d76:                                                             # both arms: the crew-miss rate (D76), as nimiwae70.train
-        vocab['miss_eps'] = A.calibrate_miss(B, log=log); A.apply_miss(B, vocab['miss_eps'])
+        vocab['miss_eps'] = A.keep_saved(sv, 'miss_eps', A.calibrate_miss(B, log=log), log); A.apply_miss(B, vocab['miss_eps'])
     if d85:                                                             # D85, as nimiwae70.train: correlated misses (both arms), the lower tail (age on)
         assert d76, 'D85 builds on D76 (eps)'
-        vocab['miss_rho'] = A.calibrate_rho(B, log=log); A.apply_corr_miss(B, vocab['miss_eps'], vocab['miss_rho'])
-        if age: assert d74, 'the D85 lower tail is calibrated on the D74 anchors'; vocab['age_tail'] = A.calibrate_tail(B, log=log); A.apply_tail(B, vocab['age_tail'])
+        vocab['miss_rho'] = A.keep_saved(sv, 'miss_rho', A.calibrate_rho(B, log=log), log); A.apply_corr_miss(B, vocab['miss_eps'], vocab['miss_rho'])
+        if age: assert d74, 'the D85 lower tail is calibrated on the D74 anchors'; vocab['age_tail'] = A.keep_saved(sv, 'age_tail', A.calibrate_tail(B, log=log), log); A.apply_tail(B, vocab['age_tail'])
     if max_trees and max_trees < n: B = M.sub(B, torch.tensor(rng.permutation(n)[:max_trees])); n = max_trees
     # PyTorch initialisation (the same distributions and zero-initialised heads), copied into Flax
     tm = A.make_model(vocab, age=age, q=q, flow=flow, height='t' if d74 else 'gauss', growth=growth)   # D92: the growth law
