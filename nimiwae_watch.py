@@ -1,13 +1,39 @@
-"""nimiwae_watch.py — a read-only web page that follows the training runs under an `out` folder. No dependencies beyond Python.
+"""nimiwae_watch.py — a read-only web page that follows the training runs under an `out` folder. No dependencies beyond Python
+(the rescoring table needs pandas to read the instance rows; without it the page only says that a run was rescored).
 
   python -I nimiwae_watch.py --out out                    # http://127.0.0.1:8090 on the training machine
   python -I nimiwae_watch.py --out out --host 0.0.0.0     # reachable from other machines (no login: anyone on the network can read it)
 
 It only reads what the runs already write (nimiwae70_cv.py): per arm folder out/<arm>/f<fold>_age<a>/ the run.log (one JSON line per
 epoch: loss, seconds, ...), curve.json (fit and held-out monitor bounds), scores.json (checkpoint scores) and done.json. So it can be
-started or stopped at any time, also for runs already in progress, and never touches a run. The page refreshes itself every 30 s."""
+started or stopped at any time, also for runs already in progress, and never touches a run. The page refreshes itself every 30 s.
+Rescoring (POST=d91 / d92: nimiwae70_cv.py --rescore91) writes rows91_e<epoch>.parquet per run when that run is finished (all held plots, three
+scoring seeds); the page shows their means per run as they appear, and the comparison (out/d9*_compare.json) when it is written."""
 import sys, os, json, glob, time, argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+_RS = {}
+
+def read_rescore(d):
+    """the run's rescoring, when its instance rows exist: means over all instances and seeds per benchmark (None before)"""
+    fs = glob.glob(f'{d}/rows91_e*.parquet')
+    if not fs: return None
+    p = max(fs, key=lambda x: int(x.rsplit('_e', 1)[1].split('.')[0])); key = (p, os.path.getmtime(p))
+    if key not in _RS:
+        r = dict(epoch=int(p.rsplit('_e', 1)[1].split('.')[0]), written=key[1])
+        try:
+            import pandas as pd
+            x = pd.read_parquet(p, columns=['bench', 'loss', 'seed', 'fire', 'nbgone'])
+            sub = {'size': x.bench == 'size', 'E1': x.bench == 'E1', 'E2': x.bench == 'E2', 'E3': x.bench == 'E3',
+                   'E2_fire': (x.bench == 'E2') & (x.fire > 0), 'E3_nbgone': (x.bench == 'E3') & (x.nbgone > 0)}
+            r.update(seeds=int(x.seed.nunique()), mean={k: float(x.loss[m].mean()) for k, m in sub.items() if m.any()},
+                     seed_sd={k: float(x[m].groupby('seed').loss.mean().std()) for k, m in sub.items() if m.any() and x.seed.nunique() > 1},
+                     n={k: int(m.sum() // max(x.seed.nunique(), 1)) for k, m in sub.items() if m.any()})
+        except Exception as e: r['unread'] = f'{type(e).__name__}: {e}'[:160]                # no pandas here, or the file is being written
+        if 'unread' in r: return r                                                           # not cached: tried again at the next refresh
+        for k in [k for k in _RS if k[0] == p]: del _RS[k]                                  # an older version of this run's rows
+        _RS[key] = r
+    return _RS[key]
 
 
 def read_arm(d, epochs):
@@ -41,7 +67,7 @@ def read_arm(d, epochs):
                 setup=dict(backend=q.get('backend', 'torch'), frame=q.get('frame', {}), q=q.get('q')), header=line1,
                 loss=[[h['epoch'] + 1, h['loss']] for h in hist], seconds=[[h['epoch'] + 1, h.get('seconds')] for h in hist if h.get('seconds') is not None],
                 ess=[[h['epoch'] + 1, h.get('ess_last_batch')] for h in hist if h.get('ess_last_batch') is not None],
-                monitor=[[c['epoch'], c['monitor_bound']] for c in curve], fit=[[c['epoch'], c['fit_bound']] for c in curve], checkpoints=ck)
+                monitor=[[c['epoch'], c['monitor_bound']] for c in curve], fit=[[c['epoch'], c['fit_bound']] for c in curve], checkpoints=ck, rescore=read_rescore(d))
 
 
 def collect(out, epochs):
@@ -89,6 +115,7 @@ th,td { text-align:right; padding:6px 10px; border-bottom:1px solid var(--line);
 <section class="runs" id="runs"></section>
 <div class="legend" id="legend"></div>
 <section class="charts" id="charts"></section>
+<section><h2>Rescoring and comparison</h2><div class="sub">After training (POST): each run's 60-epoch model scored on all held plots with three scoring seeds. A run appears here when its rescoring is finished; the comparison appears when every run is done. Lower is better.</div><div class="tw"><table id="rs"></table></div><div class="sub" id="cmp" style="margin-top:8px"></div></section>
 <section><h2>Checkpoint scores</h2><div class="sub">Lower is better except G5 (target 0.75–0.85). E1–E3 are Brier scores, size is the mean |log DIA error|, G1 is age MAE in years.</div><div class="tw"><table id="ck"></table></div></section>
 </div>
 <script>
@@ -121,8 +148,8 @@ function chart(host, title, note, series, opt) {
 }
 async function load() {
   let D; try { D = await (await fetch('data.json', {cache: 'no-store'})).json(); } catch (e) { document.getElementById('meta').textContent = 'cannot read the server: ' + e; return; }
-  const arms = D.arms, short = a => a.name.split('/')[0].replace(/^d\d+_/, '');
-  document.getElementById('meta').textContent = `${D.out} · ${arms.length} run${arms.length == 1 ? '' : 's'} · read ${new Date(D.now * 1000).toLocaleTimeString()} · refreshes every 30 s` + (Object.keys(D.verdicts).length ? ' · verdicts: ' + JSON.stringify(D.verdicts) : '');
+  const arms = D.arms, short = a => a.name.split('/')[0].replace(/^d\d+_/, ''), f = v => v == null ? '–' : (+v).toFixed(4);
+  document.getElementById('meta').textContent = `${D.out} · ${arms.length} run${arms.length == 1 ? '' : 's'} · read ${new Date(D.now * 1000).toLocaleTimeString()} · refreshes every 30 s`;
   const runs = document.getElementById('runs'); runs.innerHTML = '';
   arms.forEach((a, i) => { const c = css(C[i % C.length]); a.c = c; a.short = short(a);
     const stale = !a.done && a.typical_epoch_s && a.age_s > Math.max(900, 4 * a.typical_epoch_s);
@@ -132,7 +159,8 @@ async function load() {
       <div class="bar"><i style="width:${Math.min(100, a.epochs_done / a.epochs * 100)}%;background:${c}"></i></div>
       <div class="st">epoch ${a.epochs_done} / ${a.epochs} · <span class="pill ${state[1]}">${state[0]}</span></div>
       <div class="st">${fmtT(a.typical_epoch_s)} per epoch · ${a.done ? 'finished' : 'about ' + fmtT(a.eta_s) + ' of training left'}</div>
-      <div class="st">${a.setup.backend} · rules: ${fr} · last write ${fmtT(a.age_s)} ago</div></div>`); });
+      <div class="st">${a.setup.backend} · rules: ${fr} · last write ${fmtT(a.age_s)} ago</div>
+      ${a.rescore ? `<div class="st"><span class="pill ok">rescored</span> epoch ${a.rescore.epoch}, ${a.rescore.seeds ?? '?'} seeds</div>` : ''}</div>`); });
   document.getElementById('legend').innerHTML = arms.map(a => `<span><i class="sw" style="background:${a.c}"></i>${a.short} (${a.name})</span>`).join('');
   const ch = document.getElementById('charts'); ch.innerHTML = ''; const S = k => arms.map(a => ({d: a[k].filter(p => Number.isFinite(p[1])), c: a.c, short: a.short}));
   chart(ch, 'Held-out bound', 'Nats per tree on monitor plots the run never fits. Higher is better; a fall while the fit bound rises means overfitting.', S('monitor'), {});
@@ -140,7 +168,16 @@ async function load() {
   chart(ch, 'Training loss', 'Mean loss per epoch (the first epochs are off the scale so the later ones can be read).', S('loss'), {robust: 'lo'});
   chart(ch, 'Seconds per epoch', 'Wall time; the first epoch includes compilation.', S('seconds'), {robust: 'lo'});
   const eps = [...new Set(arms.flatMap(a => Object.keys(a.checkpoints)))].sort((x, y) => x - y), cols = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['mae_lD', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone'], ['G1', 'G1 yr'], ['G5', 'G5']];
-  const f = v => v == null ? '–' : (+v).toFixed(4);
+  const rc = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['size', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone']], rs = arms.filter(a => a.rescore);
+  document.getElementById('rs').innerHTML = '<tr><th>run</th><th>epoch</th><th>seeds</th>' + rc.map(c => `<th>${c[1]}</th>`).join('') + '<th>written</th></tr>' +
+    (rs.length ? rs.map(a => { const r = a.rescore; return `<tr><td><i class="sw" style="display:inline-block;background:${a.c}"></i> ${a.name}</td><td>${r.epoch}</td><td>${r.seeds ?? '–'}</td>` +
+      (r.mean ? rc.map(c => `<td title="sd across seeds ${r.seed_sd && r.seed_sd[c[0]] != null ? r.seed_sd[c[0]].toFixed(4) : '–'}; ${r.n && r.n[c[0]] != null ? r.n[c[0]] : '–'} instances">${f(r.mean[c[0]])}</td>`).join('') : `<td colspan="${rc.length}">rescored (${r.unread || 'values not read'})</td>`) +
+      `<td>${new Date(r.written * 1000).toLocaleTimeString()}</td></tr>`; }).join('') : `<tr><td colspan="${rc.length + 4}">no run rescored yet</td></tr>`) ;
+  const esc = t => String(t).replace(/[&<>]/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[ch]));
+  document.getElementById('cmp').innerHTML = Object.entries(D.verdicts).map(([k, v]) => v && typeof v === 'object' && v.arms
+    ? `<b>${esc(k)}</b>: ` + Object.entries(v.arms).map(([n, s]) => `${esc(n)} <span class="pill ${s === 'pass' ? 'ok' : s === 'fail' ? 'cr' : 'wn'}">${esc(s)}</span>`).join(' · ') +
+      ` · adopted: <b>${esc(v.adopt ?? 'none')}</b>` + (v.undecided ? ` · undecided (your call): ${esc(v.undecided.join(', '))}` : '') + (v.inconclusive_bars ? ` · inconclusive bars: ${esc(v.inconclusive_bars.join(', '))}` : '')
+    : `<b>${esc(k)}</b>: ${esc(JSON.stringify(v))}`).join('<br>') || 'no comparison written yet';
   document.getElementById('ck').innerHTML = '<tr><th>run</th><th>epoch</th>' + cols.map(c => `<th>${c[1]}</th>`).join('') + '</tr>' +
     (eps.length ? eps.flatMap(e => arms.filter(a => a.checkpoints[e]).map(a => `<tr><td><i class="sw" style="display:inline-block;background:${a.c}"></i> ${a.name}</td><td>${e}</td>` + cols.map(c => `<td>${f(a.checkpoints[e][c[0]])}</td>`).join('') + '</tr>')).join('') : '<tr><td colspan="10">no checkpoint scored yet</td></tr>');
 }
