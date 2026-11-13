@@ -38,7 +38,7 @@ def run(a):
     if arch: qc['arch'] = arch                                                                # D82: recorded only off the default, so older run folders still match
     if a.d85: qc['d85'] = True                                                                 # D85: the same rule
     if a.censor != 'known': qc['censor'] = a.censor                                            # D89: recorded only off the default
-    frame = {k: True for k, v in (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand)) if v}   # D90 / D91: frame rules, recorded only when on
+    frame = {k: True for k, v in (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr)) if v}   # D90 / D91: frame rules, recorded only when on
     if frame: qc['frame'] = frame
     if a.growth != 'flex': qc['growth'] = a.growth                                             # D92: recorded only off the default
     assert a.backend == 'torch' or arch is None, 'the JAX port covers the default network only (--backend torch for --layers / --width)'
@@ -513,7 +513,7 @@ def compare91(a):
 def compare92(a):
     """D92 bars (registered): arms OUT/d92_cr and OUT/d92_cfc against the reference run --ref92 (the adopted D91 arm, flex) at epoch 60, every
     measure with a paired plot bootstrap over seed-averaged instance losses (rows91 files). No harm as D91. Gain: 5th percentile of the gain
-    above 0 on E1 or on size MAE. Both pass: cr unless cfc beats it on E1 or size. Writes OUT/d92_compare.json."""
+    above 0 on E1 or on size MAE. Arms and adoption as am. 3 (crx, crx_yr, cr, cfc). Writes OUT/d92_compare.json."""
     ep = a.compare_epoch or 60; K = M.K_ + ['invyr', 'bench']; rng = np.random.default_rng(0); refn = a.ref92; assert refn, '--ref92 RUN (the adopted D91 run folder name under OUT, e.g. d91_pool)'
     def rows(arm):
         r = pd.read_parquet(f'{a.out}/{arm}/f0_age1/rows91_e{ep}.parquet')
@@ -523,7 +523,8 @@ def compare92(a):
         return g.assign(loss=(g.q50 - g.truth).abs())[M.K_ + ['invyr', 'plot_key', 'loss']]
     pair = lambda x, y, on: x.merge(y, on=on, suffixes=('_a', '_b')).rename(columns={'loss_a': 'la', 'loss_b': 'lb'})
     ref, gref = rows(refn), g1(refn); R = dict(epoch=ep, bars=D91_BARS, reference=refn, arms={})
-    for arm in ('d92_cr', 'd92_cfc'):
+    ORDER = ('d92_crx', 'd92_crx_yr', 'd92_cr', 'd92_cfc')                                    # am. 3: most constrained first; crx_yr after crx (it needs more inputs)
+    for arm in ORDER:
         if not os.path.exists(f'{a.out}/{arm}/f0_age1/rows91_e{ep}.parquet'): continue
         x = pair(ref, rows(arm), K + ['plot_key']); assert len(x) >= 0.995 * len(ref), f'{arm}: only {len(x)} of the reference\'s {len(ref)} instances are scored by both'
         m_ = {b: _boot91(x[x.bench == b], rng) for b in ('E1', 'E2', 'E3', 'size')}; m_['G1'] = _boot91(pair(gref, g1(arm), M.K_ + ['invyr', 'plot_key']), rng)
@@ -533,11 +534,12 @@ def compare92(a):
         rd = f'{a.out}/{arm}/f0_age1/readings92_e{ep}.json'
         R['arms'][arm] = dict(size_by_distance=S.size_by_distance(xs.rename(columns={'la': 'reference', 'lb': 'arm'}), cols=('reference', 'arm')), growth=json.load(open(rd))['growth'] if os.path.exists(rd) else None,
                               measures=m_, no_harm=noharm, gains=gains, passes=bool(noharm and any(gains.values())), instances_both=int(len(x)), instances_reference=int(len(ref)))
-    ok = [k for k, v in R['arms'].items() if v['passes']]
-    if len(ok) == 2:
-        x = pair(rows('d92_cr'), rows('d92_cfc'), K + ['plot_key']); R['cfc_vs_cr'] = {b: _boot91(x[x.bench == b], rng) for b in ('E1', 'size')}
-        R['adopt'] = 'd92_cfc' if any(v['diff_p95'] < 0 for v in R['cfc_vs_cr'].values()) else 'd92_cr'
-    else: R['adopt'] = ok[0] if ok else None
+    # am. 3: walk the order; the first passing arm is the incumbent; a later passing arm replaces it only if it beats it (5th percentile of the gain above 0 on E1 or size)
+    ok = [k for k in ORDER if k in R['arms'] and R['arms'][k]['passes']]; R['adopt'] = ok[0] if ok else None; R['challenges'] = {}
+    for arm in ok[1:]:
+        x = pair(rows(R['adopt']), rows(arm), K + ['plot_key']); c_ = {b: _boot91(x[x.bench == b], rng) for b in ('E1', 'size')}
+        won = bool(any(v['diff_p95'] < 0 for v in c_.values())); R['challenges'][f'{arm}_vs_{R["adopt"]}'] = dict(measures=c_, replaces=won)
+        if won: R['adopt'] = arm
     json.dump(R, open(f'{a.out}/d92_compare.json', 'w'), indent=1, default=float); print(json.dumps(R, indent=1, default=float))
 
 def summary(a):
@@ -603,10 +605,11 @@ if __name__ == '__main__':
     ap.add_argument('--d90', type=int, default=0, help='D90 items 1-2 in training: sized closures measured, graduation cutoff (needs the d90 frame)')
     ap.add_argument('--nbfate', type=int, default=0, help='D90 item 4: the neighbour-fate channels as model inputs (needs the d90 frame)')
     ap.add_argument('--rescore-e1', help='D90 am. 3: a finished run dir; E1 instance rows of its checkpoint (--compare-epoch, default 60)'); ap.add_argument('--compare-e1', action='store_true', help='D90 am. 3: E1 nbfate - frame with bootstrap, from OUT/d90_frame and OUT/d90_nbfate')
-    ap.add_argument('--growth', choices=('flex', 'cr', 'cfc'), default='flex', help='D92: the decoder\'s growth law: free increments, Chapman-Richards in state form, or a closed-form continuous-time cell')
+    ap.add_argument('--growth', choices=('flex', 'cr', 'cfc', 'crx'), default='flex', help='D92: the decoder\'s growth law: free increments, Chapman-Richards in state form, a closed-form continuous-time cell, or Chapman-Richards with a persistent regime and one change point per interval (am. 3)')
+    ap.add_argument('--evyr', type=int, default=0, help='D92 am. 3: the recorded disturbance / treatment years as model inputs (needs the d92 frame)')
     ap.add_argument('--pool', type=int, default=0, help='D91 stage A: the subplot level (trees read the other records of their subplot)'); ap.add_argument('--nohand', type=int, default=0, help='D91: zero the hand-built neighbour covariates (needs --pool, excludes --nbfate)')
     ap.add_argument('--rescore91', help='D91: a finished run dir; instance rows of every completion benchmark at --compare-epoch (default 60), all held plots, 3 scoring seeds'); ap.add_argument('--compare91', action='store_true', help='D91 stage A bars: OUT/d91_pool and OUT/d91_pool_nf against OUT/d91_ref; OUT/d90_nbfate as the backend reading')
-    ap.add_argument('--compare92', action='store_true', help='D92 bars: OUT/d92_cr and OUT/d92_cfc against OUT/<--ref92>'); ap.add_argument('--ref92', help='the reference run folder name under OUT for --compare92 (the adopted D91 arm)')
+    ap.add_argument('--compare92', action='store_true', help='D92 bars: OUT/d92_{crx,crx_yr,cr,cfc} against OUT/<--ref92>'); ap.add_argument('--ref92', help='the reference run folder name under OUT for --compare92 (the adopted D91 arm)')
     ap.add_argument('--compare90', action='store_true', help='D90 bars from OUT/d90_frame, OUT/d90_nbfate and OUT/d86_alltrees (fold 0, epoch 60)')
     ap.add_argument('--extend', action='store_true', help='continue a saved run of the same setup to max(--ckpts) (Schedule-Free: no length-tied schedule)')
     ap.add_argument('--rescore-grid', help='a finished run: D77 grid completion of its last age-on checkpoint (scores_grid.json)'); ap.add_argument('--d76-base', help='cv74flow: evaluate the D76 bars of --out (cv76flow) against it'); ap.add_argument('--rescore', help='old out/cv: rescore its saved age-off checkpoints'); ap.add_argument('--selftest', action='store_true'); a = ap.parse_args()

@@ -48,7 +48,8 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  whatever was scored before).
 #   POST=d91       no training: out/d91_ref, out/d91_pool, out/d91_pool_nf and out/d90_nbfate (the backend reading) rescored on all held plots with 3 scoring seeds
 #                  (rows91_e60.parquet each), then the registered bars with paired plot bootstraps (out/d91_compare.json).
-#   PROBE=d92      DECISIONS D92 on fold 0, D90's setup, JAX, 60 epochs: the growth laws cr (Chapman-Richards, state form) and cfc on the frame
+#   PROBE=d92      DECISIONS D92 on fold 0, D90's setup, JAX, 60 epochs: the growth laws crx (Chapman-Richards with a persistent regime and one
+#                  change point per interval, am. 3), crx_yr (crx + the recorded event years as inputs), cr and cfc (D92_ARMS picks) on the frame
 #                  rules of the arm D91 adopted (out/d91_compare.json; D92_BASE=pool|pool_nf|ref overrides), into out/d92_{cr,cfc}.
 #                  One arm at a time unless P is set. Resumable per epoch; `touch out/STOP` stops cleanly. Then POST=d92.
 #   POST=d92       no training: out/d92_cr, out/d92_cfc and the D91 base run rescored (all held plots, 3 scoring seeds), then the bars
@@ -165,23 +166,27 @@ print('' if c is None or (c.get('undecided') and not c.get('adopt')) else (c.get
   case "$BASE" in pool) BF="--d90 1 --pool 1 --nohand 1";; pool_nf) BF="--d90 1 --nbfate 1 --pool 1";; ref) BF="--d90 1 --nbfate 1";;
     *) echo "D92 needs its base: run POST=d91 first (out/d91_compare.json); if D91 left an arm inconclusive ('undecided' there), set D92_BASE=pool|pool_nf|ref"; exit 1;; esac
   [ -f "out/d91_$BASE/f0_age1/model_e60.pt" ] || { echo "missing out/d91_$BASE/f0_age1/model_e60.pt (the D92 reference run)"; exit 1; }
+  ARMS92=${D92_ARMS:-crx crx_yr cr cfc}                                   # am. 3: the four arms; D92_ARMS="crx cr" runs or compares fewer
 fi
 if [ "$PROBE" = d92 ]; then
   python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 frame"; exit 1; }
-  echo "D92 on fold 0 (JAX): growth laws cr and cfc on the frame rules of d91_$BASE ($BF), 60 epochs; ${P92:=${P_D92:-1}} at a time"
-  printf '%s\n' "cr --growth cr $BF" "cfc --growth cfc $BF" | xargs -P "$P92" -L 1 --process-slot-var=SLOT bash -c \
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'ev_d_yr' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d92 frame (no event years): build it from d92"; exit 1; }
+  echo "D92 on fold 0 (JAX): arms $ARMS92 on the frame rules of d91_$BASE ($BF), 60 epochs; ${P92:=${P_D92:-1}} at a time"
+  for x in $ARMS92; do case "$x" in crx) echo "crx --growth crx $BF";; crx_yr) echo "crx_yr --growth crx --evyr 1 $BF";; cr) echo "cr --growth cr $BF";; cfc) echo "cfc --growth cfc $BF";;
+    *) echo "unknown D92 arm $x (crx, crx_yr, cr, cfc)" >&2; exit 1;; esac; done > out/.d92_arms || exit 1
+  cat out/.d92_arms | xargs -P "$P92" -L 1 --process-slot-var=SLOT bash -c \
     'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d92_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts '"$CK"' --backend jax --device '"$D"' --threads '"$N"' "$@"' \
     || { echo "an arm stopped or FAILED: see out/d92_*/f0_age1/run.log; rerun PROBE=d92 (finished epochs are kept)"; exit 1; }
   echo "done training: now POST=d92 bash run.sh $D"
   exit 0
 fi
 if [ "$POST" = d92 ]; then
-  for r in out/d92_cr out/d92_cfc; do [ -f "$r/f0_age1/model_e60.pt" ] || { echo "missing $r/f0_age1/model_e60.pt"; exit 1; }; done
-  for r in out/d91_$BASE out/d92_cr out/d92_cfc; do                       # one at a time: the scoring peak is not measured under shared memory
+  RUNS92=""; for x in $ARMS92; do [ -f "out/d92_$x/f0_age1/model_e60.pt" ] || { echo "missing out/d92_$x/f0_age1/model_e60.pt (D92_ARMS=\"...\" to compare fewer arms)"; exit 1; }; RUNS92="$RUNS92 out/d92_$x"; done
+  for r in out/d91_$BASE $RUNS92; do                       # one at a time: the scoring peak is not measured under shared memory
     python -I nimiwae70_cv.py --data data --fold 0 --rescore91 "$r" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d92 (finished runs are kept)"; exit 1; }
   done
   python -I nimiwae70_cv.py --out out --compare92 --ref92 "d91_$BASE" | tail -120 || { echo "the D92 comparison FAILED"; exit 1; }
-  echo "done: copy out/d92_cr, out/d92_cfc, out/d92_compare.json and out/d91_$BASE/f0_age1/rows91_e60.parquet back"
+  echo "done: copy out/d92_* (the arm folders and out/d92_compare.json) and out/d91_$BASE/f0_age1/rows91_e60.parquet back"
   exit 0
 fi
 if [ "$PROBE" = d91 ]; then

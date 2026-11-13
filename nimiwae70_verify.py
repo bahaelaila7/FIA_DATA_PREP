@@ -427,12 +427,32 @@ one27 = M.cr_step(D27, A27, k27, p27, torch.tensor(11.0)); two27 = M.cr_step(M.c
 check('D92: a Chapman-Richards step over dt1 + dt2 equals the two steps; dt = 0 returns the size; it stays between the size and its ceiling',
       float((one27 - two27).abs().max()) < 1e-5 and float((M.cr_step(D27, A27, k27, p27, torch.tensor(0.0)) - D27).abs().max()) < 1e-5 and bool(((one27 >= D27) & (one27 < A27)).all()),
       f'one vs two steps {float((one27 - two27).abs().max()):.1e}')
-B27 = batch(); z27 = torch.randn(4, B27['v'].shape[0], M.DZ); z27b = z27.clone(); z27b[..., 0] += 2.0
+B27 = batch(); B27['cov'][..., M.COV.index('dt')] = torch.tensor([0.5, 0.54, 0.44, 0.63, 0.45, 0, 0, 0])   # the fixture's intervals in decades (it leaves dt at 0: no time would pass)
+z27 = torch.randn(4, B27['v'].shape[0], M.DZ); z27b = z27.clone(); z27b[..., 0] += 2.0
 g27 = torch.Generator().manual_seed(0); n27 = 500000; Dr = torch.rand(n27, generator=g27) * 30 + 0.05; Ar = Dr + F.softplus(torch.randn(n27, generator=g27) * 3) + 1e-3
 or27 = M.cr_step(Dr, Ar, F.softplus(torch.randn(n27, generator=g27) * 4 - 6), torch.exp(torch.empty(n27).uniform_(-1, 1.5, generator=g27)), torch.rand(n27, generator=g27) * 12)
 check('D92: over 500,000 random steps (tiny rates and tiny size / ceiling ratios among them) none steps down or passes its ceiling', bool((or27 >= Dr).all() and (or27 <= Ar).all()))
-check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc')))
-for g_ in ('cr', 'cfc'):
+check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx')))
+# D92 am. 3: crx starts as one regime per tree (the split then has no effect); the event-year channels
+torch.manual_seed(1); mx = A.make_model(v24, growth='crx')
+with torch.no_grad():
+    for nm_, p_ in mx.named_parameters():
+        if not nm_.startswith(('evc.', 'evs.')): p_.add_(0.05 * torch.randn_like(p_))
+    Da = mx.decode(z27, B27)[0]; mx.evs.bias.fill_(3.0); Db = mx.decode(z27, B27)[0]; mx.evs.bias.fill_(-3.0); Dc = mx.decode(z27, B27)[0]
+    mx.evc.bias.copy_(torch.tensor([0.8, 0.0, 0.0, 0.0])); Dd = mx.decode(z27, B27)[0]; mx.evs.bias.fill_(3.0); De = mx.decode(z27, B27)[0]
+check('D92 crx: with no change the split has no effect (one regime; the step composes); with a change it has, and the first slot never moves',
+      float((Da - Db).abs().max()) < 1e-5 and float((Da - Dc).abs().max()) < 1e-5 and float((Dd - De).abs().max()) > 1e-4 and float((Dd[..., 0] - Da[..., 0]).abs().max()) == 0.0
+      and bool((Dd[..., 1] >= Da[..., 1] - 1e-6).all()), f'split effect without / with a change {float((Da - Db).abs().max()):.1e} / {float((Dd - De).abs().max()):.1e}')
+mev = A.make_model({**v24, 'frame': {'d90': True, 'evyr': True}})
+check('D92 evyr: the event-year channels widen every covariate input by NEV, by the vocabulary only; the default has none',
+      mev.ncov == M.NCOV + M.NEV and mev.din.in_features == M.NCOV + M.NEV and A.make_model(v24).ncov == M.NCOV and not M.ev_rules(v24))
+sq28 = pd.DataFrame(dict(statecd=1, unitcd=1, countycd=1, plot=1, subp=1, tree=[1, 1, 1, 2, 2], measdate=pd.to_datetime(['2005-07-01', '2010-07-01', '2015-07-01', '2010-07-01', '2015-07-01']),
+                         ev_d_yr=[2004.0, 2007.0, np.nan, 2009.0, 2001.0], ev_d_cont=[0.5, 0.0, 0.25, 1.0, np.nan], ev_t_yr=[np.nan, np.nan, 2015.0, np.nan, 2012.0]))
+t28 = (sq28.measdate - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=1) / 365.25; e28 = M.ev_channels(sq28, t28)
+check('D92 evyr: positions are the year\'s middle in (previous slot, slot], clipped; a tree\'s first slot has no interval and reads 0',
+      np.allclose(e28[0], [0, 1, 0, 0, 1]) and np.allclose(e28[1], [0, (2007.5 - 2005.4976) / 5.0, 0, 0, 0.0], atol=2e-3) and np.allclose(e28[2], [0, 0, 0.25, 0, 0])
+      and np.allclose(e28[3], [0, 0, 1, 0, 1]) and np.allclose(e28[4], [0, 0, 1.0, 0, (2012.5 - 2010.4976) / 5.0], atol=2e-3), f'{[np.round(x, 3).tolist() for x in e28]}')
+for g_ in ('cr', 'cfc', 'crx'):
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
     with torch.no_grad():
         for p_ in mg.parameters(): p_.add_(0.05 * torch.randn_like(p_))                    # off the zero-initialised heads
