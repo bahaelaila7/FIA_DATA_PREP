@@ -157,7 +157,10 @@ class Generative(nnx.Module):
     """p(z | statics) and p(x | z, c): the conditional prior, the decoder (never sees the tree's own records), and the likelihood's scales."""
 
     def __init__(self, vocab_sizes, age: bool, height: str, ncov: int = NCOV, pool: bool = False, growth: str = 'flex', *, rngs: nnx.Rngs):
-        self.growth = growth                                             # D92: 'flex' | 'cr' (Chapman-Richards, state form) | 'cfc'
+        self.growth = growth                                             # D92: 'flex' | 'cr' (Chapman-Richards, state form) | 'cfc' | 'crx' (am. 3: persistent regime, one change point per interval)
+        if growth == 'crx':
+            self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs); self.gra = nnx.Linear(D_MODEL, 2, rngs=rngs); self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)
+            self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs); self.evc = nnx.Linear(D_MODEL, 4, rngs=rngs)
         if growth == 'cr':
             self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs); self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)   # rate per year; log shape per species
         if growth == 'cfc':
@@ -200,6 +203,17 @@ class Generative(nnx.Module):
                 Ds.append(cr_step(Ds[-1], Ds[-1] + sp(o[:, :, t, 0]) + 1e-3, kk[:, :, t, 0], pp[None, :, 0], dt[None, :, t]))
                 Hs.append(cr_step(Hs[-1], Hs[-1] + sp(o[:, :, t, 1]) + 1e-3, kk[:, :, t, 1], pp[None, :, 1], dt[None, :, t]))
             D, H = jnp.stack(Ds, -1), jnp.stack(Hs, -1)
+        elif self.growth == 'crx':                                     # D92 am. 3: the regime so far over s dt, the change, the new regime over (1 - s) dt (nimiwae56)
+            dt = jnp.maximum(B['cov'][..., COV.index('dt')] * 10.0, 0.0) * B['v']
+            lk, le = self.grk(hh[:, :, 0]), self.gra(hh[:, :, 0]); pp = jnp.exp(jnp.clip(self.grp(B['spc']), -1.0, 1.5))[None]
+            sf = jax.nn.sigmoid(self.evs(hh)[..., 0]); ch = self.evc(hh) * B['v'][None, :, :, None]
+            X0 = sp(o[:, :, 0, :2]); X = X0; Xs = [X0]
+            for t in range(1, T_MAX):
+                d1 = (sf[:, :, t] * dt[None, :, t])[..., None]; d2 = ((1 - sf[:, :, t]) * dt[None, :, t])[..., None]
+                Xm = cr_step(X, jnp.maximum(X0 + jnp.exp(jnp.clip(le, -5.0, 6.0)), X + 1e-3), jnp.exp(jnp.clip(lk, -9.0, 0.7)), pp, d1)
+                lk = lk + ch[:, :, t, :2]; le = le + ch[:, :, t, 2:]
+                X = cr_step(Xm, jnp.maximum(X0 + jnp.exp(jnp.clip(le, -5.0, 6.0)), Xm + 1e-3), jnp.exp(jnp.clip(lk, -9.0, 0.7)), pp, d2); Xs.append(X)
+            XX = jnp.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
         elif self.growth == 'cfc':                                     # D92: x_t = sigma(-f dt) g + (1 - sigma(-f dt)) h; increments from x_t
             dt = jnp.maximum(B['cov'][..., COV.index('dt')], 0.0); x = jnp.zeros((K, n, CFC_M)); inc = []
             for t in range(T_MAX):

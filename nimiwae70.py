@@ -290,9 +290,9 @@ class Static70(M.Static):
 
 class NIMIWAE70(M.NIMIWAE56):
     build = staticmethod(lambda seq, vocab: build(seq, vocab))                             # predictions and stand totals use the joint build
-    def __init__(s, nsp, nl3, nmaj, nfty, nspc, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', nbfate=False, pool=False, growth='flex'):
+    def __init__(s, nsp, nl3, nmaj, nfty, nspc, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', nbfate=False, pool=False, growth='flex', evyr=False):
         ar = {**ARCH_DEFAULT, **(arch or {})}                                                  # D82: width d and transformer depth
-        super().__init__(nsp, nl3, nmaj, nfty, nspc, censor=censor, growth=growth, noise=False, prior_ctx=False, d_model=ar['d'], layers=ar['layers'], nbfate=nbfate, pool=pool)
+        super().__init__(nsp, nl3, nmaj, nfty, nspc, censor=censor, growth=growth, noise=False, prior_ctx=False, d_model=ar['d'], layers=ar['layers'], nbfate=nbfate, pool=pool, evyr=evyr)
         assert q in ('gauss', 'flow') and height in ('gauss', 't')
         s.age, s.qfam, s.height = age, q, height
         if height == 't': s.lsHc = nn.Parameter(torch.full((2,), -2.0))                       # D74: log scale per height method (1 / null, 2-3)
@@ -480,7 +480,7 @@ def arch_of(arch):
 
 def make_model(vocab, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', growth='flex'):
     m = NIMIWAE70(len(vocab['spgrpcd']), len(vocab['epa_l3']), len(vocab['major_spgrpcd']), len(vocab['fortypcd']) + 1, len(vocab['spcd']), age=age, q=q, flow=flow, height=height, arch=arch, censor=censor,
-                  nbfate=M.frame_rules(vocab)[1], pool=M.pool_rules(vocab)[0], growth=growth)                                                   # D90: the vocabulary decides (older ones: off)
+                  nbfate=M.frame_rules(vocab)[1], pool=M.pool_rules(vocab)[0], growth=growth, evyr=M.ev_rules(vocab))                                                   # D90: the vocabulary decides (older ones: off)
     m.vocab = vocab; m.cfg = dict(censor=censor, growth=growth, noise=False, prior_ctx=False, age=age, q=q, height=height, **({'flow': {**FLOW_DEFAULT, **(flow or {})}} if q == 'flow' else {}),
                                   **({'arch': arch_of(arch)} if arch_of(arch) else {})); return m
 

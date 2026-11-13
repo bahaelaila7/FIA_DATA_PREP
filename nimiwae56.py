@@ -35,6 +35,27 @@ def frame_rules(vocab):
     """(d90, nbfate) of a vocabulary (D90); both off when it has no 'frame' entry"""
     fr = (vocab or {}).get('frame', {}); return bool(fr.get('d90')), bool(fr.get('nbfate'))
 
+# D92 am. 3: the recorded disturbance and treatment years (nimiwae92_frame.py) as inputs: crew ESTIMATES (FIADB v9.4 2.5.38, 2.5.44), so
+# never a date; per slot the position of the year's middle in (previous slot date, slot date]
+EV_RAW = ['ev_d_yr', 'ev_d_cont', 'ev_t_yr']
+EV_CH = ['ev_d_has', 'ev_d_pos', 'ev_d_cont', 'ev_t_has', 'ev_t_pos']
+NEV = len(EV_CH)
+
+def ev_rules(vocab):
+    """evyr of a vocabulary (D92 am. 3): the event-year channels are model inputs"""
+    return bool((vocab or {}).get('frame', {}).get('evyr'))
+
+def ev_channels(seq, t):
+    """the NEV event-year channels in EV_CH order. seq sorted by tree and date, t its dates in years since 2000. A tree's first slot has no
+    interval: all 0 there."""
+    prev = t.groupby([seq[c] for c in K_], sort=False).shift(1).to_numpy(float); now = t.to_numpy(float); ok = ~np.isnan(prev) & (now > prev)
+    def pos(col):
+        y = seq[col].to_numpy(float) + 0.5 - 2000.0; has = ok & ~np.isnan(y)
+        with np.errstate(invalid='ignore', divide='ignore'): p = np.clip((y - prev) / (now - prev), 0.0, 1.0)
+        return has.astype(float), np.where(has, p, 0.0)
+    dh, dp = pos('ev_d_yr'); th, tp = pos('ev_t_yr')
+    return [dh, dp, np.where(ok, seq.ev_d_cont.fillna(0).to_numpy(float), 0.0), th, tp]
+
 # D91 stage A: the subplot level. Each tree slot reads the records of the OTHER trees of its subplot at that visit (live records, measured
 # closures, and ends with their cause), pooled by a learned embedding and passed through a transformer over the tree's visits (Level2).
 NB_M = 60                                   # records read per slot = the largest subplot visit in R4 (60): none is truncated; larger ones: evenly spaced by tree number
@@ -162,7 +183,7 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
         vocab = {c: {v: i + 1 for i, v in enumerate(sorted(seq[c].dropna().unique()))} for c in ('spcd', 'spgrpcd', 'epa_l3', 'major_spgrpcd', 'fortypcd')}
         vocab['_norm'] = {c: (float(seq[c].mean()), float(seq[c].std()) or 1.0) for c in NORM_COLS}
         fr = {k: True for k, v in (frame or {}).items() if v}
-        assert set(fr) <= {'d90', 'nbfate', 'pool', 'nohand'}, f'unknown frame rule {fr}'
+        assert set(fr) <= {'d90', 'nbfate', 'pool', 'nohand', 'evyr'}, f'unknown frame rule {fr}'
         if fr: vocab['frame'] = fr                                                                    # recorded only when on: older vocabularies stay identical
     else:
         assert not frame, 'frame rules are fixed by the vocabulary (set vocab["frame"] for inference with another rule)'
@@ -171,6 +192,8 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
     if pool: assert CONTEXT is not None, 'D91: set_context(original rows) before building with the subplot level'
     if d90: assert {'d90_meas', 'd90_cut', 'old_list', 's0_dia', 's0_ht', 'thr_subp'} <= set(seq.columns), 'D90 frame rule on a frame without its columns (nimiwae90_frame.py)'
     if nbf: assert set(NF_RAW) <= set(seq.columns), 'neighbour fates on a frame without them (nimiwae90_frame.py)'
+    evy = ev_rules(vocab)
+    if evy: assert set(EV_RAW) <= set(seq.columns), 'event years on a frame without them (nimiwae92_frame.py)'
     t = (pd.to_datetime(seq.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=1) / 365.25
     g = seq.groupby(K_, sort=False); tid = g.ngroup().to_numpy(); pos = g.cumcount().to_numpy()
     assert pos.max() < T_MAX, f'more slots ({pos.max() + 1}) than T_MAX'
@@ -283,7 +306,7 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
              cc=mat(np.where(mcc, seq.cclcd.to_numpy(float), 0)), mcc=mat(mcc), v=mat(np.ones(N)), hid=mat(hid), real=mat(real),
              sampled=mat(sampled), psamp=mat(psamp), llim=mat(np.log(limit - HALF_UNIT)), llo=mat(np.log(lo - HALF_UNIT), -20.0), fmp=mat(fmp),
              lex=mat(np.log(thr_micro - HALF_UNIT)),                                                   # existence = qualifies at the smallest level
-             ev=mat(ev), mode=mat(mode), cov=np.stack([mat(np.zeros(N) if nohand and c in HAND_NB else cov[c]) for c in COV] + ([mat(x) for x in nf_channels(seq)] if nbf else []), -1),
+             ev=mat(ev), mode=mat(mode), cov=np.stack([mat(np.zeros(N) if nohand and c in HAND_NB else cov[c]) for c in COV] + ([mat(x) for x in nf_channels(seq)] if nbf else []) + ([mat(x) for x in ev_channels(seq, t)] if evy else []), -1),
              in_span=mat(in_span),
              dmg=np.stack([mat(dmg[:, j]) for j in range(len(DMG_GROUPS))], -1), m_dmg=mat(m_dmg), brk=mat(brk), m_brk=mat(m_brk),
              cl=mat(cl), m_cl=mat(m_cl))
@@ -337,13 +360,14 @@ NQ = 15 + len(EV) + len(MODE)
 class NIMIWAE56(nn.Module):
     """censor: 'known' (FIA design rule as an observed inequality, no learned missingness) | 'mar' (existence labels only).
     growth: 'flex' (per-slot increments from the decoder on z + context) | 'struct' (Δt · exp(vigour(z) + g(size, species) + c(context)))."""
-    def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False, pool=False):
+    def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False, pool=False, evyr=False):
         super().__init__()
-        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc')
+        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx')
         assert growth in ('flex', 'struct') or not noise, 'the D92 growth laws have no process noise'
         s.censor, s.growth, s.noise, s.prior_ctx = censor, growth, noise, prior_ctx
         s.pool = pool
-        s.nbfate = nbfate; nc = s.ncov = NCOV + (NNF if nbfate else 0)                               # D90: the neighbour-fate channels widen every covariate input
+        s.nbfate, s.evyr = nbfate, evyr
+        nc = s.ncov = NCOV + (NNF if nbfate else 0) + (NEV if evyr else 0)                           # D90 neighbour fates, D92 event years: optional channels widen every covariate input
         d = s.d_model = d_model; s.n_layers = layers                                                  # D82: width and depth (defaults: the D55-D80 network)
         s.st_q = Static(nsp, nl3, nmaj, nfty, nspc, d=d); s.ercd = nn.Embedding(10, 4); s.ecc = nn.Embedding(6, 3)
         s.qin = nn.Linear(nc + NQ + 4 + 3 + NDQ, d); s.qtr = tenc(d, layers); s.qout = nn.Linear(d, 2 * DZ)
@@ -358,6 +382,12 @@ class NIMIWAE56(nn.Module):
         if growth == 'cr':                                                            # D92: Chapman-Richards in state form; dout[0:2] = initial size, then the ceiling's excess
             s.grk = nn.Linear(d, 2); s.grp = nn.Embedding(nspc + 1, 2)                # rate per year (DIA, HT) from the decoder state; log shape per species
             with torch.no_grad(): s.grk.weight.mul_(0.1); s.grk.bias.fill_(-3.0); s.grp.weight.fill_(0.5)   # starts near k = 0.05 / yr, p = 1.65
+        if growth == 'crx':                                                           # D92 am. 3: Chapman-Richards with a regime kept for the tree's life and one change point per interval
+            s.grk = nn.Linear(d, 2); s.gra = nn.Linear(d, 2); s.grp = nn.Embedding(nspc + 1, 2)   # per tree (first slot's state): log rate per year, log of the ceiling's excess over the initial size; log shape per species
+            s.evs = nn.Linear(d, 1); s.evc = nn.Linear(d, 4)                          # per interval: the split (logit) and the change in (log rate DIA, HT; log excess DIA, HT)
+            with torch.no_grad():
+                s.grk.weight.mul_(0.1); s.grk.bias.fill_(-3.0); s.gra.weight.mul_(0.1); s.gra.bias.copy_(torch.tensor([1.6, 3.0])); s.grp.weight.fill_(0.5)   # k = 0.05 / yr, ceiling 5 in / 20 ft above the start, p = 1.65
+                s.evs.weight.mul_(0.1); s.evs.bias.zero_(); s.evc.weight.zero_(); s.evc.bias.zero_()                                        # starts with no change: one regime per tree
         if growth == 'cfc':                                                           # D92: closed-form continuous-time cell between the transformer and the increments
             s.cf_b = nn.Linear(CFC_M + d, CFC_M); s.cf_f = nn.Linear(CFC_M, CFC_M); s.cf_g = nn.Linear(CFC_M, CFC_M); s.cf_h = nn.Linear(CFC_M, CFC_M); s.cf_o = nn.Linear(CFC_M, 2)
             with torch.no_grad(): s.cf_o.bias.copy_(torch.tensor([-0.5, 1.5]))        # the increments start where flex starts
@@ -449,6 +479,18 @@ class NIMIWAE56(nn.Module):
                 Ds.append(cr_step(Ds[-1], Ds[-1] + F.softplus(o[:, :, t, 0]) + 1e-3, kk[:, :, t, 0], pp[None, :, 0], dt[None, :, t]))
                 Hs.append(cr_step(Hs[-1], Hs[-1] + F.softplus(o[:, :, t, 1]) + 1e-3, kk[:, :, t, 1], pp[None, :, 1], dt[None, :, t]))
             D, H = torch.stack(Ds, -1), torch.stack(Hs, -1)
+        elif s.growth == 'crx':                                                       # D92 am. 3: the regime so far over s dt, the change, the new regime over (1 - s) dt; it carries on
+            dt = (B['cov'][..., COV.index('dt')] * 10.0).clamp(min=0.0) * B['v']            # years; 0 on padding: the path holds
+            lk, le = s.grk(hh[:, :, 0]), s.gra(hh[:, :, 0])                                 # [K, n, 2] (DIA, HT): the tree's regime
+            pp = torch.exp(s.grp(B['spc']).clamp(-1.0, 1.5))[None]                          # [1, n, 2]
+            sf = torch.sigmoid(s.evs(hh)[..., 0]); ch = s.evc(hh) * B['v'][None, :, :, None]  # split [K, n, T]; change [K, n, T, 4], none on padding
+            X0 = F.softplus(o[:, :, 0, :2]); X = X0; Xs = [X0]                              # [K, n, 2]
+            for t in range(1, T_MAX):
+                d1 = (sf[:, :, t] * dt[None, :, t])[..., None]; d2 = ((1 - sf[:, :, t]) * dt[None, :, t])[..., None]
+                Xm = cr_step(X, torch.maximum(X0 + torch.exp(le.clamp(-5.0, 6.0)), X + 1e-3), torch.exp(lk.clamp(-9.0, 0.7)), pp, d1)   # the size at the change point
+                lk = lk + ch[:, :, t, :2]; le = le + ch[:, :, t, 2:]
+                X = cr_step(Xm, torch.maximum(X0 + torch.exp(le.clamp(-5.0, 6.0)), Xm + 1e-3), torch.exp(lk.clamp(-9.0, 0.7)), pp, d2); Xs.append(X)
+            XX = torch.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
         elif s.growth == 'cfc':                                                       # D92: x_t = sigma(-f dt) g + (1 - sigma(-f dt)) h; increments from x_t
             dt = B['cov'][..., COV.index('dt')].clamp(min=0.0); x = torch.zeros(K, n, CFC_M, device=z.device); inc = []
             for t in range(T_MAX):
@@ -566,7 +608,7 @@ class NIMIWAE56(nn.Module):
 
 def make_model(vocab, censor='known', growth='flex', noise=True, prior_ctx=False):
     m = NIMIWAE56(len(vocab['spgrpcd']), len(vocab['epa_l3']), len(vocab['major_spgrpcd']), len(vocab['fortypcd']) + 1, len(vocab['spcd']),
-                  censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx, nbfate=frame_rules(vocab)[1], pool=pool_rules(vocab)[0])
+                  censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx, nbfate=frame_rules(vocab)[1], pool=pool_rules(vocab)[0], evyr=ev_rules(vocab))
     m.vocab = vocab; m.cfg = dict(censor=censor, growth=growth, noise=noise, prior_ctx=prior_ctx); return m
 
 def wmedian(X, w):

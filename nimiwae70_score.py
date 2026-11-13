@@ -91,17 +91,27 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     """D92 readings of a cr / cfc model on a sample of trees, latents from the prior (z ~ N(0, 1); z0 is not read by the decoder).
     cr: the fitted shapes p by species; per step with a real interval, the share of the gap to the ceiling that the step closes
         (its quantiles, and the share of steps closing more than 95 %: the tree sits at its ceiling and the law does not bind).
-    cfc: one step over the interval against two half steps from the same state and input (relative difference of the DIA increment)."""
-    if m.growth not in ('cr', 'cfc'): return {}
+    cfc: one step over the interval against two half steps from the same state and input (relative difference of the DIA increment).
+    crx (am. 3): the split's quantiles; the size of the change in the DIA log rate in intervals with a recorded disturbance or treatment code
+        against those without (the change is free: does the model spend it on recorded events?); the tree's rate and ceiling excess; with
+        the event-year inputs, the predicted split against the recorded disturbance year's position."""
+    if m.growth not in ('cr', 'cfc', 'crx'): return {}
     torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
     B, _, _ = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; cap = {}
-    hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0], o=o)); acc = []
+    hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0], o=o)); acc, tree = [], []
     try:
         for i in range(0, B['v'].shape[0], 512):
             s = {k: v.to(dev) for k, v in M.sub(B, slice(i, i + 512)).items()}; z = torch.randn(K, s['v'].shape[0], M.DZ, device=dev)
             D = m.decode(z, s)[0]; hh, o = cap['hh'], cap['o']; v = s['v'][None].expand(K, -1, -1) > 0
             dt = s['cov'][..., M.COV.index('dt')].clamp(min=0.0)[None].expand(K, -1, -1)                    # decades
-            if m.growth == 'cr':
+            if m.growth == 'crx':
+                ok = v[..., 1:] & (dt[..., 1:] > 0); sf = torch.sigmoid(m.evs(hh)[..., 0])[..., 1:]; dk = m.evc(hh)[..., 0][..., 1:].abs()
+                cd = (s['cov'][..., M.COV.index('dt') + 1:M.NCOV].sum(-1) > 0)[None].expand(K, -1, -1)[..., 1:]       # any treatment or disturbance code at the visit
+                e0 = M.NCOV + (M.NNF if m.nbfate else 0)
+                dh, dp = ((s['cov'][..., e0 + j][None].expand(K, -1, -1)[..., 1:] for j in (0, 1)) if m.evyr else (torch.zeros_like(sf), torch.zeros_like(sf)))
+                acc.append(torch.stack([sf[ok], dk[ok], cd[ok].float(), dh[ok], dp[ok]], 1).cpu())
+                tree.append(torch.cat([torch.exp(m.grk(hh[:, :, 0]).clamp(-9.0, 0.7)), torch.exp(m.gra(hh[:, :, 0]).clamp(-5.0, 6.0))], -1).reshape(-1, 4).cpu())
+            elif m.growth == 'cr':
                 gap = F.softplus(o[..., 0]) + 1e-3; fr = (D[..., 1:] - D[..., :-1]) / gap[..., 1:]; ok = v[..., 1:] & (dt[..., 1:] > 0)
                 acc.append(fr[ok].cpu())
             else:
@@ -114,7 +124,17 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
                     i1, i2 = F.softplus(m.cf_o(one))[..., 0], F.softplus(m.cf_o(two))[..., 0]
                     acc.append(((i1 - i2).abs() / i1.clamp(min=1e-6))[ok].cpu()); x = torch.where(v[..., t, None], one, x)
     finally: hk.remove()
-    a = torch.cat(acc).numpy(); q = {f'q{p}': float(np.quantile(a, p / 100)) for p in (10, 50, 90)}
+    a = torch.cat(acc).numpy(); qq = lambda x: {f'q{p}': float(np.quantile(x, p / 100)) for p in (10, 50, 90)} if len(x) else None
+    if m.growth == 'crx':
+        t_ = torch.cat(tree).numpy(); c1, c0 = a[a[:, 2] > 0], a[a[:, 2] == 0]; dy = a[a[:, 3] > 0]
+        R = dict(growth='crx', steps=int(len(a)), split=qq(a[:, 0]),
+                 abs_change_log_rate=dict(coded=dict(n=int(len(c1)), **(qq(c1[:, 1]) or {}), share_above_0p1=float((c1[:, 1] > 0.1).mean()) if len(c1) else None),
+                                          uncoded=dict(n=int(len(c0)), **(qq(c0[:, 1]) or {}), share_above_0p1=float((c0[:, 1] > 0.1).mean()) if len(c0) else None)),
+                 rate_per_year=dict(dia=qq(t_[:, 0]), ht=qq(t_[:, 1])), ceiling_excess=dict(dia_in=qq(t_[:, 2]), ht_ft=qq(t_[:, 3])))
+        if m.evyr and len(dy) > 1:
+            R['split_vs_recorded_year'] = dict(n=int(len(dy)), mean_abs_diff=float(np.abs(dy[:, 0] - dy[:, 4]).mean()), corr=float(np.corrcoef(dy[:, 0], dy[:, 4])[0, 1]) if dy[:, 0].std() > 0 and dy[:, 4].std() > 0 else None)
+        return R
+    q = qq(a)
     if m.growth == 'cfc': return dict(growth='cfc', steps=int(len(a)), one_vs_two_half_steps_rel_diff=q)
     p = torch.exp(m.grp.weight.clamp(-1.0, 1.5)).cpu().numpy(); inv = {i: k for k, i in m.vocab['spcd'].items()}
     cnt = pd.Series(B['spc'].numpy()).value_counts()
