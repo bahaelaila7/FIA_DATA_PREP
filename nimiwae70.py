@@ -488,6 +488,34 @@ def model_from_cfg(vocab, cfg):
     """rebuild a saved model's architecture; checkpoints from before D73 have no 'q' and are Gaussian"""
     return make_model(vocab, age=cfg['age'], q=cfg.get('q', 'gauss'), flow=cfg.get('flow'), height=cfg.get('height', 'gauss'), arch=cfg.get('arch'), censor=cfg.get('censor', 'known'), growth=cfg.get('growth', 'flex'))
 
+def same_setup(a, b, rtol=1e-6):
+    """Fingerprints agree: exactly, except that floats may differ by rtol. The calibrated constants in it (the D74 coupling, D76 eps, D85 rho and
+    tail) are recomputed at every start and come out different in the 11th digit from one process to the next (threaded sums), which made a
+    resume of the very same setup refuse now and then."""
+    if isinstance(a, dict) and isinstance(b, dict): return a.keys() == b.keys() and all(same_setup(a[k], b[k], rtol) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)): return len(a) == len(b) and all(same_setup(x, y, rtol) for x, y in zip(a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        try: return bool(abs(float(a) - float(b)) <= rtol * max(abs(float(a)), abs(float(b)), 1e-12)) or (a != a and b != b)
+        except (TypeError, ValueError): return False
+    return a == b
+
+def saved_constants(state_path, backend):
+    """the calibrated constants in a saved training state's fingerprint ({} without a state). A resumed run uses these, not its own
+    recomputation, so that it continues the saved run exactly (the recomputed values differ by round-off between processes)."""
+    if not state_path or not os.path.exists(state_path): return {}
+    if backend == 'jax':
+        import pickle
+        with open(state_path, 'rb') as f: fp = pickle.load(f)['fingerprint']
+    else: fp = torch.load(state_path, weights_only=False, map_location='cpu')['fingerprint']
+    return {k: fp[k] for k in ('coupling', 'miss_eps', 'miss_rho', 'age_tail') if fp.get(k) is not None}
+
+def keep_saved(saved, key, new, log=print):
+    """the saved run's constant where the recomputed one agrees with it up to round-off; otherwise the new one (and the resume is then refused)"""
+    old = saved.get(key)
+    if old is None or not same_setup(old, new): return new
+    if old != new: log(f'resume: {key} recomputed within round-off of the saved run; the saved value is used')
+    return old
+
 class ScheduleFreeAdamW:
     """Schedule-Free AdamW (Defazio et al. 2024, arXiv 2405.15682). Three sequences: z takes the Adam step, x is the weighted average of z and the model to evaluate,
     y = beta x + (1 - beta) z is where gradients are taken, so the parameters hold y during training. c_t = w_t / W_t, w_t = gamma_t ^ 2, gamma_t = lr with a linear warmup.
@@ -548,19 +576,20 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
     assert set(tr.split.unique()) <= {'train'}, 'validation and test plots never enter fitting'
     torch.manual_seed(seed); torch.set_num_threads(threads); rng = np.random.default_rng(seed)
     B, vocab, _ = build(tr, frame=frame); n = B['v'].shape[0]                                   # D90: frame rules recorded in vocab['frame']
+    sv = saved_constants(state_path, 'torch')                                                  # a resumed run keeps the saved run's calibrated constants
     if d74: assert 'htcd' in tr, 'D74 needs HTCD in the fitting rows'                         # both arms: the height model (G6, G8 compare like with like)
     if d74 and age:                                                                          # age on: anchors and the coupling, calibrated once on every fit tree, before any subsample
         assert 'anc_agedia' in tr, 'D74 age on needs anchors in the fitting rows'
-        vocab['age_coupling'] = calibrate_coupling(B, log=log, sapling=sapling); apply_coupling(B, vocab['age_coupling'])
+        vocab['age_coupling'] = keep_saved(sv, 'coupling', calibrate_coupling(B, log=log, sapling=sapling), log); apply_coupling(B, vocab['age_coupling'])
         log(f'D74 coupling shifts {int((B["af_shift"] != 0).sum()):,} of {n:,} trees (mean shift {float(B["af_shift"][B["af_shift"] != 0].mean()):+.3f}); anchors on {int((B["anc_m"].sum(1) > 0).sum()):,} trees')
     else:
         assert float(B['anc_m'].sum()) == 0, 'anchors in the fitting rows without D74 age on'
     if d76:                                                                                  # both arms: the crew-miss rate, fixed from the fit plots before any subsample
-        vocab['miss_eps'] = calibrate_miss(B, log=log); apply_miss(B, vocab['miss_eps'])
+        vocab['miss_eps'] = keep_saved(sv, 'miss_eps', calibrate_miss(B, log=log), log); apply_miss(B, vocab['miss_eps'])
     if d85:                                                                                  # D85, before any subsample: correlated misses (both arms), the lower tail (age on)
         assert d76, 'D85 builds on D76 (eps)'
-        vocab['miss_rho'] = calibrate_rho(B, log=log); apply_corr_miss(B, vocab['miss_eps'], vocab['miss_rho'])
-        if age: assert d74, 'the D85 lower tail is calibrated on the D74 anchors'; vocab['age_tail'] = calibrate_tail(B, log=log); apply_tail(B, vocab['age_tail'])
+        vocab['miss_rho'] = keep_saved(sv, 'miss_rho', calibrate_rho(B, log=log), log); apply_corr_miss(B, vocab['miss_eps'], vocab['miss_rho'])
+        if age: assert d74, 'the D85 lower tail is calibrated on the D74 anchors'; vocab['age_tail'] = keep_saved(sv, 'age_tail', calibrate_tail(B, log=log), log); apply_tail(B, vocab['age_tail'])
     if max_trees and max_trees < n: B = sub(B, torch.tensor(rng.permutation(n)[:max_trees])); n = max_trees
     model = make_model(vocab, age=age, q=q, flow=flow, height='t' if d74 else 'gauss', arch=arch, censor=censor, growth=growth).to(device)   # D82: arch None = the default network; D89: censor
     if censor != 'known' and (d76 or d85): log(f'D89: censor {censor}: the D76 / D85 miss terms sit in the design-rule term and are inert (the D85 age tail still applies)')
@@ -580,11 +609,11 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
         ck = torch.load(state_path, weights_only=False, map_location=device)
         if extend:                                                                           # a longer run of the same setup: only the epoch count may differ
             fs, fn = dict(ck['fingerprint']), dict(fp); e_old = fs.pop('epochs'); fn.pop('epochs')
-            assert fs == fn, f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
+            assert same_setup(fs, fn), f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
             assert e_old <= epochs and ck['epoch'] + 1 <= epochs and (e_old < epochs or ck['epoch'] + 1 < epochs), f'extend: the saved run has {e_old} epochs, {ck["epoch"] + 1} done; asked for {epochs}'
             # e_old < epochs: an extension; e_old == epochs: an interrupted extension (saved with the new count) resumed
         else:
-            assert ck['fingerprint'] == fp, f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
+            assert same_setup(ck['fingerprint'], fp), f'{state_path} was saved by another setup: {ck["fingerprint"]} vs {fp}'
         model.load_state_dict(ck['model']); opt.load_state_dict(ck['opt'])
         if extend:                                                                           # the warmup is the only length-dependent part: both are behind us
             assert opt.t >= opt.warmup, f'extend: step {opt.t} is inside the new warmup ({opt.warmup} steps)'
