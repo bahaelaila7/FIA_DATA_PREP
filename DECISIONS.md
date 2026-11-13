@@ -2105,6 +2105,26 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D92 — A constrained growth law for the decoder: Chapman-Richards and CfC (user, 2026-11-13: "I am trying to constrain the shape of the missingness for incomplete lineages through a constrained form ... both are worth trying"; "how about preparing both"; recorded before any code)
+**Why.** The decoder gives a free size increment per visit and the path is their running sum; time enters only as an input. Nothing constrains how a tree grew between visits or before its first record, which is where lineages are incomplete (D56: the time a tree reaches 1 in is set by growth no measurement constrains; E1 has been open since). A growth law constrains exactly that stretch.
+
+**Two growth modes beside `flex`, chosen by `--growth` and recorded in the model's config. Everything else is unchanged** (encoder, prior, age, existence from size, design rule, hazards, subplot level, importance weights, exact age grid): they consume only the latent path D, H.
+- **`cr`, Chapman-Richards in state form.** The step depends on the current size and the elapsed time only, never on age (the decoder still does not read z0; D70's rule that growth is not read as age stands). With u = (D / A)^(1/p): u(t + Δ) = 1 - (1 - u(t)) e^(-kΔ), D = A u^p.
+  - Per visit, from the decoder state: the ceiling A_t = D_{t-1} + softplus(a_t) (so a tree is never above its ceiling and the path cannot decrease) and the rate k_t = softplus(·) per year. Shape p per species (learned embedding), shared by its trees.
+  - Slot 0 keeps the free initial size. Height has its own parallel curve. Δ is the real interval in years.
+  - Time-consistent: with fixed parameters, one step over Δ1 + Δ2 equals two steps (a verify check).
+- **`cfc`, a closed-form continuous-time cell** (Hasani et al. 2022) between the decoder transformer and the growth outputs: x_t = σ(-f Δ) g + (1 - σ(-f Δ)) h with f, g, h from [x_{t-1}, decoder state at t]; increments = softplus(W x_t), path = running sum (monotone). Exact in the interval length, but with little shape prior: many settings fit the records and differ between them.
+- **Disturbance:** the parameters are predicted per visit from that visit's context (codes, neighbour records through the subplot level), so they respond to a disturbance recorded there. A date inside the interval, with different regimes before and after, is not in D92: it is a subplot-level quantity and belongs to D91 stage B.
+
+**Runs (fold 0, D90's setup, JAX, 60 epochs, checkpoints 12 / 24 / 36 / 48 / 60).** On the frame rules of the arm D91 adopts (else `d91_ref`'s): arm `cr` and arm `cfc`. Reference: that adopted D91 run (flex), already trained.
+
+**Bars (as D91: paired plot bootstrap, 1,000 resamples, 3 scoring seeds, all held plots, instance rows).**
+- **No harm vs the reference:** 95th percentile of (arm - reference) at most +0.002 Brier on E1, E2, E3, +1 % on size MAE, +0.05 yr on G1.
+- **Gain:** the 5th percentile of the gain above 0 on E1 or on size MAE.
+- **Adopt** an arm that passes both; if both arms pass, `cr` (the stronger prior) unless `cfc` beats it with a 5th percentile above 0 on E1 or size.
+- **Reported, not bars:** size error by years between the hidden visit and the tree's first visible record, and by interval length; the share of trees at their ceiling; the fitted shapes p by species; time-consistency of `cfc` (one long step against two).
+- **First, a diagnostic on D91's rows (no training):** `pool`'s size error against years back and interval length. If it does not grow with distance, a growth law has little to fix; the arms still run, and the reading goes with the result.
+
 **D91 amendment 3 (2026-11-12; third read of the stage A code, before any D91 run; and a correction).**
 - **Correction to commit e0545ee:** its message says "one JAX epoch with D85 on (3,200 plots) clean". That run had failed: D85's calibration needs 500 coded misses and the sample had too few (a sample-size limit, not a code error). The message was written before the result was read.
 - **The D85 path in the JAX trainer, rerun on 5,277 plots (2,500 chosen for coded misses):** rho calibrated on 2,704 coded misses (0.405), the lower tail (N 1.000, P pooled 0.991), then one epoch of the `pool_nf` setup on 209,677 trees (410 steps, 198 s on the CPU), the monitor curve and the completion scoring through the PyTorch hook, no error. The hook's age scoring was still running on the CPU when this was written.
