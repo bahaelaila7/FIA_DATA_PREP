@@ -46,8 +46,16 @@ def read_arm(d, epochs):
 
 def collect(out, epochs):
     arms = [read_arm(os.path.dirname(p), epochs) for p in sorted(glob.glob(f'{out}/*/f*_age*/run.log'))]
-    extra = {os.path.basename(p): json.load(open(p)).get('adopt', json.load(open(p)).get('verdict')) for p in glob.glob(f'{out}/d9*_compare.json')}
-    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra)
+    extra, full = {}, {}
+    for p in sorted(glob.glob(f'{out}/d9*_compare.json')):                 # a comparison's outcome in short (shown on the page) and in full (data.json: 'compare')
+        try: c = json.load(open(p))
+        except (OSError, ValueError): continue                             # being written
+        full[os.path.basename(p)] = c
+        if isinstance(c.get('arms'), dict):
+            extra[os.path.basename(p)] = dict(adopt=c.get('adopt'), **{k: c[k] for k in ('undecided', 'inconclusive_bars') if c.get(k)},
+                                              arms={k: v.get('status', 'pass' if v.get('passes') else 'fail') for k, v in c['arms'].items()})
+        else: extra[os.path.basename(p)] = c.get('adopt', c.get('verdict'))
+    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra, compare=full)
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
