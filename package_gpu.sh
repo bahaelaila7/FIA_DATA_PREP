@@ -48,6 +48,11 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  whatever was scored before).
 #   POST=d91       no training: out/d91_ref, out/d91_pool, out/d91_pool_nf and out/d90_nbfate (the backend reading) rescored on all held plots with 3 scoring seeds
 #                  (rows91_e60.parquet each), then the registered bars with paired plot bootstraps (out/d91_compare.json).
+#   PROBE=d92      DECISIONS D92 on fold 0, D90's setup, JAX, 60 epochs: the growth laws cr (Chapman-Richards, state form) and cfc on the frame
+#                  rules of the arm D91 adopted (out/d91_compare.json; D92_BASE=pool|pool_nf|ref overrides), into out/d92_{cr,cfc}.
+#                  One arm at a time unless P is set. Resumable per epoch; `touch out/STOP` stops cleanly. Then POST=d92.
+#   POST=d92       no training: out/d92_cr, out/d92_cfc and the D91 base run rescored (all held plots, 3 scoring seeds), then the bars
+#                  (out/d92_compare.json).
 #   PROBE=d90      DECISIONS D90 on fold 0, D86's setup (Q=flow D74 D76 D85, every fit tree, default network, PyTorch), 60 epochs (checkpoints
 #                  24 / 36 / 48 / 60): arm frame (--d90 1) and arm nbfate (--d90 1 --nbfate 1), into out/d90_{frame,nbfate}; then the bars against
 #                  out/d86_alltrees (it must be here, scored at 60) into out/d90_compare.json. Build this bundle from the d90 frame. Resumable per epoch.
@@ -75,7 +80,7 @@ set -uo pipefail
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-jax}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
 CK=${CKPTS:-12,24,36,48,60}                                                        # scored checkpoints of new probes (D91 on); earlier probes keep their own lists
-case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
+case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91|d92) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
 [ -n "$POST$LAYER$XCHECK$DUMP$TEST$G1R$GRR" ] && BK=torch                          # no training in these modes: scoring is PyTorch, JAX is not needed
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
@@ -136,11 +141,12 @@ if [ -n "$LAYER" ]; then
     LAYER_RUN=$(python -I -c "
 import json, os
 if os.path.exists('out/d91_compare.json'):                      # D91: the adopted arm, else its reference (the adopted D90 setup, JAX-trained)
-    print('out/' + (json.load(open('out/d91_compare.json')).get('adopt') or 'd91_ref'))
+    c = json.load(open('out/d91_compare.json'))
+    print('' if c.get('undecided') and not c.get('adopt') else 'out/' + (c.get('adopt') or 'd91_ref'))   # D91 am. 4: an inconclusive arm is the user's call
 elif os.path.exists('out/d90_compare.json'):
     print('out/d90_nbfate' if json.load(open('out/d90_compare.json'))['verdict']['nbfate_adopt'] else 'out/d90_frame')
 ")
-    [ -n "$LAYER_RUN" ] || { echo "no out/d91_compare.json or out/d90_compare.json: run POST=d91 first, or set LAYER_RUN"; exit 1; }
+    [ -n "$LAYER_RUN" ] || { echo "no D91 / D90 comparison (run POST=d91 first), or D91 left an arm inconclusive (see 'undecided' in out/d91_compare.json): set LAYER_RUN=out/<run>"; exit 1; }
   fi
   LR=$LAYER_RUN; LE=${LAYER_EPOCH:-60}; LK=${LAYER_K:-2000}; LO=out/layer_ga_d90
   [ -f "$LR/f0_age1/model_e$LE.pt" ] || { echo "missing $LR/f0_age1/model_e$LE.pt (the model the layer uses; LAYER_RUN / LAYER_EPOCH to choose another)"; exit 1; }
@@ -149,6 +155,33 @@ elif os.path.exists('out/d90_compare.json'):
     || { echo "the layer FAILED: rerun LAYER=ga (finished chunks are kept)"; exit 1; }
   python -I nimiwae90_check.py --layer "$LO" --data data | tail -40 || { echo "a D90 product check FAILED: see $LO/d90_check.json (copy $LO back anyway)"; exit 1; }
   echo "done: copy $LO back"
+  exit 0
+fi
+if [ "$PROBE" = d92 ] || [ "$POST" = d92 ]; then                         # D92: the base = the arm D91 adopted (its frame rules and its run as the reference)
+  BASE=${D92_BASE:-$(python -I -c "
+import json, os
+c = json.load(open('out/d91_compare.json')) if os.path.exists('out/d91_compare.json') else None
+print('' if c is None or (c.get('undecided') and not c.get('adopt')) else (c.get('adopt') or 'd91_ref').replace('d91_', ''))")}
+  case "$BASE" in pool) BF="--d90 1 --pool 1 --nohand 1";; pool_nf) BF="--d90 1 --nbfate 1 --pool 1";; ref) BF="--d90 1 --nbfate 1";;
+    *) echo "D92 needs its base: run POST=d91 first (out/d91_compare.json); if D91 left an arm inconclusive ('undecided' there), set D92_BASE=pool|pool_nf|ref"; exit 1;; esac
+  [ -f "out/d91_$BASE/f0_age1/model_e60.pt" ] || { echo "missing out/d91_$BASE/f0_age1/model_e60.pt (the D92 reference run)"; exit 1; }
+fi
+if [ "$PROBE" = d92 ]; then
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 frame"; exit 1; }
+  echo "D92 on fold 0 (JAX): growth laws cr and cfc on the frame rules of d91_$BASE ($BF), 60 epochs; ${P92:=${P_D92:-1}} at a time"
+  printf '%s\n' "cr --growth cr $BF" "cfc --growth cfc $BF" | xargs -P "$P92" -L 1 --process-slot-var=SLOT bash -c \
+    'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d92_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts '"$CK"' --backend jax --device '"$D"' --threads '"$N"' "$@"' \
+    || { echo "an arm stopped or FAILED: see out/d92_*/f0_age1/run.log; rerun PROBE=d92 (finished epochs are kept)"; exit 1; }
+  echo "done training: now POST=d92 bash run.sh $D"
+  exit 0
+fi
+if [ "$POST" = d92 ]; then
+  for r in out/d92_cr out/d92_cfc; do [ -f "$r/f0_age1/model_e60.pt" ] || { echo "missing $r/f0_age1/model_e60.pt"; exit 1; }; done
+  for r in out/d91_$BASE out/d92_cr out/d92_cfc; do                       # one at a time: the scoring peak is not measured under shared memory
+    python -I nimiwae70_cv.py --data data --fold 0 --rescore91 "$r" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d92 (finished runs are kept)"; exit 1; }
+  done
+  python -I nimiwae70_cv.py --out out --compare92 --ref92 "d91_$BASE" | tail -120 || { echo "the D92 comparison FAILED"; exit 1; }
+  echo "done: copy out/d92_cr, out/d92_cfc, out/d92_compare.json and out/d91_$BASE/f0_age1/rows91_e60.parquet back"
   exit 0
 fi
 if [ "$PROBE" = d91 ]; then
@@ -162,7 +195,8 @@ if [ "$PROBE" = d91 ]; then
 fi
 if [ "$POST" = d91 ]; then
   for r in out/d91_ref out/d91_pool out/d91_pool_nf out/d90_nbfate; do [ -f "$r/f0_age1/model_e60.pt" ] || { echo "missing $r/f0_age1/model_e60.pt"; exit 1; }; done
-  printf '%s\n' out/d91_ref out/d91_pool out/d91_pool_nf out/d90_nbfate | xargs -P 4 -L 1 --process-slot-var=SLOT bash -c 'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --fold 0 --rescore91 $0 --device '"$D --threads $T" \
+  # one at a time unless P_POST is set: four scorings at once on one card are not measured (the D91 training ran out of GPU memory at P=2)
+  printf '%s\n' out/d91_ref out/d91_pool out/d91_pool_nf out/d90_nbfate | xargs -P "${P_POST:-1}" -L 1 --process-slot-var=SLOT bash -c 'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --fold 0 --rescore91 $0 --device '"$D --threads $N" \
     || { echo "a rescore FAILED; rerun POST=d91 (finished runs are kept)"; exit 1; }
   python -I nimiwae70_cv.py --out out --compare91 | tail -150 || { echo "the D91 comparison FAILED"; exit 1; }
   echo "done: copy out/d91_ref, out/d91_pool, out/d91_pool_nf, out/d91_compare.json and out/d90_nbfate/f0_age1/rows91_e60.parquet back"

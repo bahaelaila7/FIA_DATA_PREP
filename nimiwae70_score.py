@@ -3,6 +3,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, pandas as pd, torch
 import nimiwae56 as M, nimiwae70 as A
+F = M.F
 
 def reliability(p, y, nmin=200):
     p, y = np.asarray(p, float), np.asarray(y, float); ok = ~np.isnan(p) & ~np.isnan(y); p, y = p[ok], y[ok]
@@ -61,14 +62,64 @@ def rows91(m, val, seed=0):
     """D91: instance rows of every completion benchmark with a per-instance loss (for paired plot bootstraps): size (|log DIA error| on hidden
     visits), E1, E2 (squared error of P(exists)), E3 (squared error of the cut share on gone instances; fire / nbgone flags as end_subsets)"""
     torch.manual_seed(seed); P = lambda b: M.predictions(m, b); K = M.K_ + ['invyr', 'plot_key']; out = []
-    h, _ = P(M.bench_sizes(val)); h = h[h.hidden & h.dia.notna() & h.nim_lD.notna()]
-    out.append(h[K].assign(bench='size', loss=(h.nim_lD - np.log(h.dia)).abs().to_numpy()))
+    h, _ = P(M.bench_sizes(val)); h = h.assign(_md=pd.to_datetime(h.measdate)); real = h[h.slot_kind == 'real'].sort_values(M.K_ + ['_md'])
+    # D92 readings: years from the hidden visit to the tree's first visible record, and to the tree's next record
+    fv = real[~real.hidden].groupby(M.K_)._md.min().rename('_fv'); nx = real.groupby(M.K_)._md.shift(-1).rename('_nx')
+    h = h.join(fv, on=M.K_).join(nx); yr = lambda d: (d - h._md).dt.days / 365.25
+    h = h.assign(yrs_back=yr(h._fv), yrs_next=yr(h._nx)); h = h[h.hidden & h.dia.notna() & h.nim_lD.notna()]
+    out.append(h[K + ['yrs_back', 'yrs_next']].assign(bench='size', loss=(h.nim_lD - np.log(h.dia)).abs().to_numpy()))
     x1, _ = P(M.bench_sizes(val, interval=False)); x1 = x1[x1.truth_E.notna()]; out.append(x1[K].assign(bench='E1', loss=((x1.nim_pE - x1.truth_E) ** 2).to_numpy()))
     e, _ = P(M.bench_end(val)); x = e[e.truth_E.notna()]; fire, nbg = end_subsets(x)
     out.append(x[K].assign(bench='E2', loss=((x.nim_pE - x.truth_E) ** 2).to_numpy(), fire=fire.astype(float), nbgone=nbg.astype(float)))
     g = (x.truth_E == 0) & x.truth_cut.notna(); sh = (x.nim_pCut / (x.nim_pCut + x.nim_pDie).clip(lower=1e-9))
     out.append(x[K][g].assign(bench='E3', loss=((sh - x.truth_cut) ** 2).to_numpy()[g.to_numpy()], fire=fire[g.to_numpy()].astype(float), nbgone=nbg[g.to_numpy()].astype(float)))
     return pd.concat(out, ignore_index=True).assign(seed=seed)
+
+BINS92 = dict(yrs_back=[0, 6, 11, 16, 99], yrs_next=[0, 4.5, 6.5, 9, 99])
+
+def size_by_distance(x, cols=('loss',)):
+    """D92 reading: mean size error by years back to the first visible record and by the interval to the next record (x: size instance rows)"""
+    out = {}
+    for c, e in BINS92.items():
+        if c not in x or x[c].notna().sum() == 0: continue
+        g = x.groupby(pd.cut(x[c], e, right=False), observed=True)
+        out[c] = {str(k): dict(n=int(len(v)), **{q: float(v[q].mean()) for q in cols}) for k, v in g}
+    return out
+
+@torch.no_grad()
+def growth_readings(m, val, n_trees=20000, K=4, seed=0):
+    """D92 readings of a cr / cfc model on a sample of trees, latents from the prior (z ~ N(0, 1); z0 is not read by the decoder).
+    cr: the fitted shapes p by species; per step with a real interval, the share of the gap to the ceiling that the step closes
+        (its quantiles, and the share of steps closing more than 95 %: the tree sits at its ceiling and the law does not bind).
+    cfc: one step over the interval against two half steps from the same state and input (relative difference of the DIA increment)."""
+    if m.growth not in ('cr', 'cfc'): return {}
+    torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
+    B, _, _ = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; cap = {}
+    hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0], o=o)); acc = []
+    try:
+        for i in range(0, B['v'].shape[0], 512):
+            s = {k: v.to(dev) for k, v in M.sub(B, slice(i, i + 512)).items()}; z = torch.randn(K, s['v'].shape[0], M.DZ, device=dev)
+            D = m.decode(z, s)[0]; hh, o = cap['hh'], cap['o']; v = s['v'][None].expand(K, -1, -1) > 0
+            dt = s['cov'][..., M.COV.index('dt')].clamp(min=0.0)[None].expand(K, -1, -1)                    # decades
+            if m.growth == 'cr':
+                gap = F.softplus(o[..., 0]) + 1e-3; fr = (D[..., 1:] - D[..., :-1]) / gap[..., 1:]; ok = v[..., 1:] & (dt[..., 1:] > 0)
+                acc.append(fr[ok].cpu())
+            else:
+                x = torch.zeros(K, s['v'].shape[0], M.CFC_M, device=dev)
+                def step(x, t, d):
+                    bb = torch.tanh(m.cf_b(torch.cat([x, hh[:, :, t]], -1))); g = torch.sigmoid(-m.cf_f(bb) * d[..., None])
+                    return g * torch.tanh(m.cf_g(bb)) + (1 - g) * torch.tanh(m.cf_h(bb))
+                for t in range(M.T_MAX):
+                    one = step(x, t, dt[..., t]); two = step(step(x, t, dt[..., t] / 2), t, dt[..., t] / 2); ok = v[..., t] & (dt[..., t] > 0)
+                    i1, i2 = F.softplus(m.cf_o(one))[..., 0], F.softplus(m.cf_o(two))[..., 0]
+                    acc.append(((i1 - i2).abs() / i1.clamp(min=1e-6))[ok].cpu()); x = torch.where(v[..., t, None], one, x)
+    finally: hk.remove()
+    a = torch.cat(acc).numpy(); q = {f'q{p}': float(np.quantile(a, p / 100)) for p in (10, 50, 90)}
+    if m.growth == 'cfc': return dict(growth='cfc', steps=int(len(a)), one_vs_two_half_steps_rel_diff=q)
+    p = torch.exp(m.grp.weight.clamp(-1.0, 1.5)).cpu().numpy(); inv = {i: k for k, i in m.vocab['spcd'].items()}
+    cnt = pd.Series(B['spc'].numpy()).value_counts()
+    return dict(growth='cr', steps=int(len(a)), gap_share_closed=q, share_at_ceiling=float((a > 0.95).mean()),
+                shape_p={str(inv.get(int(i), int(i))): dict(n=int(c), dia=float(p[int(i), 0]), ht=float(p[int(i), 1])) for i, c in cnt.head(15).items()})
 
 @torch.no_grad()
 def lineage_age(m, val, keys, K=100):

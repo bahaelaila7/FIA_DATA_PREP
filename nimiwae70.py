@@ -290,9 +290,9 @@ class Static70(M.Static):
 
 class NIMIWAE70(M.NIMIWAE56):
     build = staticmethod(lambda seq, vocab: build(seq, vocab))                             # predictions and stand totals use the joint build
-    def __init__(s, nsp, nl3, nmaj, nfty, nspc, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', nbfate=False, pool=False):
+    def __init__(s, nsp, nl3, nmaj, nfty, nspc, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', nbfate=False, pool=False, growth='flex'):
         ar = {**ARCH_DEFAULT, **(arch or {})}                                                  # D82: width d and transformer depth
-        super().__init__(nsp, nl3, nmaj, nfty, nspc, censor=censor, growth='flex', noise=False, prior_ctx=False, d_model=ar['d'], layers=ar['layers'], nbfate=nbfate, pool=pool)
+        super().__init__(nsp, nl3, nmaj, nfty, nspc, censor=censor, growth=growth, noise=False, prior_ctx=False, d_model=ar['d'], layers=ar['layers'], nbfate=nbfate, pool=pool)
         assert q in ('gauss', 'flow') and height in ('gauss', 't')
         s.age, s.qfam, s.height = age, q, height
         if height == 't': s.lsHc = nn.Parameter(torch.full((2,), -2.0))                       # D74: log scale per height method (1 / null, 2-3)
@@ -478,15 +478,15 @@ def arch_of(arch):
     ar = {**ARCH_DEFAULT, **(arch or {})}
     return None if ar == ARCH_DEFAULT else ar
 
-def make_model(vocab, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known'):
+def make_model(vocab, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', growth='flex'):
     m = NIMIWAE70(len(vocab['spgrpcd']), len(vocab['epa_l3']), len(vocab['major_spgrpcd']), len(vocab['fortypcd']) + 1, len(vocab['spcd']), age=age, q=q, flow=flow, height=height, arch=arch, censor=censor,
-                  nbfate=M.frame_rules(vocab)[1], pool=M.pool_rules(vocab)[0])                                                   # D90: the vocabulary decides (older ones: off)
-    m.vocab = vocab; m.cfg = dict(censor=censor, growth='flex', noise=False, prior_ctx=False, age=age, q=q, height=height, **({'flow': {**FLOW_DEFAULT, **(flow or {})}} if q == 'flow' else {}),
+                  nbfate=M.frame_rules(vocab)[1], pool=M.pool_rules(vocab)[0], growth=growth)                                                   # D90: the vocabulary decides (older ones: off)
+    m.vocab = vocab; m.cfg = dict(censor=censor, growth=growth, noise=False, prior_ctx=False, age=age, q=q, height=height, **({'flow': {**FLOW_DEFAULT, **(flow or {})}} if q == 'flow' else {}),
                                   **({'arch': arch_of(arch)} if arch_of(arch) else {})); return m
 
 def model_from_cfg(vocab, cfg):
     """rebuild a saved model's architecture; checkpoints from before D73 have no 'q' and are Gaussian"""
-    return make_model(vocab, age=cfg['age'], q=cfg.get('q', 'gauss'), flow=cfg.get('flow'), height=cfg.get('height', 'gauss'), arch=cfg.get('arch'), censor=cfg.get('censor', 'known'))
+    return make_model(vocab, age=cfg['age'], q=cfg.get('q', 'gauss'), flow=cfg.get('flow'), height=cfg.get('height', 'gauss'), arch=cfg.get('arch'), censor=cfg.get('censor', 'known'), growth=cfg.get('growth', 'flex'))
 
 class ScheduleFreeAdamW:
     """Schedule-Free AdamW (Defazio et al. 2024, arXiv 2405.15682). Three sequences: z takes the Adam step, x is the weighted average of z and the model to evaluate,
@@ -540,7 +540,7 @@ def to_dev(b, device):
     return {k: v.to(device, non_blocking=True) for k, v in b.items()}
 
 def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', opt_name='adamw', on_epoch=None, q='gauss', flow=None, d74=False,
-          state_path=None, d76=False, sapling=False, arch=None, d85=False, extend=False, censor='known', frame=None, stop=None):
+          state_path=None, d76=False, sapling=False, arch=None, d85=False, extend=False, censor='known', frame=None, stop=None, growth='flex'):
     """state_path: after every completed epoch (and its hook) the full training state is saved there; if the file exists, training resumes after its
     epoch. It holds the parameters, the optimizer (and scheduler) state, the batch-order and noise RNG states and the history, plus a fingerprint of the
     setup; a different setup refuses to resume. extend (Schedule-Free only): the saved run may have been planned for fewer epochs (D86 am. 1); everything
@@ -562,7 +562,7 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
         vocab['miss_rho'] = calibrate_rho(B, log=log); apply_corr_miss(B, vocab['miss_eps'], vocab['miss_rho'])
         if age: assert d74, 'the D85 lower tail is calibrated on the D74 anchors'; vocab['age_tail'] = calibrate_tail(B, log=log); apply_tail(B, vocab['age_tail'])
     if max_trees and max_trees < n: B = sub(B, torch.tensor(rng.permutation(n)[:max_trees])); n = max_trees
-    model = make_model(vocab, age=age, q=q, flow=flow, height='t' if d74 else 'gauss', arch=arch, censor=censor).to(device)   # D82: arch None = the default network; D89: censor
+    model = make_model(vocab, age=age, q=q, flow=flow, height='t' if d74 else 'gauss', arch=arch, censor=censor, growth=growth).to(device)   # D82: arch None = the default network; D89: censor
     if censor != 'known' and (d76 or d85): log(f'D89: censor {censor}: the D76 / D85 miss terms sit in the design-rule term and are inert (the D85 age tail still applies)')
     phi = model.enc_params(); pid = {id(p) for p in phi}; theta = [p for p in model.parameters() if id(p) not in pid]
     nb_ep = (n + bs - 1) // bs

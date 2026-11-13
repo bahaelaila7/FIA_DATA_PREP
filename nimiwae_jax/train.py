@@ -91,7 +91,7 @@ def load_state(path, fingerprint, model, optimizer, rng):
 
 
 def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', opt_name='sf', on_epoch=None,
-          q='gauss', flow=None, d74=False, state_path=None, d76=False, sapling=False, arch=None, d85=False, frame=None, stop=None):
+          q='gauss', flow=None, d74=False, state_path=None, d76=False, sapling=False, arch=None, d85=False, frame=None, stop=None, growth='flex'):
     """nimiwae70.train with this step. Returns (a PyTorch NIMIWAE70 with the averaged weights, the history). `device` is where the PyTorch model the
     hook scores lives; JAX trains on its default device. state_path: after every completed epoch (and its hook) the full training state is saved
     there, and an existing file resumes training after its epoch (the setup must match the saved fingerprint)."""
@@ -116,7 +116,7 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
         if age: assert d74, 'the D85 lower tail is calibrated on the D74 anchors'; vocab['age_tail'] = A.calibrate_tail(B, log=log); A.apply_tail(B, vocab['age_tail'])
     if max_trees and max_trees < n: B = M.sub(B, torch.tensor(rng.permutation(n)[:max_trees])); n = max_trees
     # PyTorch initialisation (the same distributions and zero-initialised heads), copied into Flax
-    tm = A.make_model(vocab, age=age, q=q, flow=flow, height='t' if d74 else 'gauss')
+    tm = A.make_model(vocab, age=age, q=q, flow=flow, height='t' if d74 else 'gauss', growth=growth)   # D92: the growth law
     model = W.from_torch(tm); nb_ep = (n + bs - 1) // bs
     tm.to(device)                                                       # the hook's PyTorch model lives where the CV scores (load_state_dict keeps devices)
     opt = make_optimizer(model, lr, warmup=max(1, int(0.05 * epochs * nb_ep)))   # optax: 0 warmup steps would hold the learning rate at 0
