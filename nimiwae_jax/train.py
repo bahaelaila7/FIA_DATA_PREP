@@ -80,7 +80,7 @@ def train_step(model, optimizer, B, idx, key, K, R=None, Bp=None, idxp=None, lam
     D93 (Bp given): plus lam times the predictive score (pred_score) of the practice copies `idxp` of Bp; its gradient goes to the
     generative parameters only. pred: the mean score per practice lineage (0 without practice)."""
     b = jax.tree.map(lambda a: a[idx], B)
-    eps = jax.random.normal(key, (K, idx.shape[0], DZ))
+    eps = jax.random.normal(key, (K, idx.shape[0], model.eps_dim))
     gdef, params, rest = nnx.split(model, nnx.Param, ...)
     (lw, lwd), vjp = jax.vjp(lambda p: nnx.merge(gdef, p, rest).joint(b, eps, R)[:2], params)
     n = lw.shape[1]; w = jax.nn.softmax(lw, 0)
@@ -88,7 +88,7 @@ def train_step(model, optimizer, B, idx, key, K, R=None, Bp=None, idxp=None, lam
     (g_dreg,) = vjp((jnp.zeros_like(lw), -jax.lax.stop_gradient(w) ** 2 / n))   # d L_phi
     pred = jnp.zeros(())
     if Bp is not None:
-        bp = jax.tree.map(lambda a: a[idxp], Bp); epsp = jax.random.normal(jax.random.fold_in(key, 1), (K, idxp.shape[0], DZ))
+        bp = jax.tree.map(lambda a: a[idxp], Bp); epsp = jax.random.normal(jax.random.fold_in(key, 1), (K, idxp.shape[0], model.eps_dim))
         pred, g_pred = jax.value_and_grad(lambda p: pred_score(nnx.merge(gdef, p, rest), bp, epsp, R).mean())(params)
         g_bound = jax.tree_util.tree_map_with_path(lambda path, a, b: a - lam * b if getattr(path[0], 'key', None) == 'generative' else a, g_bound, g_pred)   # raise the score
     optimizer.update(model, _route(g_bound, g_dreg))
@@ -162,6 +162,7 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
     model = W.from_torch(tm); nb_ep = (n + bs - 1) // bs
     tm.to(device)                                                       # the hook's PyTorch model lives where the CV scores (load_state_dict keeps devices)
     opt = make_optimizer(model, lr, warmup=max(1, int(0.05 * epochs * nb_ep)))   # optax: 0 warmup steps would hold the learning rate at 0
+    assert growth not in ('crd', 'cfd') or 'evf' in B, 'the growth forms crd / cfd need the event features (--trig 1): the trigger\'s prior reads them'
     assert growth not in ('cre', 'cfe') or 'evt' in B, 'the growth forms cre / cfe need the event flag (--evt 1): without it no regime would ever change'   # to_device would fill zeros
     assert Bpd is None or growth not in ('cre', 'cfe') or 'evt' in Bc_, 'the practice copies carry no event flag'
     Bd = to_device(B); key = jax.random.key(seed)

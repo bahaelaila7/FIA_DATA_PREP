@@ -359,11 +359,13 @@ class NIMIWAE70(M.NIMIWAE56):
         if not s.age: return mu, lv
         keep = torch.ones_like(mu); keep[..., 0] = 0.0                                        # z0 ~ N(0, 1) exactly
         return mu * keep, lv * keep
-    def decode(s, z, B, u=None):
+    def z_dec(s, z):
+        """the decoder never reads z0 (age): neither does the disturbance posterior, so the exact age grid keeps one draw set (D96)"""
+        if not s.age: return z
+        z = z.clone(); z[..., 0] = 0.0; return z
+    def decode(s, z, B, u=None, g=None):
         if getattr(s, '_cache', None): return s._cache['dec']
-        if s.age:
-            z = z.clone(); z[..., 0] = 0.0
-        return super().decode(z, B, u)
+        return super().decode(s.z_dec(z), B, u, g)
     def ages(s, z, B):
         """a_t [K, n, T]: one birth date per tree. a_l > 0 at the prior's slot, the debut or the first visible record; other slots add elapsed years exactly, so a_t < 0 before birth."""
         mu = B['af_mu'] + B.get('af_shift', 0.0); sd = B['af_sd'] * B.get('af_sdf', 1.0)        # D74: the coupled prior (no shift when not calibrated)
@@ -404,11 +406,15 @@ class AgeGrid:
         s.rest, lqs = model.sample_z(s.mq, s.lq, K)                                           # flow q: z_rest from the flow (D73)
         s.c2 = 0.5 * math.log(2 * math.pi)
         s.lq_rest = lqs - s._lq0(s.rest[..., 0])                                              # exact log q(z_rest) of the draws: no inverse pass (D73)
+        s.ga = None
+        if model.dist:                                                                        # D96: the disturbance latent is drawn once too (its posterior does not read z0)
+            mua, lva = model.qg(model._hs, s.rest, B); s.ga = (mua + torch.exp(0.5 * lva) * torch.randn_like(mua), mua, lva)
     def _lq0(s, x):
         return -0.5 * (x - s.mq[:, 0]) ** 2 / torch.exp(s.lq[:, 0]) - 0.5 * s.lq[:, 0] - s.c2
     def __enter__(s):
         zz = s.rest.clone(); zz[..., 0] = 0.0; s.m._cache = None
-        s.m._cache = dict(q=(s.mq, s.lq), dec=s.m.decode(zz, s.B)); return s
+        g = s.ga[0].clamp(0.0, 1.0) if s.ga is not None else None                                # decode masks the first slot and padding
+        s.m._cache = dict(q=(s.mq, s.lq), dec=s.m.decode(zz, s.B, g=g), **({'ga': s.ga} if s.ga is not None else {})); return s
     def __exit__(s, *exc):
         s.m._cache = None
     def joint(s, gi):

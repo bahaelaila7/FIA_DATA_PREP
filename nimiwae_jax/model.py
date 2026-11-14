@@ -12,7 +12,7 @@ import jax, jax.numpy as jnp
 from flax import nnx
 
 import nimiwae56 as M, nimiwae70 as A
-from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F, COV, CFC_M
+from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F, COV, CFC_M, NEVF, G_M0
 from .flow import CondFlow
 
 C2 = 0.5 * math.log(2 * math.pi)
@@ -113,8 +113,10 @@ class Encoder(nnx.Module):
     """q(z | x_obs, r, c): a bidirectional transformer over a tree token and every slot's inputs. Optionally (D73) the non-age dimensions go
     through a conditional spline flow on the tree token; z0 (age) stays a separate Gaussian, so the exact age grid keeps working."""
 
-    def __init__(self, vocab_sizes, age: bool, qfam: str, flow_cfg, ncov: int = NCOV, pool: bool = False, plot: bool = False, *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool, qfam: str, flow_cfg, ncov: int = NCOV, pool: bool = False, plot: bool = False, dist: bool = False, *, rngs: nnx.Rngs):
         self.st = Static(vocab_sizes, use_summ=True, use_af=age, rngs=rngs)
+        self.dist = dist
+        if dist: self.g_net0 = nnx.Linear(D_MODEL + DZ + NEVF, D_MODEL, rngs=rngs); self.g_net1 = nnx.Linear(D_MODEL, 2, rngs=rngs)   # D96: q(a_t | slot state, z, e_t)
         self.l2 = Level2(ncov, plot, rngs=rngs) if pool else None       # D91: the encoder's subplot level
         self.ercd = nnx.Embed(10, 4, rngs=rngs)                       # RECONCILECD of the tree's debut
         self.ecc = nnx.Embed(6, 3, rngs=rngs)                         # crown class at a visible record
@@ -143,7 +145,23 @@ class Encoder(nnx.Module):
         if self.l2 is not None: h = h + self.l2(B, R)
         oo = self.tr(jnp.concatenate([tok, h], 1), keep)
         mu, lv = jnp.split(self.qout(oo[:, 0]), 2, -1)
-        return mu, jnp.clip(lv, -8, 4), oo[:, 0]
+        return mu, jnp.clip(lv, -8, 4), oo[:, 0], oo[:, 1:]
+
+    def qa(self, hs, z, B, net=None):
+        """D96: q(a_t | x): hs [n, T, d] per-slot states, z [K, n, DZ] (z0 is not read) -> mean, log variance [K, n, T]. net: (g_net0, g_net1) to use
+        instead of the model's own (the DReG density's copies without gradient)."""
+        K, n = z.shape[:2]; n0, n1 = net or (self.g_net0, self.g_net1)
+        if self.f0: z = z.at[..., 0].set(0.0)
+        x = jnp.concatenate([jnp.broadcast_to(hs[None], (K,) + hs.shape), jnp.broadcast_to(z[:, :, None], (K, n, T_MAX, DZ)), jnp.broadcast_to(B['evf'][None], (K,) + B['evf'].shape)], -1)
+        o = n1(gelu(n0(x))); return o[..., 0], jnp.clip(o[..., 1], -8, 2)
+
+    def log_qa_detached(self, a, hs, z, B, iv):
+        """D96: the DReG density of a: the posterior's weights and the slot states held fixed; a and z keep their paths"""
+        sg = jax.lax.stop_gradient; nets = []
+        for mod in (self.g_net0, self.g_net1):
+            gdef, state = nnx.split(mod); nets.append(nnx.merge(gdef, jax.tree.map(sg, state)))
+        mu, lv = self.qa(sg(hs), z, B, net=nets)
+        return ((-0.5 * (a - mu) ** 2 / jnp.exp(lv) - 0.5 * lv - C2) * iv).sum(-1)
 
     def sample(self, mq, lq, c, eps):
         """K draws and their log density. eps [K, n, DZ] standard normal. Gaussian: z = e. Flow: z = (e_0, T(e_rest; c)), log q = log N(e) - log |dT/de|."""
@@ -169,11 +187,13 @@ class Generative(nnx.Module):
         self.growth = growth                                             # D92: 'flex' | 'cr' (Chapman-Richards, state form) | 'cfc' | 'crx' (am. 3: persistent regime, one change point per interval)
         if growth == 'cfcx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 5: the split per interval
         if growth == 'cftx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 10: the split per interval
-        if growth in ('crp', 'cre'):                                     # D95: Chapman-Richards, a regime kept until a recorded event (crp: for life)
+        self.dist = growth in ('crd', 'cfd')                             # D96: a tree-level disturbance latent per interval
+        if self.dist: self.g_w = nnx.Linear(D_MODEL, NEVF, rngs=rngs); self.g_fx = nnx.Param(jnp.zeros((2 + len(DMG_GROUPS) + 1,)))   # the prior's weights; what g adds to die, cut | damage | broken
+        if growth in ('crp', 'cre', 'crd'):                              # D95: Chapman-Richards, a regime kept until a recorded event (crp: for life)
             self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs); self.gra = nnx.Linear(D_MODEL, 2, rngs=rngs); self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)
-        if growth in ('cfp', 'cfe'):                                     # D95: the time-true cell, a regime kept until a recorded event (cfp: for life)
+        if growth in ('cfp', 'cfe', 'cfd'):                              # D95: the time-true cell, a regime kept until a recorded event (cfp: for life)
             self.ct_x = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_f = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_h = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_o = nnx.Linear(CFC_M, 2, rngs=rngs)
-        if growth in ('cre', 'cfe'): self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)   # the split of a flagged interval
+        if growth in ('cre', 'cfe', 'crd', 'cfd'): self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)   # the split of a flagged interval
         if growth in ('cft', 'cftx'):                                    # am. 8: a cell true to time
             self.ct_f = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_h = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_o = nnx.Linear(CFC_M, 2, rngs=rngs)
         if growth == 'crx':
@@ -197,6 +217,10 @@ class Generative(nnx.Module):
         else: self.lsH = nnx.Param(jnp.float32(-2.0))
         self.age = age
 
+    def g_prior(self, B):
+        """D96: the prior mean of a [n, T]: the fixed background plus non-negative per-tree weights on the interval's recorded event features"""
+        return G_M0 + (jax.nn.softplus(self.g_w(self.st(B)))[:, None] * B['evf']).sum(-1)
+
     def prior(self, B):
         """mean, log variance of p(z | statics); with age on, z0 ~ N(0, 1) exactly"""
         mu, lv = jnp.split(self.prior1(gelu(self.prior0(self.st(B)))), 2, -1); lv = jnp.clip(lv, -6, 3)
@@ -204,7 +228,7 @@ class Generative(nnx.Module):
             keep = jnp.ones(DZ).at[0].set(0.0); mu, lv = mu * keep, lv * keep
         return mu, lv
 
-    def decode(self, z, B, R=None):
+    def decode(self, z, B, R=None, g=None):
         """-> D, H [K, n, T] latent size paths (cumulative softplus increments), log hazards [K, n, T, 3], CR, CCLCD, damage, broken, cull logits"""
         K, n = z.shape[:2]
         if self.age: z = z.at[..., 0].set(0.0)                        # the decoder never reads z0: growth cannot be read as age
@@ -213,6 +237,8 @@ class Generative(nnx.Module):
         keep = jnp.broadcast_to(B['v'][None] > 0.5, (K, n, T_MAX)).reshape(K * n, T_MAX)
         hh = self.tr(h.reshape(K * n, T_MAX, D_MODEL), keep).reshape(K, n, T_MAX, D_MODEL); o = self.dout(hh)
         nd = len(DMG_GROUPS); sp = jax.nn.softplus
+        if self.dist:                                                  # D96: g [K, n, T], the severity of the interval ending at the slot; None: no tree is disturbed
+            iv = B['v'].at[:, 0].set(0.0); g = (jnp.zeros((K, n, T_MAX)) if g is None else g) * iv[None]
         if self.growth == 'cr':                                        # D92: a closed-form step per visit toward a ceiling above the current size
             dt = jnp.maximum(B['cov'][..., COV.index('dt')] * 10.0, 0.0) * B['v']       # years; 0 on padding: the path holds
             kk = sp(self.grk(hh)); pp = jnp.exp(jnp.clip(self.grp(B['spc']), -1.0, 1.5))
@@ -239,11 +265,12 @@ class Generative(nnx.Module):
                 xn = gate * jnp.tanh(self.cf_g(bb)) + (1 - gate) * jnp.tanh(self.cf_h(bb))
                 x = jnp.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(sp(self.cf_o(x)))
             inc = jnp.stack(inc, 2); D = jnp.cumsum(inc[..., 0] * B['v'], -1); H = jnp.cumsum(inc[..., 1] * B['v'], -1)
-        elif self.growth in ('crp', 'cre', 'cfp', 'cfe'):              # D95 (nimiwae56): a regime is kept until a recorded event (crp / cfp: for life)
-            cr_, ev_ = self.growth in ('crp', 'cre'), self.growth in ('cre', 'cfe')
+        elif self.growth in ('crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd'):   # D95 (nimiwae56): a regime is kept until a recorded event (crp / cfp: for life); D96: until the tree is disturbed, then moved by the share g
+            cr_, ev_, dd_ = self.growth in ('crp', 'cre', 'crd'), self.growth in ('cre', 'cfe'), self.dist
             dt = (jnp.maximum(B['cov'][..., COV.index('dt')], 0.0) * B['v'])[None, :, :, None] * (10.0 if cr_ else 1.0)
-            e = (B['evt'][None, :, :, None] > 0) if ev_ else jnp.zeros((1, n, T_MAX, 1), bool)
-            sf = jax.nn.sigmoid(self.evs(hh)) if ev_ else None
+            e = (B['evt'][None, :, :, None] > 0) if ev_ else (g[..., None] > 0) if dd_ else jnp.zeros((1, n, T_MAX, 1), bool)
+            sf = jax.nn.sigmoid(self.evs(hh)) if ev_ or dd_ else None
+            gg = g[..., None] if dd_ else None
             X = sp(o[:, :, 0, :2]); Xs = [X]
             if cr_:
                 lk_, le_ = self.grk(hh), self.gra(hh); lk, le, ref = lk_[:, :, 0], le_[:, :, 0], X
@@ -252,17 +279,23 @@ class Generative(nnx.Module):
                 f_, h_ = sp(self.ct_f(hh)), jnp.tanh(self.ct_h(hh)); x, f, h = jnp.tanh(self.ct_x(hh[:, :, 0])), f_[:, :, 0], h_[:, :, 0]
                 rate = lambda x_: sp(self.ct_o(x_))
             for t in range(1, T_MAX):
-                et = e[:, :, t]; d1 = jnp.where(et, sf[:, :, t] * dt[:, :, t], dt[:, :, t]) if ev_ else dt[:, :, t]; d2 = dt[:, :, t] - d1
+                et = e[:, :, t]; d1 = jnp.where(et, sf[:, :, t] * dt[:, :, t], dt[:, :, t]) if ev_ or dd_ else dt[:, :, t]; d2 = dt[:, :, t] - d1
                 if cr_:
                     step = lambda X_, d_: cr_step(X_, jnp.maximum(ref + jnp.exp(jnp.clip(le, -5.0, 6.0)), X_ + 1e-3), jnp.exp(jnp.clip(lk, -9.0, 0.7)), pp, d_)
-                    Xm = step(X, d1); lk = jnp.where(et, lk_[:, :, t], lk); le = jnp.where(et, le_[:, :, t], le); ref = jnp.where(et, Xm, ref)
+                    Xm = step(X, d1)
+                    if dd_:                                             # toward this visit's regime by the share g
+                        gt = gg[:, :, t]; ex = jnp.log(jnp.maximum(ref + jnp.exp(jnp.clip(le, -5.0, 6.0)), Xm + 1e-3) - Xm)
+                        lk = jnp.where(et, lk + gt * (lk_[:, :, t] - lk), lk); le = jnp.where(et, ex + gt * (jnp.clip(le_[:, :, t], -5.0, 6.0) - ex), le); ref = jnp.where(et, Xm, ref)
+                    else: lk = jnp.where(et, lk_[:, :, t], lk); le = jnp.where(et, le_[:, :, t], le); ref = jnp.where(et, Xm, ref)
                     step = lambda X_, d_: cr_step(X_, jnp.maximum(ref + jnp.exp(jnp.clip(le, -5.0, 6.0)), X_ + 1e-3), jnp.exp(jnp.clip(lk, -9.0, 0.7)), pp, d_)
                     X = step(Xm, d2)
                 else:
                     def part(x_, d_, f=f, h=h):
                         xm = h + (x_ - h) * jnp.exp(-f * d_ / 2); xn = h + (x_ - h) * jnp.exp(-f * d_)
                         return d_ * (rate(x_) + 4 * rate(xm) + rate(xn)) / 6, xn
-                    g1, xm_ = part(x, d1); f = jnp.where(et, f_[:, :, t], f); h = jnp.where(et, h_[:, :, t], h)
+                    g1, xm_ = part(x, d1)
+                    if dd_: gt = gg[:, :, t]; f = jnp.where(et, f + gt * (f_[:, :, t] - f), f); h = jnp.where(et, h + gt * (h_[:, :, t] - h), h)
+                    else: f = jnp.where(et, f_[:, :, t], f); h = jnp.where(et, h_[:, :, t], h)
                     g2, x = part(xm_, d2, f, h); X = X + g1 + g2
                 Xs.append(X)
             XX = jnp.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
@@ -295,7 +328,10 @@ class Generative(nnx.Module):
             inc = jnp.stack(inc, 2); D = jnp.cumsum(inc[..., 0] * B['v'], -1); H = jnp.cumsum(inc[..., 1] * B['v'], -1)
         else:
             D = jnp.cumsum(sp(o[..., 0]) * B['v'], -1); H = jnp.cumsum(sp(o[..., 1]) * B['v'], -1)
-        return D, H, jax.nn.log_softmax(o[..., 2:5], -1), jax.nn.sigmoid(o[..., 5]), o[..., 6:11], o[..., 11:11 + nd], o[..., 11 + nd], o[..., 12 + nd:15 + nd]
+        fl, dm, bk = o[..., 2:5], o[..., 11:11 + nd], o[..., 11 + nd]
+        if self.dist:                                                  # D96: a disturbed tree is more likely to die or be cut, and to show damage or a broken top
+            fx = sp(self.g_fx[...]); fl = fl + jnp.stack([jnp.zeros_like(g), fx[0] * g, fx[1] * g], -1); dm = dm + fx[2:2 + nd] * g[..., None]; bk = bk + fx[2 + nd] * g
+        return D, H, jax.nn.log_softmax(fl, -1), jax.nn.sigmoid(o[..., 5]), o[..., 6:11], dm, bk, o[..., 12 + nd:15 + nd]
 
     def height_ll(self, lHp, B):
         """log density of measured log HT given the path: Gaussian, or (D74) Student-t, nu = 4, with a scale per height method"""
@@ -312,7 +348,8 @@ class NIMIWAE70(nnx.Module):
 
     def __init__(self, vocab_sizes, age: bool = True, qfam: str = 'gauss', flow_cfg=None, height: str = 'gauss', ncov: int = NCOV, pool: bool = False, growth: str = 'flex', plot: bool = False, *, rngs: nnx.Rngs):
         self.age = age
-        self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, ncov, pool, plot, rngs=rngs)
+        self.dist = growth in ('crd', 'cfd'); self.eps_dim = DZ + (T_MAX if self.dist else 0)   # D96: the noise of the disturbance latent rides behind z's
+        self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, ncov, pool, plot, self.dist, rngs=rngs)
         self.generative = Generative(vocab_sizes, age, height, ncov, pool, growth, plot, rngs=rngs)
 
     # --- age (D70): one birth date per tree
@@ -328,9 +365,15 @@ class NIMIWAE70(nnx.Module):
         """eps [K, n, DZ] standard normal -> (lw, lw_dreg) [K, n] and z [K, n, DZ]. The end slot e and the cause f are summed out exactly.
         R: the D91 record table for pool models. aux (D93): also the draws' log DIA and log P(exists) per slot [K, n, T]."""
         enc, gen = self.encoder, self.generative
-        mq, lq, hq = enc(B, R); mp, lp = gen.prior(B); K = eps.shape[0]; T = T_MAX; ar = jnp.arange(T)
-        z, lqz = enc.sample(mq, lq, hq, eps)
-        D, H, lend, crm, ccl, dml, brl, cll = gen.decode(z, B, R)
+        mq, lq, hq, hs = enc(B, R); mp, lp = gen.prior(B); K = eps.shape[0]; T = T_MAX; ar = jnp.arange(T)
+        assert eps.shape[-1] == self.eps_dim, f'the noise has {eps.shape[-1]} columns, the model needs {self.eps_dim}'
+        z, lqz = enc.sample(mq, lq, hq, eps[..., :DZ])
+        g, lpa, lqa, lqa_d = None, 0.0, 0.0, 0.0
+        if self.dist:                                                  # D96 (nimiwae56.joint): a_t ~ q, scored against N(G_M0 + w . e_t, 1); g = clip(a, 0, 1)
+            iv = B['v'].at[:, 0].set(0.0)[None]; mua, lva = enc.qa(hs, z, B); a = mua + jnp.exp(0.5 * lva) * eps[..., DZ:]
+            lpa = ((-0.5 * (a - gen.g_prior(B)[None]) ** 2 - C2) * iv).sum(-1); lqa = ((-0.5 * (a - mua) ** 2 / jnp.exp(lva) - 0.5 * lva - C2) * iv).sum(-1)
+            lqa_d = enc.log_qa_detached(a, hs, z, B, iv); g = jnp.clip(a, 0.0, 1.0) * iv
+        D, H, lend, crm, ccl, dml, brl, cll = gen.decode(z, B, R, g)
         lDp, lHp = jnp.log(jnp.maximum(D, 1e-3)), jnp.log(jnp.maximum(H, 1.0))
         # existence: the size step at the smallest tally level, gated by breast height when age is on (D70 am. 16)
         xe = KAPPA * (lDp - B['lex'][None])
@@ -413,6 +456,6 @@ class NIMIWAE70(nnx.Module):
         if self.age:                                                   # D74: measured breast-height ages of linked site trees (zero without anchors)
             bha = jnp.maximum(self.ages(z, B) - B['l0'][None, :, None], 0.1)
             lanc = ((-0.5 * ((B['anc_y'][None] - jnp.log(bha)) / A.S_ANCHOR) ** 2 - math.log(A.S_ANCHOR) - C2) * B['anc_m'][None]).sum(-1)
-        lw = lpx + lrec + lpz - lqz + lanc
-        lw_dreg = lpx + lrec + lpz - enc.log_q_detached(z, mq, lq, hq) + lanc
+        lw = lpx + lrec + lpz - lqz + lanc + lpa - lqa
+        lw_dreg = lpx + lrec + lpz - enc.log_q_detached(z, mq, lq, hq) + lanc + lpa - lqa_d
         return (lw, lw_dreg, z, lDp, lp1) if aux else (lw, lw_dreg, z)

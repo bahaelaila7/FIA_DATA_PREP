@@ -58,6 +58,23 @@ def evt_flags(seq):
     first = seq.groupby(K_, sort=False).cumcount().to_numpy() == 0
     return ((code | ((cnt >= EVT_MIN_NB) & (lost >= EVT_LOSS * cnt))) & ~first).astype(float)
 
+G_M0 = -2.14                                   # D96: the fixed background of the disturbance latent a ~ N(G_M0 + w . e, 1): P(a > 0) = 1.61 % with no recorded event
+NEVF = len(TRT) + len(DST) - 1 + 2 * 5        # D96: the trigger's inputs: treatment shares, disturbance shares but 60, neighbour-fate shares (below / at the tally level)
+
+def trig_rules(vocab):
+    """trig of a vocabulary (D96): the recorded event features of every interval are built (the prior of the tree-level disturbance latent)"""
+    return bool((vocab or {}).get('frame', {}).get('trig'))
+
+def evf_features(seq):
+    """D96: per slot of seq (sorted by tree and date) the NEVF recorded event features of the interval ending there, all in [0, 1] and all 0 when
+    nothing is recorded: the subplot's area share of each treatment code group and of each disturbance code group but 60, then the shares of the
+    subplot's other trees (alive at the previous visit, the tree itself left out) recorded dead or cut by cause, below and at the tally level.
+    Subplot records only, no year. A tree's first slot has no interval: all 0."""
+    first = seq.groupby(K_, sort=False).cumcount().to_numpy() == 0
+    out = [seq[f'trt_s{k}'].fillna(0).to_numpy(float) for k in TRT] + [seq[f'dst_s{k}'].fillna(0).to_numpy(float) for k in DST if k != 60] + nf_channels(seq)[:2 * len(NF_GROUPS)]
+    assert len(out) == NEVF
+    return [np.where(first, 0.0, np.clip(x, 0.0, 1.0)) for x in out]
+
 def ev_rules(vocab):
     """evyr of a vocabulary (D92 am. 3): the event-year channels are model inputs"""
     return bool((vocab or {}).get('frame', {}).get('evyr'))
@@ -239,7 +256,7 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
         vocab = {c: {v: i + 1 for i, v in enumerate(sorted(seq[c].dropna().unique()))} for c in ('spcd', 'spgrpcd', 'epa_l3', 'major_spgrpcd', 'fortypcd')}
         vocab['_norm'] = {c: (float(seq[c].mean()), float(seq[c].std()) or 1.0) for c in NORM_COLS}
         fr = {k: True for k, v in (frame or {}).items() if v}
-        assert set(fr) <= {'d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool', 'evt'}, f'unknown frame rule {fr}'
+        assert set(fr) <= {'d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool', 'evt', 'trig'}, f'unknown frame rule {fr}'
         if fr: vocab['frame'] = fr                                                                    # recorded only when on: older vocabularies stay identical
     else:
         assert not frame, 'frame rules are fixed by the vocabulary (set vocab["frame"] for inference with another rule)'
@@ -249,7 +266,8 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
     plotp = plot_rules(vocab); assert pool or not plotp, 'plot-level pooling feeds the subplot level: it needs pool'
     if d90: assert {'d90_meas', 'd90_cut', 'old_list', 's0_dia', 's0_ht', 'thr_subp'} <= set(seq.columns), 'D90 frame rule on a frame without its columns (nimiwae90_frame.py)'
     if nbf: assert set(NF_RAW) <= set(seq.columns), 'neighbour fates on a frame without them (nimiwae90_frame.py)'
-    evy = ev_rules(vocab); evtr = evt_rules(vocab)
+    evy = ev_rules(vocab); evtr = evt_rules(vocab); trig = trig_rules(vocab)
+    if trig: assert set(NF_RAW) <= set(seq.columns) and {'trt_s10', 'dst_s10'} <= set(seq.columns), 'the disturbance trigger needs the d90 frame (neighbour fates) and the subplot code shares'
     if evtr: assert set(NF_RAW) <= set(seq.columns) and {'trt_s10', 'dst_s10'} <= set(seq.columns), 'the event flag needs the d90 frame (neighbour fates) and the subplot code shares'
     if evy: assert set(EV_RAW) <= set(seq.columns), 'event years on a frame without them (nimiwae92_frame.py)'
     t = (pd.to_datetime(seq.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=1) / 365.25
@@ -385,6 +403,7 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
              rcd=np.nan_to_num(rc0, nan=0).clip(0, 9).astype(int), f=f_idx, l=l_idx, cause=tree_cause, moved=tree_moved.astype(int),
              ndef=(endpos >= 0).astype(int))
     longs = ('spc', 'sp', 'l3', 'maj', 'fty', 'scl', 'phy', 'rcd', 'f', 'l', 'cause', 'moved', 'ndef')
+    if trig: X['evf'] = np.stack([mat(x) for x in evf_features(seq)], -1)                           # D96: [n, T, NEVF], what the trigger's prior reads
     if evtr: X['evt'] = mat(evt_flags(seq))                                                         # D95: a recorded event in the interval ending at the slot
     if d90: X['old_list'] = mat(seq.old_list.fillna(False).to_numpy(bool))                          # D90 item 3: stand totals use one list per visit
     T = {k: torch.tensor(np.array(v), dtype=torch.long if k in longs else torch.float32) for k, v in {**X, **S}.items()}
@@ -425,10 +444,10 @@ class NIMIWAE56(nn.Module):
     growth: 'flex' (per-slot increments from the decoder on z + context) | 'struct' (Δt · exp(vigour(z) + g(size, species) + c(context)))."""
     def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False, pool=False, evyr=False, plot=False):
         super().__init__()
-        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cre', 'cfp', 'cfe')
+        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd')
         assert growth in ('flex', 'struct') or not noise, 'the D92 growth laws have no process noise'
         s.censor, s.growth, s.noise, s.prior_ctx = censor, growth, noise, prior_ctx
-        s.pool = pool; s.plot = plot
+        s.pool = pool; s.plot = plot; s.dist = growth in ('crd', 'cfd')                              # D96: a tree-level disturbance latent per interval
         s.nbfate, s.evyr = nbfate, evyr
         nc = s.ncov = NCOV + (NNF if nbfate else 0) + (NEV if evyr else 0)                           # D90 neighbour fates, D92 event years: optional channels widen every covariate input
         d = s.d_model = d_model; s.n_layers = layers                                                  # D82: width and depth (defaults: the D55-D80 network)
@@ -451,15 +470,20 @@ class NIMIWAE56(nn.Module):
             with torch.no_grad():
                 s.grk.weight.mul_(0.1); s.grk.bias.fill_(-3.0); s.gra.weight.mul_(0.1); s.gra.bias.copy_(torch.tensor([1.6, 3.0])); s.grp.weight.fill_(0.5)   # k = 0.05 / yr, ceiling 5 in / 20 ft above the start, p = 1.65
                 s.evs.weight.mul_(0.1); s.evs.bias.zero_(); s.evc.weight.zero_(); s.evc.bias.zero_()                                        # starts with no change: one regime per tree
-        if growth in ('crp', 'cre'):                                                  # D95: Chapman-Richards with one regime per tree (crp) or a new one only at a recorded event (cre)
+        if growth in ('crp', 'cre', 'crd'):                                                  # D95: Chapman-Richards with one regime per tree (crp) or a new one only at a recorded event (cre)
             s.grk = nn.Linear(d, 2); s.gra = nn.Linear(d, 2); s.grp = nn.Embedding(nspc + 1, 2)   # a regime: log rate per year and log of the ceiling's excess (DIA, HT); log shape per species
             with torch.no_grad(): s.grk.weight.mul_(0.1); s.grk.bias.fill_(-3.0); s.gra.weight.mul_(0.1); s.gra.bias.copy_(torch.tensor([1.6, 3.0])); s.grp.weight.fill_(0.5)
-        if growth in ('cfp', 'cfe'):                                                  # D95: the time-true cell with one regime per tree (cfp) or a new one only at a recorded event (cfe)
+        if growth in ('cfp', 'cfe', 'cfd'):                                                  # D95: the time-true cell with one regime per tree (cfp) or a new one only at a recorded event (cfe)
             s.ct_x = nn.Linear(d, CFC_M); s.ct_f = nn.Linear(d, CFC_M); s.ct_h = nn.Linear(d, CFC_M); s.ct_o = nn.Linear(CFC_M, 2)   # initial state; a regime: relaxation rate and target; the growth rate
             with torch.no_grad(): s.ct_o.bias.copy_(torch.tensor([0.46, 3.37]))
-        if growth in ('cre', 'cfe'):
+        if growth in ('cre', 'cfe', 'crd', 'cfd'):
             s.evs = nn.Linear(d, 1)                                                   # the split of a flagged interval (logit)
             with torch.no_grad(): s.evs.weight.mul_(0.1); s.evs.bias.zero_()
+        if s.dist:                                                                    # D96: severity g = clip(a, 0, 1), a ~ N(G_M0 + w . e, 1) per interval
+            s.g_w = nn.Linear(d, NEVF)                                                # the prior's weights on the event features, per tree (static token); softplus: an event can only raise it
+            s.g_fx = nn.Parameter(torch.zeros(2 + len(DMG_GROUPS) + 1))               # softplus: what g adds to the logits of die, cut | each damage group | broken top
+            s.g_net = nn.Sequential(nn.Linear(d + DZ + NEVF, d), nn.GELU(), nn.Linear(d, 2))   # q(a_t | slot state, z, e_t): mean, log variance
+            with torch.no_grad(): s.g_w.weight.zero_(); s.g_w.bias.zero_(); s.g_net[-1].weight.zero_(); s.g_net[-1].bias.copy_(torch.tensor([G_M0, 0.0]))   # q starts at the background prior
         if growth in ('cft', 'cftx'):                                                 # D92 am. 8: a cell true to time (cftx, am. 10: with a split per interval). From the decoder state alone: relaxation rate and target; the size integrates a positive rate
             s.ct_f = nn.Linear(d, CFC_M); s.ct_h = nn.Linear(d, CFC_M); s.ct_o = nn.Linear(CFC_M, 2)
             with torch.no_grad(): s.ct_o.bias.copy_(torch.tensor([0.46, 3.37]))       # rates per decade: about 0.95 in and 3.4 ft, the flex start over a 5-yr interval
@@ -508,7 +532,7 @@ class NIMIWAE56(nn.Module):
         if detach: mq, lq = mq.detach(), lq.detach()
         return (-0.5 * (z - mq) ** 2 / torch.exp(lq) - 0.5 * lq - 0.5 * math.log(2 * math.pi)).sum(-1)
     def enc_params(s):
-        mods = (s.st_q, s.ercd, s.ecc, s.qin, s.qtr, s.qout) + ((s.u_net,) if s.noise else ()) + ((s.l2q,) if s.pool else ())
+        mods = (s.st_q, s.ercd, s.ecc, s.qin, s.qtr, s.qout) + ((s.u_net,) if s.noise else ()) + ((s.l2q,) if s.pool else ()) + ((s.g_net,) if s.dist else ())
         return [p for m in mods for p in m.parameters()]
     def qu(s, hs, z, params=None):
         """q(u_t | z, x_obs, r): hs [n, T, d] per-slot encoder states, z [K, n, DZ] -> μ_u, log σ²_u [K, n, T, 2].
@@ -517,6 +541,22 @@ class NIMIWAE56(nn.Module):
         x = torch.cat([hs[None].expand(K, -1, -1, -1), z[:, :, None].expand(-1, -1, T_MAX, -1)], -1)
         o = s.u_net(x) if params is None else functional_call(s.u_net, params, (x,))
         mu, lv = o.chunk(2, -1); return mu, lv.clamp(-8, 2)
+    def z_dec(s, z):
+        """the part of z the decoder (and the disturbance posterior) may read; base: all of it"""
+        return z
+    def g_prior(s, B):
+        """D96: the prior mean of a [n, T]: the fixed background plus non-negative weights (per tree) on the interval's recorded event features"""
+        return G_M0 + (F.softplus(s.g_w(s.st_p(B)))[:, None] * B['evf']).sum(-1)
+    def g_iv(s, B):
+        """D96: the intervals that carry the latent [n, T]: every valid slot but the first"""
+        iv = B['v'].clone(); iv[:, 0] = 0.0; return iv
+    def qg(s, hs, z, B, params=None):
+        """D96: q(a_t | x): hs [n, T, d] per-slot encoder states, z [K, n, DZ] -> mean, log variance [K, n, T]. params: a detached parameter
+        dict for the DReG density (stop-gradient on the weights, z keeps its path)."""
+        K = z.shape[0]
+        x = torch.cat([hs[None].expand(K, -1, -1, -1), s.z_dec(z)[:, :, None].expand(-1, -1, T_MAX, -1), B['evf'][None].expand(K, -1, -1, -1)], -1)
+        o = s.g_net(x) if params is None else functional_call(s.g_net, params, (x,))
+        return o[..., 0], o[..., 1].clamp(-8, 2)
     def q(s, B):
         m = B['mD']; cc = s.ecc(B['cc'].long().clamp(0, 5)) * B['mcc'][..., None]
         haslo = (B['mode'] == MODE['interval']).float()
@@ -544,8 +584,10 @@ class NIMIWAE56(nn.Module):
         """Noise multipliers [K, n, T, 2] = exp(σ u − σ²/2) (1 when noise is off or u is None)."""
         if not s.noise or u is None: return None
         sg = torch.exp(s.lsu); return torch.exp(sg * u - 0.5 * sg ** 2)
-    def decode(s, z, B, u=None):
+    def decode(s, z, B, u=None, g=None):
+        """g [K, n, T] (D96, crd / cfd): the severity of each interval (the one ending at the slot); None: no tree is disturbed (all 0)"""
         K, n = z.shape[:2]; mu_ = s.mult(u, B)
+        if s.dist: g = (torch.zeros(K, n, T_MAX, device=z.device) if g is None else g) * s.g_iv(B)[None]
         tok = s.st_p(B)
         h = s.din(B['cov'])[None] + s.dz(z)[:, :, None] + tok[None, :, None]
         if s.pool: h = h + s.l2p(B)[None]
@@ -579,12 +621,13 @@ class NIMIWAE56(nn.Module):
                 xn = gate * torch.tanh(s.cf_g(bb)) + (1 - gate) * torch.tanh(s.cf_h(bb))
                 x = torch.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(F.softplus(s.cf_o(x)))
             inc = torch.stack(inc, 2); D, H = torch.cumsum(inc[..., 0] * B['v'], -1), torch.cumsum(inc[..., 1] * B['v'], -1)
-        elif s.growth in ('crp', 'cre', 'cfp', 'cfe'):                                # D95: a regime is kept until a recorded event (crp / cfp: for life)
-            cr_, ev_ = s.growth in ('crp', 'cre'), s.growth in ('cre', 'cfe')
+        elif s.growth in ('crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd'):                  # D95: a regime is kept until a recorded event (crp / cfp: for life); D96: until the tree is disturbed, then moved by the share g
+            cr_, ev_, dd_ = s.growth in ('crp', 'cre', 'crd'), s.growth in ('cre', 'cfe'), s.dist
             assert not ev_ or 'evt' in B, 'the growth forms cre / cfe need the event flag: build with the frame rule evt'
             dt = (B['cov'][..., COV.index('dt')].clamp(min=0.0) * B['v'])[None, :, :, None] * (10.0 if cr_ else 1.0)   # years (Chapman-Richards) or decades (cell); 0 on padding
-            e = (B['evt'][None, :, :, None] > 0) if ev_ else torch.zeros(1, n, T_MAX, 1, dtype=torch.bool, device=z.device)   # crp / cfp read no flag: nothing ever changes
-            sf = torch.sigmoid(s.evs(hh)) if ev_ else None                                    # [K, n, T, 1]
+            e = (B['evt'][None, :, :, None] > 0) if ev_ else (g[..., None] > 0) if dd_ else torch.zeros(1, n, T_MAX, 1, dtype=torch.bool, device=z.device)   # crp / cfp read no flag: nothing ever changes
+            sf = torch.sigmoid(s.evs(hh)) if ev_ or dd_ else None                             # [K, n, T, 1]
+            gg = g[..., None] if dd_ else None                                                # [K, n, T, 1]
             X = F.softplus(o[:, :, 0, :2]); Xs = [X]
             if cr_:
                 lk_, le_ = s.grk(hh), s.gra(hh); lk, le, ref = lk_[:, :, 0], le_[:, :, 0], X     # the regime: log rate, log excess of the ceiling over ref (the size where the regime began)
@@ -597,9 +640,14 @@ class NIMIWAE56(nn.Module):
                     xm = h + (x_ - h) * torch.exp(-f * d_ / 2); xn = h + (x_ - h) * torch.exp(-f * d_)
                     return d_ * (rate(x_) + 4 * rate(xm) + rate(xn)) / 6, xn
             for t in range(1, T_MAX):
-                et = e[:, :, t]; d1 = torch.where(et, sf[:, :, t] * dt[:, :, t], dt[:, :, t].expand(K, -1, -1)) if ev_ else dt[:, :, t]; d2 = dt[:, :, t] - d1
-                if cr_:
+                et = e[:, :, t]; d1 = torch.where(et, sf[:, :, t] * dt[:, :, t], dt[:, :, t].expand(K, -1, -1)) if ev_ or dd_ else dt[:, :, t]; d2 = dt[:, :, t] - d1
+                if cr_ and dd_:                                                              # toward this visit's regime by the share g: the log rate, and the log excess of the ceiling over the size at the change
+                    Xm = step(X, d1); gt = gg[:, :, t]; ex = torch.log(torch.maximum(ref + torch.exp(le.clamp(-5.0, 6.0)), Xm + 1e-3) - Xm)
+                    lk = torch.where(et, lk + gt * (lk_[:, :, t] - lk), lk); le = torch.where(et, ex + gt * (le_[:, :, t].clamp(-5.0, 6.0) - ex), le); ref = torch.where(et, Xm, ref); X = step(Xm, d2)
+                elif cr_:
                     Xm = step(X, d1); lk = torch.where(et, lk_[:, :, t], lk); le = torch.where(et, le_[:, :, t], le); ref = torch.where(et, Xm, ref); X = step(Xm, d2)
+                elif dd_:                                                                    # the relaxation rate and the target move by the share g; the state carries on
+                    g1, xm_ = part(x, d1); gt = gg[:, :, t]; f = torch.where(et, f + gt * (f_[:, :, t] - f), f); h = torch.where(et, h + gt * (h_[:, :, t] - h), h); g2, x = part(xm_, d2); X = X + g1 + g2
                 else:
                     g1, xm_ = part(x, d1); f = torch.where(et, f_[:, :, t], f); h = torch.where(et, h_[:, :, t], h); g2, x = part(xm_, d2); X = X + g1 + g2
                 Xs.append(X)
@@ -638,7 +686,10 @@ class NIMIWAE56(nn.Module):
             D, H = torch.cumsum(dD * B['v'], -1), torch.cumsum(dH * B['v'], -1)
         else:
             D, H = s.struct_paths(z, B, tok, mu_)
-        return D, H, torch.log_softmax(o[..., 2:5], -1), torch.sigmoid(o[..., 5]), o[..., 6:11], o[..., 11:11 + nd], o[..., 11 + nd], o[..., 12 + nd:15 + nd]
+        fl, dm, bk = o[..., 2:5], o[..., 11:11 + nd], o[..., 11 + nd]
+        if s.dist:                                                                    # D96: a disturbed tree is more likely to die or be cut in the interval, and to show damage or a broken top at its end
+            fx = F.softplus(s.g_fx); fl = fl + torch.stack([torch.zeros_like(g), fx[0] * g, fx[1] * g], -1); dm = dm + fx[2:2 + nd] * g[..., None]; bk = bk + fx[2 + nd] * g
+        return D, H, torch.log_softmax(fl, -1), torch.sigmoid(o[..., 5]), o[..., 6:11], dm, bk, o[..., 12 + nd:15 + nd]
     def struct_paths(s, z, B, tok, mu_=None):
         """D_0 = softplus(g0(z, tree)); D_t = D_{t-1} + Δt_t · exp(vigour(z) + g(log D_{t-1}, log H_{t-1}, species) + c(context_t)); HT likewise."""
         K, n = z.shape[:2]
@@ -667,7 +718,14 @@ class NIMIWAE56(nn.Module):
             vv = B['v'][None, :, :, None]
             lpu = ((-0.5 * u ** 2 - c2) * vv).sum((-1, -2))
             lqu = ((-0.5 * (u - muu) ** 2 / torch.exp(lvu) - 0.5 * lvu - c2) * vv).sum((-1, -2))
-        D, H, lend, crm, ccl, dml, brl, cll = s.decode(z, B, u)
+        g, a, lpa, lqa = None, None, 0.0, 0.0
+        if s.dist:                                                                                  # D96: a_t ~ q, scored against N(G_M0 + w . e_t, 1); g = clip(a, 0, 1)
+            iv = s.g_iv(B)[None]; ch = getattr(s, '_cache', None)
+            if ch and 'ga' in ch: a, mua, lva = ch['ga']                                               # the age grid: one draw set for every grid value
+            else: mua, lva = s.qg(hs, z, B); a = mua + torch.exp(0.5 * lva) * torch.randn_like(mua)
+            lpa = ((-0.5 * (a - s.g_prior(B)[None]) ** 2 - c2) * iv).sum(-1); lqa = ((-0.5 * (a - mua) ** 2 / torch.exp(lva) - 0.5 * lva - c2) * iv).sum(-1)
+            g = a.clamp(0.0, 1.0) * iv
+        D, H, lend, crm, ccl, dml, brl, cll = s.decode(z, B, u, g) if s.dist else s.decode(z, B, u)
         T = T_MAX; ar = torch.arange(T, device=z.device)
         lDp, lHp = torch.log(D.clamp(min=1e-3)), torch.log(H.clamp(min=1.0))
         xe = KAPPA * (lDp - B['lex'][None])                                                             # qualifies at the smallest level
@@ -730,14 +788,19 @@ class NIMIWAE56(nn.Module):
         lrec = lcr + lcc + ldm + lbk + lcl
         lpz = (-0.5 * (z - mp) ** 2 / torch.exp(lp) - 0.5 * lp - c2).sum(-1)
         lxt = s.extra_lw(lDp, z, B, mp, lp)                                                             # D70 hook; base model: 0
-        lw = lpx + lrec + lpz - lqz + lpu - lqu + lxt
+        lw = lpx + lrec + lpz - lqz + lpu - lqu + lxt + lpa - lqa
         out = dict(lw=lw, lpost=lj - lpx[..., None, None], D=D, H=H, p1=torch.exp(lp1), lsdisc=s.lsdisc, z=z, u=u, born=born)
+        if s.dist: out.update(g=g, a=a)
         if dreg:
             lqu_d = 0.0
             if s.noise:                                                                               # stop-gradient on encoder-2 weights and slot states; z keeps its path
                 muu_d, lvu_d = s.qu(hs.detach(), z, params={k: v.detach() for k, v in s.u_net.named_parameters()})
                 lqu_d = ((-0.5 * (u - muu_d) ** 2 / torch.exp(lvu_d) - 0.5 * lvu_d - c2) * B['v'][None, :, :, None]).sum((-1, -2))
-            out['lw_dreg'] = lpx + lrec + lpz - s.log_qz(z, mq, lq, detach=True) + lpu - lqu_d + lxt
+            lqa_d = 0.0
+            if s.dist:                                                                                # stop-gradient on the posterior's weights and slot states; a and z keep their paths
+                mua_d, lva_d = s.qg(hs.detach(), z, B, params={k: v.detach() for k, v in s.g_net.named_parameters()})
+                lqa_d = ((-0.5 * (a - mua_d) ** 2 / torch.exp(lva_d) - 0.5 * lva_d - c2) * s.g_iv(B)[None]).sum(-1)
+            out['lw_dreg'] = lpx + lrec + lpz - s.log_qz(z, mq, lq, detach=True) + lpu - lqu_d + lxt + lpa - lqa_d
         return out
 
 def make_model(vocab, censor='known', growth='flex', noise=True, prior_ctx=False):

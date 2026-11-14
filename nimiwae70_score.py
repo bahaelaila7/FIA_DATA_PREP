@@ -1,5 +1,5 @@
 """D70 scoring shared by the dev eval and the cross-validation. Needs no database, so it runs on a GPU machine from the bundle."""
-import sys, os
+import sys, os, math
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, pandas as pd, torch
 import nimiwae56 as M, nimiwae70 as A
@@ -147,10 +147,10 @@ def readings95(m, val, n_trees=20000, K=4, seed=0):
     try:
         for i in range(0, n, 512):
             sl = slice(i, i + 512); s = {k: v.to(dev) for k, v in M.sub(B, sl).items()}; z = torch.randn(K, s['v'].shape[0], M.DZ, device=dev); m.decode(z, s); hh = cap['hh']
-            if m.growth in ('cfp', 'cfe'):                                                       # the first regime: relaxation per decade, the DIA rate at the initial state and at the target
+            if m.growth in ('cfp', 'cfe', 'cfd'):                                                       # the first regime: relaxation per decade, the DIA rate at the initial state and at the target
                 x0, h0 = torch.tanh(m.ct_x(hh[:, :, 0])), torch.tanh(m.ct_h(hh[:, :, 0])); r_ = lambda x_: F.softplus(m.ct_o(x_))[..., 0]
                 G_.append(torch.stack([F.softplus(m.ct_f(hh[:, :, 0])).mean(-1), r_(x0), r_(h0)], -1).reshape(-1, 3).cpu())
-            if m.growth in ('crp', 'cre'): T_.append(torch.cat([torch.exp(m.grk(hh[:, :, 0]).clamp(-9.0, 0.7)), torch.exp(m.gra(hh[:, :, 0]).clamp(-5.0, 6.0))], -1).reshape(-1, 4).cpu())
+            if m.growth in ('crp', 'cre', 'crd'): T_.append(torch.cat([torch.exp(m.grk(hh[:, :, 0]).clamp(-9.0, 0.7)), torch.exp(m.gra(hh[:, :, 0]).clamp(-5.0, 6.0))], -1).reshape(-1, 4).cpu())
             if not ev_: continue
             fl = ((evt[sl] * valid[sl]) > 0).to(dev)[None].expand(K, -1, -1); sf = torch.sigmoid(m.evs(hh)[..., 0])
             if m.growth == 'cre': par = m.grk(hh)[..., 0]                                         # the DIA log rate each visit's state would set
@@ -174,6 +174,76 @@ def readings95(m, val, n_trees=20000, K=4, seed=0):
             p2 = torch.cat(P_).numpy(); out['split_vs_recorded_year'] = dict(n=int(len(p2)), mean_abs_diff=float(np.abs(p2[:, 0] - p2[:, 1]).mean()), corr=float(np.corrcoef(p2[:, 0], p2[:, 1])[0, 1]) if p2[:, 0].std() > 0 and p2[:, 1].std() > 0 else None)
     return out
 
+ABRUPT96 = [0, 2, 3, 4, 6]        # columns of the damage tensor (M.DMG_GROUPS order): insect, fire, animal, abiotic, human
+HANDLE_BAR = 0.05                 # D96: at most this posterior share of g > 0 on intervals with no recorded event (three times the background)
+
+@torch.no_grad()
+def readings96(m, val, n_trees=20000, K=100, seed=0, bs=256):
+    """D96 readings of crd / cfd on a sample of held trees with their production evidence; every share is a posterior share (K draws from q,
+    self-normalised weights). `quiet_on_share` is the handle bar's quantity: the share with g > 0 over intervals with no recorded event.
+    by_context: the same and the mean g, with the prior's P(a > 0), where the subplot records a treatment code, a disturbance code, or
+    neighbours lost by cause. damage: g on intervals whose two ends carry a damage record, where an abrupt agent is newly recorded against
+    where none is, once as is and once with the tree's damage records hidden from the encoder (does growth alone find it). prior_weights: the
+    per-tree weights on each event feature. moves: the split and how far the regime moved, at draws with g > 0. induce: g set to 1 against 0
+    in the last recorded interval, on the posterior draws: P(die), P(cut), P(abrupt damage) there and the DIA growth of the next interval."""
+    assert m.dist; torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
+    B, _, sq = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; n = B['v'].shape[0]; nd = len(M.DMG_GROUPS); cap = {}
+    nt, ns = len(M.TRT), len(M.DST) - 1; G5 = len(M.NF_GROUPS)
+    hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0])); acc = {k: [] for k in ('iv', 'pg', 'mg', 'pr', 'pgm', 'evf', 'dnew', 'dboth', 'w8', 'sp', 'mv', 'ind')}
+    try:
+        for i in range(0, n, bs):
+            b = {k: v.to(dev) for k, v in M.sub(B, slice(i, i + bs)).items()}; iv = m.g_iv(b)
+            o = m.joint(b, K); w = torch.softmax(o['lw'], 0); g = o['g']; hh = cap['hh']                       # [K, n], [K, n, T], [K, n, T, d]
+            pg = (w[..., None] * (g > 0)).sum(0); mg = (w[..., None] * g).sum(0)
+            pr = 0.5 * torch.erfc(-m.g_prior(b) / math.sqrt(2.0))                                             # the prior's P(a > 0)
+            bm = dict(b); bm['dmg'] = torch.zeros_like(b['dmg']); bm['m_dmg'] = torch.zeros_like(b['m_dmg'])    # the tree's damage records hidden
+            om = m.joint(bm, K); pgm = (torch.softmax(om['lw'], 0)[..., None] * (om['g'] > 0)).sum(0)
+            ab = b['dmg'][..., ABRUPT96].amax(-1) * b['m_dmg']; both = b['m_dmg'][:, 1:] * b['m_dmg'][:, :-1]
+            dnew = torch.cat([torch.zeros_like(ab[:, :1]), ((ab[:, 1:] > 0) & (ab[:, :-1] == 0)).float() * both], 1); dboth = torch.cat([torch.zeros_like(ab[:, :1]), both], 1)
+            # the split and the regime's move at draws with g > 0 (the DIA log rate for crd, the mean |target| for cfd)
+            sf = torch.sigmoid(m.evs(hh)[..., 0]); par = m.grk(hh)[..., :1] if m.growth == 'crd' else torch.tanh(m.ct_h(hh)); reg = par[:, :, 0]; mv = torch.zeros_like(g)
+            for t in range(1, M.T_MAX):
+                d_ = g[:, :, t, None] * (par[:, :, t] - reg); mv[:, :, t] = d_.abs().mean(-1); reg = reg + d_
+            on = (g > 0) & (iv[None] > 0); wt = w[..., None].expand_as(g)[on]
+            acc['sp'].append(torch.stack([sf[on], wt], 1).cpu()); acc['mv'].append(torch.stack([mv[on], g[on], wt], 1).cpu())
+            # induce: the last recorded interval (the one ending at the tree's last visible record), g = 1 against 0 on the same draws
+            l = b['l']; ar = torch.arange(b['v'].shape[0], device=dev); ok = (l >= 1) & (l + 1 < M.T_MAX) & (b['v'].gather(1, (l + 1).clamp(max=M.T_MAX - 1)[:, None])[:, 0] > 0)
+            g1 = torch.zeros_like(g); g1[:, ar, l] = 1.0; o0, o1 = m.decode(o['z'], b, g=torch.zeros_like(g)), m.decode(o['z'], b, g=g1)
+            pick = lambda x, j: (w * x[:, ar, j]).sum(0)                                                       # posterior mean at slot j
+            l1 = (l + 1).clamp(max=M.T_MAX - 1); ind = []
+            for oo in (o0, o1):
+                lend, dml, D = oo[2], oo[5], oo[0]
+                ind += [pick(lend[..., 1].exp(), l), pick(lend[..., 2].exp(), l), pick(1 - torch.prod(1 - torch.sigmoid(dml[..., ABRUPT96]), -1), l), (w * (D[:, ar, l1] - D[:, ar, l])).sum(0)]
+            quiet_l = (b['evf'][ar, l].sum(-1) == 0).float()
+            acc['ind'].append(torch.stack(ind + [quiet_l, ok.float()], 1).cpu())
+            for k_, v_ in (('iv', iv), ('pg', pg), ('mg', mg), ('pr', pr), ('pgm', pgm), ('evf', b['evf']), ('dnew', dnew), ('dboth', dboth)): acc[k_].append(v_.cpu())
+            acc['w8'].append(F.softplus(m.g_w(m.st_p(b))).cpu())
+    finally: hk.remove()
+    C = {k: torch.cat(v).numpy() for k, v in acc.items()}; iv = C['iv'] > 0; e = C['evf']; qq = lambda x: {f'q{p}': float(np.quantile(x, p / 100)) for p in (10, 50, 90)} if len(x) else None
+    def row(mask): mk = iv & mask; return dict(n=int(mk.sum()), on_share=float(C['pg'][mk].mean()), mean_g=float(C['mg'][mk].mean()), prior_on=float(C['pr'][mk].mean())) if mk.any() else dict(n=0)
+    quiet = e.sum(-1) == 0; ctx = dict(none=quiet, treatment_code=e[..., :nt].sum(-1) > 0, disturbance_code=e[..., nt:nt + ns].sum(-1) > 0)
+    for j, gname in enumerate(M.NF_GROUPS): ctx[f'neighbours_lost_{gname}'] = (e[..., nt + ns + j] + e[..., nt + ns + G5 + j]) > 0
+    out = dict(growth=m.growth, trees=int(n), draws=K, background=float(0.5 * math.erfc(-M.G_M0 / math.sqrt(2.0))), handle_bar=HANDLE_BAR,
+               quiet_on_share=row(quiet).get('on_share'), handle_ok=bool(row(quiet).get('on_share', 1.0) <= HANDLE_BAR), all_intervals=row(np.ones_like(quiet)), by_context={k: row(v) for k, v in ctx.items()})
+    db = iv & (C['dboth'] > 0); dn = db & (C['dnew'] > 0); do = db & ~(C['dnew'] > 0)
+    out['damage'] = dict(intervals_with_records_at_both_ends=int(db.sum()), newly_abrupt=int(dn.sum()),
+                         on_share=dict(newly_abrupt=float(C['pg'][dn].mean()) if dn.any() else None, not_new=float(C['pg'][do].mean()) if do.any() else None),
+                         on_share_damage_hidden=dict(newly_abrupt=float(C['pgm'][dn].mean()) if dn.any() else None, not_new=float(C['pgm'][do].mean()) if do.any() else None))
+    names = [f'trt{c}' for c in M.TRT] + [f'dst{c}' for c in M.DST if c != 60] + [f'nb_{g_}_{l_}' for l_ in ('below', 'at') for g_ in M.NF_GROUPS]
+    out['prior_weights'] = {nm: dict(mean=float(C['w8'][:, j].mean()), q10=float(np.quantile(C['w8'][:, j], 0.1)), q90=float(np.quantile(C['w8'][:, j], 0.9))) for j, nm in enumerate(names)}
+    wq = lambda x, w_, p: float(x[np.argsort(x)][min(np.searchsorted(np.cumsum(w_[np.argsort(x)]) / w_.sum(), p), len(x) - 1)]) if len(x) else None      # weighted quantile
+    sp_, mv_ = C['sp'], C['mv']
+    out['moves'] = dict(draws_on=int(len(sp_)), split={f'q{p}': wq(sp_[:, 0], sp_[:, 1], p / 100) for p in (10, 50, 90)}, regime_move={f'q{p}': wq(mv_[:, 0], mv_[:, 2], p / 100) for p in (10, 50, 90)},
+                        severity={f'q{p}': wq(mv_[:, 1], mv_[:, 2], p / 100) for p in (10, 50, 90)}, share_full=float((mv_[:, 2] * (mv_[:, 1] >= 1)).sum() / mv_[:, 2].sum()) if len(mv_) else None)
+    I = C['ind']; okI = I[:, 9] > 0
+    def ind_row(mask):
+        mk = okI & mask
+        if not mk.any(): return dict(n=0)
+        x = I[mk]; return dict(n=int(mk.sum()), p_die=[float(x[:, 0].mean()), float(x[:, 4].mean())], p_cut=[float(x[:, 1].mean()), float(x[:, 5].mean())], p_abrupt_damage=[float(x[:, 2].mean()), float(x[:, 6].mean())],
+                               next_dia_growth_in=[float(x[:, 3].mean()), float(x[:, 7].mean())], next_growth_ratio_median=float(np.median(x[:, 7] / np.maximum(x[:, 3], 1e-6))))
+    out['induce'] = dict(note='each pair: g = 0, then g = 1 in the last recorded interval', all=ind_row(np.ones(len(I), bool)), no_recorded_event=ind_row(I[:, 8] > 0), recorded_event=ind_row(I[:, 8] == 0))
+    return out
+
 @torch.no_grad()
 def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     """D92 readings of a cr / cfc model on a sample of trees, latents from the prior (z ~ N(0, 1); z0 is not read by the decoder).
@@ -183,7 +253,7 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     crx (am. 3): the split's quantiles; the size of the change in the DIA log rate in intervals with a recorded disturbance or treatment code
         against those without (the change is free: does the model spend it on recorded events?); the tree's rate and ceiling excess; with
         the event-year inputs, the predicted split against the recorded disturbance year's position."""
-    if m.growth in ('crp', 'cre', 'cfp', 'cfe'): return readings95(m, val, n_trees, K, seed)
+    if m.growth in ('crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd'): return readings95(m, val, n_trees, K, seed)
     if m.growth not in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'): return {}
     torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
     B, _, _ = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; cap = {}
