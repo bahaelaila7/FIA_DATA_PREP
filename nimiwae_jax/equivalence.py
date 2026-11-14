@@ -125,7 +125,7 @@ if __name__ == '__main__':
             print(f'frame {sorted(fr)} (cov {Bf_["cov"].shape[-1]}' + (f', {int((Bf_["nbi"] > 0).sum())} neighbour records read' if 'nbi' in Bf_ else '') + '):', end=' '); ok &= check(tm, Bf_)['pass']
         # D92: the growth laws, on the frame with the subplot level and the neighbour fates
         Bg, vg, _ = A.build(b, frame=dict(d90=True, nbfate=True, pool=True)); A.apply_coupling(Bg, cp); A.apply_corr_miss(Bg, 0.05, 0.4); A.apply_tail(Bg, dict(N=0.9, P=0.7))
-        for g_ in ('cr', 'cfc', 'crx', 'cfcx'):
+        for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft'):
             torch.manual_seed(0); tm = _perturb(A.make_model(vg, age=True, q='flow', height='t', growth=g_))
             print(f'growth {g_} (pool + nbfate):', end=' '); ok &= check(tm, Bg)['pass']
         if 'ev_d_yr' in tr.columns:                                    # D92 am. 3: the change-point law with the event-year channels
