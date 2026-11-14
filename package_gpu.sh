@@ -167,7 +167,7 @@ print('' if c is None or (c.get('undecided') and not c.get('adopt')) else (c.get
   case "$BASE" in pool) BF="--d90 1 --pool 1 --nohand 1";; pool_nf) BF="--d90 1 --nbfate 1 --pool 1";; ref) BF="--d90 1 --nbfate 1";;
     *) echo "D92 needs its base: run POST=d91 first (out/d91_compare.json); if D91 left an arm inconclusive ('undecided' there), set D92_BASE=pool|pool_nf|ref"; exit 1;; esac
   [ -f "out/d91_$BASE/f0_age1/model_e60.pt" ] || { echo "missing out/d91_$BASE/f0_age1/model_e60.pt (the D92 reference run)"; exit 1; }
-  ARMS92=${D92_ARMS:-crx crx_yr cr cfc cft cfcx cfcx_yr}                  # am. 3 / 5 / 8: the seven arms; D92_ARMS="crx cr" runs or compares fewer (finished arms are skipped anyway)
+  ARMS92=${D92_ARMS:-crx crx_yr cr cfc cft cftx cftx_yr cfcx cfcx_yr}     # am. 3 / 5 / 8 / 10: the nine arms; D92_ARMS="crx cr" runs or compares fewer (finished arms are skipped anyway)
 fi
 if [ "$PROBE" = d92 ]; then
   python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 frame"; exit 1; }
@@ -175,7 +175,8 @@ if [ "$PROBE" = d92 ]; then
   echo "D92 on fold 0 (JAX): arms $ARMS92 on the frame rules of d91_$BASE ($BF), 60 epochs; ${P92:=${P_D92:-1}} at a time"
   for x in $ARMS92; do case "$x" in crx) echo "crx --growth crx $BF";; crx_yr) echo "crx_yr --growth crx --evyr 1 $BF";; cr) echo "cr --growth cr $BF";; cfc) echo "cfc --growth cfc $BF";;
     cfcx) echo "cfcx --growth cfcx $BF";; cfcx_yr) echo "cfcx_yr --growth cfcx --evyr 1 $BF";; cft) echo "cft --growth cft $BF";;
-    *) echo "unknown D92 arm $x (crx, crx_yr, cr, cfc, cft, cfcx, cfcx_yr)" >&2; exit 1;; esac; done > out/.d92_arms || exit 1
+    cftx) echo "cftx --growth cftx $BF";; cftx_yr) echo "cftx_yr --growth cftx --evyr 1 $BF";;
+    *) echo "unknown D92 arm $x (crx, crx_yr, cr, cfc, cft, cftx, cftx_yr, cfcx, cfcx_yr)" >&2; exit 1;; esac; done > out/.d92_arms || exit 1
   cat out/.d92_arms | xargs -P "$P92" -L 1 --process-slot-var=SLOT bash -c \
     'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d92_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts '"$CK"' --backend jax --device '"$D"' --threads '"$N"' "$@"' \
     || { echo "an arm stopped or FAILED: see out/d92_*/f0_age1/run.log; rerun PROBE=d92 (finished epochs are kept)"; exit 1; }

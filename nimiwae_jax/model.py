@@ -159,7 +159,8 @@ class Generative(nnx.Module):
     def __init__(self, vocab_sizes, age: bool, height: str, ncov: int = NCOV, pool: bool = False, growth: str = 'flex', *, rngs: nnx.Rngs):
         self.growth = growth                                             # D92: 'flex' | 'cr' (Chapman-Richards, state form) | 'cfc' | 'crx' (am. 3: persistent regime, one change point per interval)
         if growth == 'cfcx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 5: the split per interval
-        if growth == 'cft':                                              # am. 8: a cell true to time
+        if growth == 'cftx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 10: the split per interval
+        if growth in ('cft', 'cftx'):                                    # am. 8: a cell true to time
             self.ct_f = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_h = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_o = nnx.Linear(CFC_M, 2, rngs=rngs)
         if growth == 'crx':
             self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs); self.gra = nnx.Linear(D_MODEL, 2, rngs=rngs); self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)
@@ -224,14 +225,19 @@ class Generative(nnx.Module):
                 xn = gate * jnp.tanh(self.cf_g(bb)) + (1 - gate) * jnp.tanh(self.cf_h(bb))
                 x = jnp.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(sp(self.cf_o(x)))
             inc = jnp.stack(inc, 2); D = jnp.cumsum(inc[..., 0] * B['v'], -1); H = jnp.cumsum(inc[..., 1] * B['v'], -1)
-        elif self.growth == 'cft':                                     # D92 am. 8: exact relaxation of the state; the size integrates a positive rate (Simpson) (nimiwae56)
+        elif self.growth in ('cft', 'cftx'):                           # D92 am. 8 (cftx, am. 10: with a split): exact relaxation of the state; the size integrates a positive rate (Simpson) (nimiwae56)
             dt = (jnp.maximum(B['cov'][..., COV.index('dt')], 0.0) * B['v'])[None, :, :, None]
             f_, h_ = sp(self.ct_f(hh)), jnp.tanh(self.ct_h(hh)); rate = lambda x_: sp(self.ct_o(x_))
             x = h_[:, :, 0]; Xs = [sp(o[:, :, 0, :2])]
+            def part(x_, f, h, d):
+                xm = h + (x_ - h) * jnp.exp(-f * d / 2); xn = h + (x_ - h) * jnp.exp(-f * d)
+                return d * (rate(x_) + 4 * rate(xm) + rate(xn)) / 6, xn
+            sf = jax.nn.sigmoid(self.evs(hh)) if self.growth == 'cftx' else None
             for t in range(1, T_MAX):
-                e1, e2 = jnp.exp(-f_[:, :, t] * dt[:, :, t] / 2), jnp.exp(-f_[:, :, t] * dt[:, :, t])
-                xm = h_[:, :, t] + (x - h_[:, :, t]) * e1; xn = h_[:, :, t] + (x - h_[:, :, t]) * e2
-                Xs.append(Xs[-1] + dt[:, :, t] * (rate(x) + 4 * rate(xm) + rate(xn)) / 6); x = xn
+                if sf is None: g, x = part(x, f_[:, :, t], h_[:, :, t], dt[:, :, t])
+                else:
+                    g1, xm_ = part(x, f_[:, :, t - 1], h_[:, :, t - 1], sf[:, :, t] * dt[:, :, t]); g2, x = part(xm_, f_[:, :, t], h_[:, :, t], (1 - sf[:, :, t]) * dt[:, :, t]); g = g1 + g2
+                Xs.append(Xs[-1] + g)
             XX = jnp.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
         elif self.growth == 'cfcx':                                    # D92 am. 5: the cell over s dt on the previous visit's state, then over (1 - s) dt on this visit's (nimiwae56)
             dt = jnp.maximum(B['cov'][..., COV.index('dt')], 0.0); x = jnp.zeros((K, n, CFC_M)); inc = []
