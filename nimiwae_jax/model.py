@@ -158,12 +158,13 @@ class Generative(nnx.Module):
 
     def __init__(self, vocab_sizes, age: bool, height: str, ncov: int = NCOV, pool: bool = False, growth: str = 'flex', *, rngs: nnx.Rngs):
         self.growth = growth                                             # D92: 'flex' | 'cr' (Chapman-Richards, state form) | 'cfc' | 'crx' (am. 3: persistent regime, one change point per interval)
+        if growth == 'cfcx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 5: the split per interval
         if growth == 'crx':
             self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs); self.gra = nnx.Linear(D_MODEL, 2, rngs=rngs); self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)
             self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs); self.evc = nnx.Linear(D_MODEL, 4, rngs=rngs)
         if growth == 'cr':
             self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs); self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)   # rate per year; log shape per species
-        if growth == 'cfc':
+        if growth in ('cfc', 'cfcx'):
             self.cf_b = nnx.Linear(CFC_M + D_MODEL, CFC_M, rngs=rngs); self.cf_f = nnx.Linear(CFC_M, CFC_M, rngs=rngs)
             self.cf_g = nnx.Linear(CFC_M, CFC_M, rngs=rngs); self.cf_h = nnx.Linear(CFC_M, CFC_M, rngs=rngs); self.cf_o = nnx.Linear(CFC_M, 2, rngs=rngs)
         self.st = Static(vocab_sizes, use_summ=False, use_af=False, rngs=rngs)   # prior / decoder token: no tree-own information (B10)
@@ -220,6 +221,19 @@ class Generative(nnx.Module):
                 bb = jnp.tanh(self.cf_b(jnp.concatenate([x, hh[:, :, t]], -1))); gate = jax.nn.sigmoid(-self.cf_f(bb) * dt[None, :, t, None])
                 xn = gate * jnp.tanh(self.cf_g(bb)) + (1 - gate) * jnp.tanh(self.cf_h(bb))
                 x = jnp.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(sp(self.cf_o(x)))
+            inc = jnp.stack(inc, 2); D = jnp.cumsum(inc[..., 0] * B['v'], -1); H = jnp.cumsum(inc[..., 1] * B['v'], -1)
+        elif self.growth == 'cfcx':                                    # D92 am. 5: the cell over s dt on the previous visit's state, then over (1 - s) dt on this visit's (nimiwae56)
+            dt = jnp.maximum(B['cov'][..., COV.index('dt')], 0.0); x = jnp.zeros((K, n, CFC_M)); inc = []
+            sf = jax.nn.sigmoid(self.evs(hh)[..., 0])
+            def cell(x_, h_, d_):
+                bb = jnp.tanh(self.cf_b(jnp.concatenate([x_, h_], -1))); gate = jax.nn.sigmoid(-self.cf_f(bb) * d_[..., None])
+                return gate * jnp.tanh(self.cf_g(bb)) + (1 - gate) * jnp.tanh(self.cf_h(bb))
+            for t in range(T_MAX):
+                if t == 0: xn = cell(x, hh[:, :, 0], jnp.broadcast_to(dt[None, :, 0], (K, n))); it = sp(self.cf_o(xn))
+                else:
+                    xm = cell(x, hh[:, :, t - 1], sf[:, :, t] * dt[None, :, t]); xn = cell(xm, hh[:, :, t], (1 - sf[:, :, t]) * dt[None, :, t])
+                    it = sf[:, :, t, None] * sp(self.cf_o(xm)) + (1 - sf[:, :, t, None]) * sp(self.cf_o(xn))
+                x = jnp.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(it)
             inc = jnp.stack(inc, 2); D = jnp.cumsum(inc[..., 0] * B['v'], -1); H = jnp.cumsum(inc[..., 1] * B['v'], -1)
         else:
             D = jnp.cumsum(sp(o[..., 0]) * B['v'], -1); H = jnp.cumsum(sp(o[..., 1]) * B['v'], -1)

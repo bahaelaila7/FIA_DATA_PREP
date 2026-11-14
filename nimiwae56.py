@@ -362,7 +362,7 @@ class NIMIWAE56(nn.Module):
     growth: 'flex' (per-slot increments from the decoder on z + context) | 'struct' (Δt · exp(vigour(z) + g(size, species) + c(context)))."""
     def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False, pool=False, evyr=False):
         super().__init__()
-        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx')
+        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx', 'cfcx')
         assert growth in ('flex', 'struct') or not noise, 'the D92 growth laws have no process noise'
         s.censor, s.growth, s.noise, s.prior_ctx = censor, growth, noise, prior_ctx
         s.pool = pool
@@ -388,9 +388,12 @@ class NIMIWAE56(nn.Module):
             with torch.no_grad():
                 s.grk.weight.mul_(0.1); s.grk.bias.fill_(-3.0); s.gra.weight.mul_(0.1); s.gra.bias.copy_(torch.tensor([1.6, 3.0])); s.grp.weight.fill_(0.5)   # k = 0.05 / yr, ceiling 5 in / 20 ft above the start, p = 1.65
                 s.evs.weight.mul_(0.1); s.evs.bias.zero_(); s.evc.weight.zero_(); s.evc.bias.zero_()                                        # starts with no change: one regime per tree
-        if growth == 'cfc':                                                           # D92: closed-form continuous-time cell between the transformer and the increments
+        if growth in ('cfc', 'cfcx'):                                                 # D92: closed-form continuous-time cell between the transformer and the increments (cfcx, am. 5: with a split per interval)
             s.cf_b = nn.Linear(CFC_M + d, CFC_M); s.cf_f = nn.Linear(CFC_M, CFC_M); s.cf_g = nn.Linear(CFC_M, CFC_M); s.cf_h = nn.Linear(CFC_M, CFC_M); s.cf_o = nn.Linear(CFC_M, 2)
             with torch.no_grad(): s.cf_o.bias.copy_(torch.tensor([-0.5, 1.5]))        # the increments start where flex starts
+            if growth == 'cfcx':
+                s.evs = nn.Linear(d, 1)                                               # the split (logit) per interval
+                with torch.no_grad(): s.evs.weight.mul_(0.1); s.evs.bias.zero_()
         if growth == 'struct':                                                        # shared responses + per-tree vigour
             s.gv = nn.Linear(DZ, 2)                                                   # vigour (log scale) for DIA, HT
             s.gs = nn.Sequential(nn.Linear(2 + 8, 32), nn.GELU(), nn.Linear(32, 2))   # size response: [log D_prev, log H_prev, species emb]
@@ -497,6 +500,19 @@ class NIMIWAE56(nn.Module):
                 bb = torch.tanh(s.cf_b(torch.cat([x, hh[:, :, t]], -1))); gate = torch.sigmoid(-s.cf_f(bb) * dt[None, :, t, None])
                 xn = gate * torch.tanh(s.cf_g(bb)) + (1 - gate) * torch.tanh(s.cf_h(bb))
                 x = torch.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(F.softplus(s.cf_o(x)))
+            inc = torch.stack(inc, 2); D, H = torch.cumsum(inc[..., 0] * B['v'], -1), torch.cumsum(inc[..., 1] * B['v'], -1)
+        elif s.growth == 'cfcx':                                                      # D92 am. 5: the cell over s dt on the previous visit's state, then over (1 - s) dt on this visit's
+            dt = B['cov'][..., COV.index('dt')].clamp(min=0.0); x = torch.zeros(K, n, CFC_M, device=z.device); inc = []
+            sf = torch.sigmoid(s.evs(hh)[..., 0])                                            # [K, n, T]
+            def cell(x_, h_, d_):
+                bb = torch.tanh(s.cf_b(torch.cat([x_, h_], -1))); gate = torch.sigmoid(-s.cf_f(bb) * d_[..., None])
+                return gate * torch.tanh(s.cf_g(bb)) + (1 - gate) * torch.tanh(s.cf_h(bb))
+            for t in range(T_MAX):
+                if t == 0: xn = cell(x, hh[:, :, 0], dt[None, :, 0]); it = F.softplus(s.cf_o(xn))    # the first slot: one step, as cfc
+                else:
+                    xm = cell(x, hh[:, :, t - 1], sf[:, :, t] * dt[None, :, t]); xn = cell(xm, hh[:, :, t], (1 - sf[:, :, t]) * dt[None, :, t])
+                    it = sf[:, :, t, None] * F.softplus(s.cf_o(xm)) + (1 - sf[:, :, t, None]) * F.softplus(s.cf_o(xn))   # the first term: growth up to the split
+                x = torch.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(it)
             inc = torch.stack(inc, 2); D, H = torch.cumsum(inc[..., 0] * B['v'], -1), torch.cumsum(inc[..., 1] * B['v'], -1)
         elif s.growth == 'flex':
             dD, dH = F.softplus(o[..., 0]), F.softplus(o[..., 1])

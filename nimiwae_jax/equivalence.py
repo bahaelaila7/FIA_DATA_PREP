@@ -125,12 +125,13 @@ if __name__ == '__main__':
             print(f'frame {sorted(fr)} (cov {Bf_["cov"].shape[-1]}' + (f', {int((Bf_["nbi"] > 0).sum())} neighbour records read' if 'nbi' in Bf_ else '') + '):', end=' '); ok &= check(tm, Bf_)['pass']
         # D92: the growth laws, on the frame with the subplot level and the neighbour fates
         Bg, vg, _ = A.build(b, frame=dict(d90=True, nbfate=True, pool=True)); A.apply_coupling(Bg, cp); A.apply_corr_miss(Bg, 0.05, 0.4); A.apply_tail(Bg, dict(N=0.9, P=0.7))
-        for g_ in ('cr', 'cfc', 'crx'):
+        for g_ in ('cr', 'cfc', 'crx', 'cfcx'):
             torch.manual_seed(0); tm = _perturb(A.make_model(vg, age=True, q='flow', height='t', growth=g_))
             print(f'growth {g_} (pool + nbfate):', end=' '); ok &= check(tm, Bg)['pass']
         if 'ev_d_yr' in tr.columns:                                    # D92 am. 3: the change-point law with the event-year channels
             By, vy, _ = A.build(b, frame=dict(d90=True, pool=True, nohand=True, evyr=True)); A.apply_coupling(By, cp); A.apply_corr_miss(By, 0.05, 0.4); A.apply_tail(By, dict(N=0.9, P=0.7))
-            torch.manual_seed(0); tm = _perturb(A.make_model(vy, age=True, q='flow', height='t', growth='crx'))
-            print(f'growth crx + event years (pool, nohand; cov {By["cov"].shape[-1]}, {int((By["cov"][..., -5] > 0).sum())} dated disturbance slots):', end=' '); ok &= check(tm, By)['pass']
+            for g_ in ('crx', 'cfcx'):
+                torch.manual_seed(0); tm = _perturb(A.make_model(vy, age=True, q='flow', height='t', growth=g_))
+                print(f'growth {g_} + event years (pool, nohand; cov {By["cov"].shape[-1]}, {int((By["cov"][..., -5] > 0).sum())} dated disturbance slots):', end=' '); ok &= check(tm, By)['pass']
     print('optimizer:', end=' '); ok &= check_optimizer()['pass']
     print('equivalence', 'PASS' if ok else 'FAIL'); sys.exit(0 if ok else 1)
