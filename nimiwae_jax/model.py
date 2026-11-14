@@ -64,17 +64,26 @@ class Level2(nnx.Module):
     """nimiwae56.Level2 (D91 stage A): per tree, a state per visit from the pooled records of the OTHER trees on its subplot at that visit.
     R [1 + records, len(NB_F)] is the context's record table (row 0 = padding); B['nbi'] [n, T, M] indexes it (0 = none)."""
 
-    def __init__(self, ncov: int, *, rngs: nnx.Rngs):
+    def __init__(self, ncov: int, plot: bool = False, *, rngs: nnx.Rngs):
+        self.plot = plot                                                    # D93: also the records of the plot's other subplots; R is then (R, PV, species)
         self.phi0 = nnx.Linear(len(NB_F), D_MODEL, rngs=rngs); self.phi1 = nnx.Linear(D_MODEL, D_MODEL, rngs=rngs)
-        self.inp = nnx.Linear(D_MODEL + 2 + ncov, D_MODEL, rngs=rngs)
+        self.inp = nnx.Linear(D_MODEL + 2 + ncov + ((D_MODEL + 2) if plot else 0), D_MODEL, rngs=rngs)
+        if plot: self.phip0 = nnx.Linear(len(NB_F) + 1, D_MODEL, rngs=rngs); self.phip1 = nnx.Linear(D_MODEL, D_MODEL, rngs=rngs)
         self.tr = Transformer(layers=1, rngs=rngs)
         self.out = nnx.Linear(D_MODEL, D_MODEL, rngs=rngs)
 
     def __call__(self, B, R):
+        if self.plot: R, PV, SPC = R
         i = B['nbi']; m = (i > 0).astype(jnp.float32)[..., None]            # [n, T, M, 1]
         e = self.phi1(gelu(self.phi0(R[i])))                                # every neighbour record embedded
         cnt = m.sum(2); mean = (e * m).sum(2) / jnp.maximum(cnt, 1.0)       # mean over the records present
-        x = self.inp(jnp.concatenate([mean, B['nbc'][..., None], (cnt > 0).astype(jnp.float32), B['cov']], -1))
+        feats = [mean, B['nbc'][..., None], (cnt > 0).astype(jnp.float32), B['cov']]
+        if self.plot:                                                       # D93 (nimiwae56.Level2): the other subplots' records with "same species as this tree"
+            j = PV[B['pvi']]; mp = (j > 0).astype(jnp.float32)[..., None]
+            same = (SPC[j] == B['spcd_raw'][:, None, None]).astype(jnp.float32)[..., None] * mp
+            ep = self.phip1(gelu(self.phip0(jnp.concatenate([R[j], same], -1)))); cp = mp.sum(2)
+            feats += [(ep * mp).sum(2) / jnp.maximum(cp, 1.0), B['pvc'][..., None], (cp > 0).astype(jnp.float32)]
+        x = self.inp(jnp.concatenate(feats, -1))
         return self.out(self.tr(x, B['v'] > 0.5))
 
 
@@ -104,9 +113,9 @@ class Encoder(nnx.Module):
     """q(z | x_obs, r, c): a bidirectional transformer over a tree token and every slot's inputs. Optionally (D73) the non-age dimensions go
     through a conditional spline flow on the tree token; z0 (age) stays a separate Gaussian, so the exact age grid keeps working."""
 
-    def __init__(self, vocab_sizes, age: bool, qfam: str, flow_cfg, ncov: int = NCOV, pool: bool = False, *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool, qfam: str, flow_cfg, ncov: int = NCOV, pool: bool = False, plot: bool = False, *, rngs: nnx.Rngs):
         self.st = Static(vocab_sizes, use_summ=True, use_af=age, rngs=rngs)
-        self.l2 = Level2(ncov, rngs=rngs) if pool else None             # D91: the encoder's subplot level
+        self.l2 = Level2(ncov, plot, rngs=rngs) if pool else None       # D91: the encoder's subplot level
         self.ercd = nnx.Embed(10, 4, rngs=rngs)                       # RECONCILECD of the tree's debut
         self.ecc = nnx.Embed(6, 3, rngs=rngs)                         # crown class at a visible record
         self.qin = nnx.Linear(ncov + NQ + 4 + 3 + NDQ, D_MODEL, rngs=rngs)
@@ -156,7 +165,7 @@ class Encoder(nnx.Module):
 class Generative(nnx.Module):
     """p(z | statics) and p(x | z, c): the conditional prior, the decoder (never sees the tree's own records), and the likelihood's scales."""
 
-    def __init__(self, vocab_sizes, age: bool, height: str, ncov: int = NCOV, pool: bool = False, growth: str = 'flex', *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool, height: str, ncov: int = NCOV, pool: bool = False, growth: str = 'flex', plot: bool = False, *, rngs: nnx.Rngs):
         self.growth = growth                                             # D92: 'flex' | 'cr' (Chapman-Richards, state form) | 'cfc' | 'crx' (am. 3: persistent regime, one change point per interval)
         if growth == 'cfcx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 5: the split per interval
         if growth == 'cftx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 10: the split per interval
@@ -171,7 +180,7 @@ class Generative(nnx.Module):
             self.cf_b = nnx.Linear(CFC_M + D_MODEL, CFC_M, rngs=rngs); self.cf_f = nnx.Linear(CFC_M, CFC_M, rngs=rngs)
             self.cf_g = nnx.Linear(CFC_M, CFC_M, rngs=rngs); self.cf_h = nnx.Linear(CFC_M, CFC_M, rngs=rngs); self.cf_o = nnx.Linear(CFC_M, 2, rngs=rngs)
         self.st = Static(vocab_sizes, use_summ=False, use_af=False, rngs=rngs)   # prior / decoder token: no tree-own information (B10)
-        self.l2 = Level2(ncov, rngs=rngs) if pool else None             # D91: the decoder's subplot level (other trees' records only)
+        self.l2 = Level2(ncov, plot, rngs=rngs) if pool else None       # D91: the decoder's subplot level (other trees' records only)
         self.prior0 = nnx.Linear(D_MODEL, D_MODEL, rngs=rngs); self.prior1 = nnx.Linear(D_MODEL, 2 * DZ, rngs=rngs)
         self.din = nnx.Linear(ncov, D_MODEL, rngs=rngs); self.dz = nnx.Linear(DZ, D_MODEL, rngs=rngs)
         self.tr = Transformer(rngs=rngs)
@@ -269,10 +278,10 @@ class NIMIWAE70(nnx.Module):
     """The joint model. `joint(B, eps)` returns the IWAE log weights, the DReG log weights and the draws, exactly as nimiwae56.NIMIWAE56.joint
     with nimiwae70.NIMIWAE70's hooks (birth gate, gated cut-off term, anchors, height model, flow)."""
 
-    def __init__(self, vocab_sizes, age: bool = True, qfam: str = 'gauss', flow_cfg=None, height: str = 'gauss', ncov: int = NCOV, pool: bool = False, growth: str = 'flex', *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool = True, qfam: str = 'gauss', flow_cfg=None, height: str = 'gauss', ncov: int = NCOV, pool: bool = False, growth: str = 'flex', plot: bool = False, *, rngs: nnx.Rngs):
         self.age = age
-        self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, ncov, pool, rngs=rngs)
-        self.generative = Generative(vocab_sizes, age, height, ncov, pool, growth, rngs=rngs)
+        self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, ncov, pool, plot, rngs=rngs)
+        self.generative = Generative(vocab_sizes, age, height, ncov, pool, growth, plot, rngs=rngs)
 
     # --- age (D70): one birth date per tree
     def ages(self, z, B):
@@ -283,9 +292,9 @@ class NIMIWAE70(nnx.Module):
         t = B['cov'][..., A.ITYR] * 20.0                              # years since 2000, from measurement dates
         return al[..., None] + (t - jnp.take_along_axis(t, B['la'][:, None], 1))[None]
 
-    def joint(self, B, eps, R=None):
+    def joint(self, B, eps, R=None, aux=False):
         """eps [K, n, DZ] standard normal -> (lw, lw_dreg) [K, n] and z [K, n, DZ]. The end slot e and the cause f are summed out exactly.
-        R: the D91 record table for pool models."""
+        R: the D91 record table for pool models. aux (D93): also the draws' log DIA and log P(exists) per slot [K, n, T]."""
         enc, gen = self.encoder, self.generative
         mq, lq, hq = enc(B, R); mp, lp = gen.prior(B); K = eps.shape[0]; T = T_MAX; ar = jnp.arange(T)
         z, lqz = enc.sample(mq, lq, hq, eps)
@@ -374,4 +383,4 @@ class NIMIWAE70(nnx.Module):
             lanc = ((-0.5 * ((B['anc_y'][None] - jnp.log(bha)) / A.S_ANCHOR) ** 2 - math.log(A.S_ANCHOR) - C2) * B['anc_m'][None]).sum(-1)
         lw = lpx + lrec + lpz - lqz + lanc
         lw_dreg = lpx + lrec + lpz - enc.log_q_detached(z, mq, lq, hq) + lanc
-        return lw, lw_dreg, z
+        return (lw, lw_dreg, z, lDp, lp1) if aux else (lw, lw_dreg, z)

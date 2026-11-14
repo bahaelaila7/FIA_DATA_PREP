@@ -583,6 +583,30 @@ if len(sys.argv) > 1:
     mf = A.make_model(vf); af = mf.ages(zf, Bf).detach()[0].numpy(); ti, po = sf_._tid.to_numpy(), sf_._pos.to_numpy(); sa = sf_.assign(a=af[ti, po], yr=(pd.to_datetime(sf_.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=365.25))
     r_ = sa.groupby(M.K_).apply(lambda g: float(((g.a - g.a.iloc[0]) - (g.yr - g.yr.iloc[0])).abs().max()), include_groups=False).max()
     check('frame: age steps equal elapsed time from the dates', r_ < 0.01, f'max error {r_:.4f} yr')
+# 28. D93 on the real frame: plot-level pooling reads the plot's other subplots and nothing of the tree's own; practice copies and their targets
+if len(sys.argv) > 1 and 'd90_cut' in sq0:
+    tr93 = pd.read_parquet(f'{sys.argv[1]}/seq.parquet', filters=[('split', '==', 'train')]); pk93 = sorted(tr93.plot_key.unique())[:120]; f93 = tr93[tr93.plot_key.isin(pk93)]
+    c93 = M.set_context(f93); B93, v93, s93 = A.build(f93, frame=dict(d90=True, pool=True, nohand=True, plotpool=True)); B93b, _, _ = A.build(f93, frame=dict(d90=True, pool=True, nohand=True))
+    ti, po = s93._tid.to_numpy(), s93._pos.to_numpy(); rk = c93._rk.assign(_r=np.arange(1, len(c93._rk) + 1)); P4 = M.SUBP_K[:4] + ['invyr']; grp = {k_: g_ for k_, g_ in rk.groupby(P4)}
+    PV, pvi = c93.PV.numpy(), B93['pvi'].numpy()[ti, po]; pvc = np.round(np.expm1(B93['pvc'].numpy()[ti, po] * 3)).astype(int); bad = own = 0
+    for i_ in np.random.default_rng(0).choice(len(s93), 3000, replace=False):
+        r_ = s93.iloc[i_]; g_ = grp.get(tuple(int(r_[c]) for c in P4)); want = set() if g_ is None else set(g_[g_.subp != r_.subp]._r); got = set(int(x) for x in PV[pvi[i_]] if x > 0)
+        bad += (got != want if len(want) <= M.NP_M else not (got <= want and len(got) == M.NP_M)) or pvc[i_] != len(want); own += any(int(c93._rk.subp.iloc[x - 1]) == int(r_.subp) for x in got)
+    check('D93 plot level: each slot reads exactly the records of the plot\'s other subplots at that visit (3,000 slots against brute force), never one of its own subplot; every other tensor as without the rule',
+          bad == 0 and own == 0 and all(torch.equal(B93[k_], B93b[k_]) for k_ in B93b) and set(B93) - set(B93b) == {'pvi', 'pvc', 'spcd_raw'}, f'{bad} wrong, {own} own-subplot reads; {float((B93["pvi"] > 0).float().sum() / B93["v"].sum()):.2f} of slots have such records')
+    torch.manual_seed(0); m93 = A.make_model(v93, age=True, q='flow', height='t'); m93b = A.make_model({**v93, 'frame': {'d90': True, 'pool': True, 'nohand': True}}, age=True, q='flow', height='t')
+    sb93 = M.sub(B93, slice(0, 48)); o93 = m93.l2p(sb93)
+    with torch.no_grad():
+        for p_ in m93.l2p.parameters(): p_.add_(0.05 * torch.randn_like(p_))
+        o1 = m93.l2p(sb93); s2 = dict(sb93); s2['spcd_raw'] = sb93['spcd_raw'] + 1; s3 = dict(sb93); s3['pvi'] = torch.zeros_like(sb93['pvi'])
+        rd = float((o1 - m93.l2p(s2)).abs().max()) > 1e-6 and float((o1 - m93.l2p(s3)).abs().max()) > 1e-6
+    check('D93 plot level: only the subplot level\'s input widens; its output starts at zero (the model without it); it reads the species flag and the records',
+          m93.l2p.inp.in_features == m93b.l2p.inp.in_features + m93.d_model + 2 and not hasattr(m93b.l2p, 'phip') and float(o93.abs().max()) == 0.0 and rd and m93.plot and not m93b.plot)
+    pc93 = A.practice_tensors(f93, v93, log=lambda *x: None); bz93 = M.bench_sizes(f93, interval=False); hz = bz93[bz93.hidden & bz93.dia.notna()]
+    check('D93 practice copies: one per benchmark lineage; a hidden sized record is scored and not visible; hidden existence 1 at hidden records, 0 at dropped FALSE labels',
+          pc93['v'].shape[0] == bz93[M.K_].drop_duplicates().shape[0] and int(pc93['p_mD'].sum()) == len(hz) and float((pc93['p_mD'] * pc93['mD']).sum()) == 0.0
+          and float((pc93['p_mD'] * (1 - pc93['p_E'])).sum()) == 0.0 and int(((pc93['p_mE'] > 0) & (pc93['p_E'] == 0)).sum()) == int((bz93.truth_E == 0).sum())
+          and float((pc93['p_mE'] * pc93['real']).sum()) == 0.0, f'{pc93["v"].shape[0]} copies, {int(pc93["p_mD"].sum())} hidden sizes, {int(((pc93["p_mE"] > 0) & (pc93["p_E"] == 0)).sum())} hidden FALSE')
 p4 = torch.nn.Parameter(torch.tensor([3.0, -2.0])); s4 = A.ScheduleFreeAdamW([p4], lr=0.1, wd=0.0, warmup=1)
 for t_ in range(5): s4.zero_grad(); (0.5 * (p4 ** 2).sum()).backward(); s4.step()
 y4 = p4.detach().clone()

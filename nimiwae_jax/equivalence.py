@@ -24,7 +24,7 @@ def check(tm, B, K=4, seed=0, log=print):
     torch.manual_seed(seed); noise = torch.randn(K, B['v'].shape[0], M.DZ)
     torch.manual_seed(seed); o = tm.joint(B, K, dreg=True)              # PyTorch's first random draw is exactly `noise`
     Bj = TR.to_device(B); eps = jnp.asarray(noise.numpy())
-    R_ = jnp.asarray(M.CONTEXT.R.numpy()) if getattr(tm, 'pool', False) else None             # D91: the record table (PyTorch reads M.CONTEXT)
+    R_ = TR.record_tables(tm)                                                                 # D91 / D93: the record tables (PyTorch reads M.CONTEXT)
     gdef, params, rest = nnx.split(m, nnx.Param, ...)
     f = lambda p: nnx.merge(gdef, p, rest).joint(Bj, eps, R_)
     lw, lwd, z = jax.jit(f)(params)
@@ -86,6 +86,28 @@ def _perturb(tm, seed=1):
     return tm
 
 
+def check_pred(tm, Bc, K=4, seed=0, log=print):
+    """D93 am. 1: the predictive score of practice copies and its gradient to the generative parameters, PyTorch (from joint's lw, D, p1)
+    against the JAX trainer's pred_score."""
+    tm.eval(); m = W.from_torch(tm); n = Bc['v'].shape[0]
+    torch.manual_seed(seed); noise = torch.randn(K, n, M.DZ); torch.manual_seed(seed); o = tm.joint(Bc, K, dreg=True)
+    w = torch.softmax(o['lw'], 0)[..., None]; lD = torch.log(o['D'].clamp(min=1e-3)); mu = (w * lD).sum(0)
+    var = (w * (lD - mu[None]) ** 2).sum(0) + Bc['p_var'] + torch.exp(2 * tm.lsdisc)
+    sD = -0.5 * ((Bc['p_lD'] - mu) ** 2 / var + torch.log(var) + math.log(2 * math.pi)) * Bc['p_mD']
+    pe = (w * o['p1']).sum(0).clamp(1e-4, 1 - 1e-4); sE = (Bc['p_E'] * torch.log(pe) + (1 - Bc['p_E']) * torch.log1p(-pe)) * Bc['p_mE']
+    st = (sD + sE).sum(-1); pid = {id(x) for x in tm.enc_params()}; th = [(k, x) for k, x in tm.named_parameters() if id(x) not in pid]
+    gt = dict(zip([k for k, _ in th], torch.autograd.grad(st.mean(), [x for _, x in th], allow_unused=True)))
+    R_ = TR.record_tables(tm); Bj = TR.to_device(Bc); eps = jnp.asarray(noise.numpy()); gdef, params, rest = nnx.split(m, nnx.Param, ...)
+    sj = TR.pred_score(m, Bj, eps, R_); g = jax.grad(lambda p: TR.pred_score(nnx.merge(gdef, p, rest), Bj, eps, R_).mean())(params); jg = W.torch_layout(nnx.merge(gdef, g, rest))
+    worst, name = 0.0, None
+    for k_, g_ in gt.items():
+        if k_ not in jg or g_ is None: continue
+        r = _rel(jg[k_], g_.numpy())
+        if r > worst: worst, name = r, k_
+    R = dict(score=_rel(sj, st.detach()), grad=worst, grad_worst=name, mean_score=float(np.asarray(sj).mean()), hidden_sizes=int(Bc['p_mD'].sum()), hidden_existence=int(Bc['p_mE'].sum()))
+    R['pass'] = bool(R['score'] < 2e-4 and R['grad'] < 5e-3); log(json.dumps(R)); return R
+
+
 if __name__ == '__main__':
     # a real batch: trees of a few TRAIN plots with linked site trees, HTCD and anchors attached exactly as the D74 cross-validation does
     import pandas as pd
@@ -119,10 +141,10 @@ if __name__ == '__main__':
     # D90 / D91 frame rules, when the frame has their columns: neighbour fates, the subplot level with and without the hand-built inputs
     if 'd90_cut' in tr.columns:
         full = tr[tr.plot_key.isin(set(plots))].merge(pd.read_parquet(f'{data}/ht_refs.parquet'), on=k, how='left'); M.set_context(full)
-        for fr in (dict(d90=True, nbfate=True), dict(d90=True, pool=True, nohand=True), dict(d90=True, nbfate=True, pool=True)):
+        for fr in (dict(d90=True, nbfate=True), dict(d90=True, pool=True, nohand=True), dict(d90=True, nbfate=True, pool=True), dict(d90=True, pool=True, nohand=True, plotpool=True)):
             Bf_, vf_, _ = A.build(b, frame=fr); A.apply_coupling(Bf_, cp); A.apply_corr_miss(Bf_, 0.05, 0.4); A.apply_tail(Bf_, dict(N=0.9, P=0.7))
             torch.manual_seed(0); tm = _perturb(A.make_model(vf_, age=True, q='flow', height='t'))
-            print(f'frame {sorted(fr)} (cov {Bf_["cov"].shape[-1]}' + (f', {int((Bf_["nbi"] > 0).sum())} neighbour records read' if 'nbi' in Bf_ else '') + '):', end=' '); ok &= check(tm, Bf_)['pass']
+            print(f'frame {sorted(fr)} (cov {Bf_["cov"].shape[-1]}' + (f', {int((Bf_["nbi"] > 0).sum())} neighbour records read' if 'nbi' in Bf_ else '') + (f', {int((Bf_["pvi"] > 0).sum())} slots with other subplots\' records' if 'pvi' in Bf_ else '') + '):', end=' '); ok &= check(tm, Bf_)['pass']
         # D92: the growth laws, on the frame with the subplot level and the neighbour fates
         Bg, vg, _ = A.build(b, frame=dict(d90=True, nbfate=True, pool=True)); A.apply_coupling(Bg, cp); A.apply_corr_miss(Bg, 0.05, 0.4); A.apply_tail(Bg, dict(N=0.9, P=0.7))
         for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'):
@@ -133,5 +155,10 @@ if __name__ == '__main__':
             for g_ in ('crx', 'cfcx', 'cftx'):
                 torch.manual_seed(0); tm = _perturb(A.make_model(vy, age=True, q='flow', height='t', growth=g_))
                 print(f'growth {g_} + event years (pool, nohand; cov {By["cov"].shape[-1]}, {int((By["cov"][..., -5] > 0).sum())} dated disturbance slots):', end=' '); ok &= check(tm, By)['pass']
+        # D93: the predictive term on practice copies (the subplot level with the plot's other subplots)
+        vp_ = dict(vf_); vp_['age_coupling'] = cp; vp_['miss_eps'] = 0.05; vp_['miss_rho'] = 0.4; vp_['age_tail'] = dict(N=0.9, P=0.7)
+        Bc_ = A.practice_tensors(full, vp_, d74=True, d76=True, d85=True, age=True, log=lambda *x: None)
+        torch.manual_seed(0); tm = _perturb(A.make_model(vf_, age=True, q='flow', height='t'))
+        print(f'predictive score ({Bc_["v"].shape[0]} practice copies, frame {sorted(vf_["frame"])}):', end=' '); ok &= check_pred(tm, Bc_)['pass']
     print('optimizer:', end=' '); ok &= check_optimizer()['pass']
     print('equivalence', 'PASS' if ok else 'FAIL'); sys.exit(0 if ok else 1)

@@ -38,9 +38,11 @@ def run(a):
     if arch: qc['arch'] = arch                                                                # D82: recorded only off the default, so older run folders still match
     if a.d85: qc['d85'] = True                                                                 # D85: the same rule
     if a.censor != 'known': qc['censor'] = a.censor                                            # D89: recorded only off the default
-    frame = {k: True for k, v in (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr)) if v}   # D90 / D91: frame rules, recorded only when on
+    frame = {k: True for k, v in (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr), ('plotpool', a.plotpool)) if v}   # D90 / D91: frame rules, recorded only when on
     if frame: qc['frame'] = frame
     if a.growth != 'flex': qc['growth'] = a.growth                                             # D92: recorded only off the default
+    if a.k != 32: qc['k'] = a.k                                                               # D94: recorded only off the default
+    if a.pred: qc['pred'] = True; assert a.backend == 'jax', 'the D93 predictive term is in the JAX trainer only'   # D93
     assert a.backend == 'torch' or arch is None, 'the JAX port covers the default network only (--backend torch for --layers / --width)'
     if os.path.exists(f'{d}/q.json'): assert {'d74': False, 'backend': 'torch', 'd76': False, **json.load(open(f'{d}/q.json'))} == qc, f'{d} holds a run with another setup: {open(f"{d}/q.json").read()}'
     elif os.path.exists(f'{d}/run.log'): assert a.q == 'gauss' and not a.d74 and a.backend == 'torch' and not a.d76, f'{d} holds a run from before D73 (Gaussian q, no D74, PyTorch)'
@@ -108,7 +110,7 @@ def run(a):
     trainer = A.train
     if a.backend == 'jax':                                                                    # D75: the same training in JAX; scoring stays in PyTorch
         from nimiwae_jax import train as JT; trainer = JT.train
-    t0 = time.time(); trainer(fit, epochs=max(ckpts), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=pr, age=bool(a.age), device=a.device, opt_name='sf', on_epoch=hook, q=qc['q'], flow=qc['flow'], d74=bool(a.d74), state_path=sp, d76=bool(a.d76), arch=arch, d85=bool(a.d85), **({'extend': True} if a.extend else {}), **({'censor': a.censor} if a.censor != 'known' else {}), **({'frame': frame} if frame else {}), **({'growth': a.growth} if a.growth != 'flex' else {}), stop=stop)
+    t0 = time.time(); trainer(fit, epochs=max(ckpts), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=pr, age=bool(a.age), device=a.device, opt_name='sf', on_epoch=hook, q=qc['q'], flow=qc['flow'], d74=bool(a.d74), state_path=sp, d76=bool(a.d76), arch=arch, d85=bool(a.d85), **({'extend': True} if a.extend else {}), **({'censor': a.censor} if a.censor != 'known' else {}), **({'frame': frame} if frame else {}), **({'growth': a.growth} if a.growth != 'flex' else {}), **({'pred': True} if a.pred else {}), stop=stop)
     json.dump(dict(seconds=time.time() - t0), open(f'{d}/done.json', 'w')); pr(f'done {time.time() - t0:.0f} s')
 
 def rescore(a):
@@ -458,6 +460,64 @@ def rescore91(a):
     R = dict(size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held))   # D92 readings (the first: the registered diagnostic)
     json.dump(R, open(f'{d}/readings92_e{ep}.json', 'w'), indent=1, default=float); print(json.dumps(R, indent=1, default=float))
 
+def rescore93(a):
+    """D93 ruler (no training): the run's checkpoint on the fold's held plots AND the VAL plots, 3 scoring seeds -> RUN/f0_age1/rows93_e{epoch}.parquet
+    (the labelled benchmarks' instance rows), design93_e{epoch}.parquet (the pre-debut slots of subplot-level trees: P(exists), sharpness, width)
+    and ruler93_e{epoch}.json (the design check by distance, the D92 readings)."""
+    ep = a.compare_epoch or 60; d = f'{a.rescore93}/f{a.fold}_age1'; out, des = f'{d}/rows93_e{ep}.parquet', f'{d}/design93_e{ep}.parquet'
+    if all(os.path.exists(x) and os.path.getmtime(x) >= os.path.getmtime(f'{d}/model_e{ep}.pt') for x in (out, des, f'{d}/ruler93_e{ep}.json')): print('already done', out); return
+    tr = pd.read_parquet(f'{a.data}/seq.parquet', filters=[('split', 'in', ['train', 'val'])]).merge(pd.read_parquet(f'{a.data}/ht_refs.parquet'), on=M.K_ + ['invyr'], how='left')
+    held_k, _, _ = split_plots(sorted(tr[tr.split == 'train'].plot_key.unique()), a.fold); held = tr[tr.plot_key.isin(set(held_k)) | (tr.split == 'val')]; del tr
+    assert not (set(held[held.split == 'val'].plot_key) & set(held[held.split == 'train'].plot_key)), 'a plot is in two splits'
+    m, _ = S.load(d, f'model_e{ep}.pt'); m.to(a.device)
+    if M.pool_rules(m.vocab)[0]: M.set_context(held)
+    print(f'[rescore93 {a.rescore93}] plots: held {held[held.split == "train"].plot_key.nunique():,}, val {held[held.split == "val"].plot_key.nunique():,}', flush=True)
+    rows = []
+    for seed in (0, 1, 2):
+        r = S.rows91(m, held, seed=seed); rows.append(r)
+        print(f'[rescore93 {a.rescore93}] seed {seed}: ' + ', '.join(f'{b} {v:.4f}' for b, v in r.groupby('bench').loss.mean().items()), flush=True)
+    rows = pd.concat(rows); rows.to_parquet(out + '.tmp'); os.replace(out + '.tmp', out)
+    slots, R = S.design_rows(m, held); slots.to_parquet(des + '.tmp'); os.replace(des + '.tmp', des)
+    R = dict(design=R, size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held))
+    json.dump(R, open(f'{d}/ruler93_e{ep}.json', 'w'), indent=1, default=float); print(json.dumps(R['design'], indent=1, default=float))
+
+def compare93(a):
+    """D93 bars (registered): arms OUT/d93_{pp,pred,pp_pred} against the reference run --ref93 at epoch 60 on the D93 ruler (rows93: held + VAL
+    plots). No harm as D91 (G1 from the checkpoints' age rows); gain: 5th percentile of the gain above 0 on E1 or size. Walk pp, pred, pp_pred.
+    Readings: sharpness and width on the pre-debut slots of subplot-level trees (paired), the design check. An arm that passes while its
+    P(exists) leaves the microplot range where the reference's does not is flagged and not adopted here. Writes OUT/d93_compare.json."""
+    ep = a.compare_epoch or 60; K = M.K_ + ['invyr', 'bench']; rng = np.random.default_rng(0); refn = a.ref93; assert refn, '--ref93 RUN (the reference run folder name under OUT)'
+    # --arms NAME[@EPOCH],...: the arms in their walk order, each at its own epoch (default: the reference's, --compare-epoch); D94 uses it
+    spec = [x.split('@') for x in (a.arms or 'd93_pp,d93_pred,d93_pp_pred').split(',')]; ORDER = tuple(x[0] for x in spec); AEP = {x[0]: int(x[1]) if len(x) > 1 else ep for x in spec}; AEP[refn] = ep
+    P = lambda arm, f: f'{a.out}/{arm}/f0_age1/{f}_e{AEP[arm]}'
+    rows = lambda arm: pd.read_parquet(P(arm, 'rows93') + '.parquet').groupby(K + ['plot_key'], as_index=False).agg(loss=('loss', 'mean'))
+    def g1(arm):
+        g = pd.read_parquet(P(arm, 'g1') + '.parquet'); g['plot_key'] = g[M.K_[:4]].astype(int).astype(str).agg('_'.join, axis=1)
+        return g.assign(loss=(g.q50 - g.truth).abs())[M.K_ + ['invyr', 'plot_key', 'loss']]
+    des = lambda arm: pd.read_parquet(P(arm, 'design93') + '.parquet'); rul = lambda arm: json.load(open(P(arm, 'ruler93') + '.json'))['design']
+    pair = lambda x, y, on: x.merge(y, on=on, suffixes=('_a', '_b')).rename(columns={'loss_a': 'la', 'loss_b': 'lb'})
+    ref, gref, dref, rref = rows(refn), g1(refn), des(refn), rul(refn)
+    R = dict(epoch=ep, arm_epochs={k: AEP[k] for k in ORDER}, bars=D91_BARS, reference=refn, reference_design=rref, arms={})
+    for arm in ORDER:
+        if not os.path.exists(P(arm, 'rows93') + '.parquet'): continue
+        x = pair(ref, rows(arm), K + ['plot_key']); assert len(x) >= 0.995 * len(ref), f'{arm}: only {len(x)} of the reference\'s {len(ref)} instances are scored by both'
+        m_ = {b: _boot91(x[x.bench == b], rng) for b in ('E1', 'E2', 'E3', 'size')}; m_['G1'] = _boot91(pair(gref, g1(arm), M.K_ + ['invyr', 'plot_key']), rng)
+        noharm = bool(all(m_[b]['diff_p95'] <= D91_BARS['brier'] for b in ('E1', 'E2', 'E3')) and m_['size']['ratio_p95'] <= D91_BARS['size'] and m_['G1']['diff_p95'] <= D91_BARS['g1'])
+        gains = {'E1': bool(m_['E1']['diff_p95'] < 0), 'size': bool(m_['size']['ratio_p95'] < 0)}
+        d_ = dref.merge(des(arm), on=M.K_ + ['invyr', 'plot_key'], suffixes=('_a', '_b')); ra = rul(arm)
+        read = {c: _boot91(d_.rename(columns={f'{c}_a': 'la', f'{c}_b': 'lb'})[['plot_key', 'la', 'lb']].dropna(), rng) for c in ('sharp', 'width')}
+        left = sorted(k for k, v in ra['by_lag'].items() if v.get('inside') is False and rref['by_lag'].get(k, {}).get('inside') is True)
+        R['arms'][arm] = dict(measures=m_, no_harm=noharm, gains=gains, passes=bool(noharm and any(gains.values())), readings=read, design=ra, leaves_microplot_range=left,
+                              instances_both=int(len(x)), instances_reference=int(len(ref)))
+    ok = [k for k in ORDER if k in R['arms'] and R['arms'][k]['passes'] and not R['arms'][k]['leaves_microplot_range']]
+    R['flagged'] = [k for k in ORDER if k in R['arms'] and R['arms'][k]['passes'] and R['arms'][k]['leaves_microplot_range']]
+    R['adopt'] = ok[0] if ok else None; R['challenges'] = {}
+    for arm in ok[1:]:
+        x = pair(rows(R['adopt']), rows(arm), K + ['plot_key']); c_ = {b: _boot91(x[x.bench == b], rng) for b in ('E1', 'size')}
+        won = bool(c_['E1']['diff_p95'] < 0 or c_['size']['ratio_p95'] < 0); R['challenges'][f'{arm}_vs_{R["adopt"]}'] = dict(measures=c_, replaces=won)
+        if won: R['adopt'] = arm
+    json.dump(R, open(f'{a.out}/{a.cmp_name or "d93_compare.json"}', 'w'), indent=1, default=float); print(json.dumps(R, indent=1, default=float))
+
 D91_BARS = dict(brier=0.002, size=0.01, g1=0.05)
 
 def _boot91(t, rng, n=1000):
@@ -606,12 +666,14 @@ if __name__ == '__main__':
     ap.add_argument('--nbfate', type=int, default=0, help='D90 item 4: the neighbour-fate channels as model inputs (needs the d90 frame)')
     ap.add_argument('--rescore-e1', help='D90 am. 3: a finished run dir; E1 instance rows of its checkpoint (--compare-epoch, default 60)'); ap.add_argument('--compare-e1', action='store_true', help='D90 am. 3: E1 nbfate - frame with bootstrap, from OUT/d90_frame and OUT/d90_nbfate')
     ap.add_argument('--growth', choices=('flex', 'cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'), default='flex', help='D92: the decoder\'s growth law: free increments, Chapman-Richards in state form, a closed-form continuous-time cell, or Chapman-Richards with a persistent regime and one change point per interval (am. 3)')
+    ap.add_argument('--plotpool', type=int, default=0, help='D93: the subplot level also reads the records of the plot\'s other subplots (needs --pool)'); ap.add_argument('--pred', type=int, default=0, help='D93: the predictive term on practice copies of microplot lineages (JAX)')
     ap.add_argument('--evyr', type=int, default=0, help='D92 am. 3: the recorded disturbance / treatment years as model inputs (needs the d92 frame)')
     ap.add_argument('--pool', type=int, default=0, help='D91 stage A: the subplot level (trees read the other records of their subplot)'); ap.add_argument('--nohand', type=int, default=0, help='D91: zero the hand-built neighbour covariates (needs --pool, excludes --nbfate)')
     ap.add_argument('--rescore91', help='D91: a finished run dir; instance rows of every completion benchmark at --compare-epoch (default 60), all held plots, 3 scoring seeds'); ap.add_argument('--compare91', action='store_true', help='D91 stage A bars: OUT/d91_pool and OUT/d91_pool_nf against OUT/d91_ref; OUT/d90_nbfate as the backend reading')
+    ap.add_argument('--rescore93', help='D93 ruler: a finished run dir, scored on the held and VAL plots with the design check'); ap.add_argument('--compare93', action='store_true', help='D93 bars: OUT/d93_{pp,pred,pp_pred} against OUT/<--ref93>'); ap.add_argument('--ref93', help='the reference run folder name under OUT for --compare93'); ap.add_argument('--arms', help='--compare93: NAME[@EPOCH],... in walk order (default the D93 arms)'); ap.add_argument('--cmp-name', help='--compare93: the output file name under OUT (default d93_compare.json)')
     ap.add_argument('--compare92', action='store_true', help='D92 bars: OUT/d92_{crx,crx_yr,cr,cfc} against OUT/<--ref92>'); ap.add_argument('--ref92', help='the reference run folder name under OUT for --compare92 (the adopted D91 arm)')
     ap.add_argument('--compare90', action='store_true', help='D90 bars from OUT/d90_frame, OUT/d90_nbfate and OUT/d86_alltrees (fold 0, epoch 60)')
     ap.add_argument('--extend', action='store_true', help='continue a saved run of the same setup to max(--ckpts) (Schedule-Free: no length-tied schedule)')
     ap.add_argument('--rescore-grid', help='a finished run: D77 grid completion of its last age-on checkpoint (scores_grid.json)'); ap.add_argument('--d76-base', help='cv74flow: evaluate the D76 bars of --out (cv76flow) against it'); ap.add_argument('--rescore', help='old out/cv: rescore its saved age-off checkpoints'); ap.add_argument('--selftest', action='store_true'); a = ap.parse_args()
-    try: selftest() if a.selftest else compare92(a) if a.compare92 else rescore91(a) if a.rescore91 else compare91(a) if a.compare91 else rescore_e1(a) if a.rescore_e1 else compare_e1(a) if a.compare_e1 else compare90(a, epoch=a.compare_epoch or 60) if a.compare90 else compare82(a) if a.compare82 else compare86(a, epoch=a.compare_epoch or 48) if a.compare86 else rescore_grid(a) if a.rescore_grid else compare_d76(a) if a.d76_base else compare(a) if a.compare else summary(a) if a.summary else rescore_g1(a) if a.rescore_g1 else rescore(a) if a.rescore else run(a)
+    try: selftest() if a.selftest else rescore93(a) if a.rescore93 else compare93(a) if a.compare93 else compare92(a) if a.compare92 else rescore91(a) if a.rescore91 else compare91(a) if a.compare91 else rescore_e1(a) if a.rescore_e1 else compare_e1(a) if a.compare_e1 else compare90(a, epoch=a.compare_epoch or 60) if a.compare90 else compare82(a) if a.compare82 else compare86(a, epoch=a.compare_epoch or 48) if a.compare86 else rescore_grid(a) if a.rescore_grid else compare_d76(a) if a.d76_base else compare(a) if a.compare else summary(a) if a.summary else rescore_g1(a) if a.rescore_g1 else rescore(a) if a.rescore else run(a)
     except A.Stopped as e: print(f'stopped on request after epoch {e.args[0]}: rerun the same command to resume', flush=True); sys.exit(75)   # 75 = EX_TEMPFAIL: not finished, not broken

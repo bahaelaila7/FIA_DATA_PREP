@@ -290,9 +290,9 @@ class Static70(M.Static):
 
 class NIMIWAE70(M.NIMIWAE56):
     build = staticmethod(lambda seq, vocab: build(seq, vocab))                             # predictions and stand totals use the joint build
-    def __init__(s, nsp, nl3, nmaj, nfty, nspc, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', nbfate=False, pool=False, growth='flex', evyr=False):
+    def __init__(s, nsp, nl3, nmaj, nfty, nspc, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', nbfate=False, pool=False, growth='flex', evyr=False, plot=False):
         ar = {**ARCH_DEFAULT, **(arch or {})}                                                  # D82: width d and transformer depth
-        super().__init__(nsp, nl3, nmaj, nfty, nspc, censor=censor, growth=growth, noise=False, prior_ctx=False, d_model=ar['d'], layers=ar['layers'], nbfate=nbfate, pool=pool, evyr=evyr)
+        super().__init__(nsp, nl3, nmaj, nfty, nspc, censor=censor, growth=growth, noise=False, prior_ctx=False, d_model=ar['d'], layers=ar['layers'], nbfate=nbfate, pool=pool, evyr=evyr, plot=plot)
         assert q in ('gauss', 'flow') and height in ('gauss', 't')
         s.age, s.qfam, s.height = age, q, height
         if height == 't': s.lsHc = nn.Parameter(torch.full((2,), -2.0))                       # D74: log scale per height method (1 / null, 2-3)
@@ -480,13 +480,42 @@ def arch_of(arch):
 
 def make_model(vocab, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', growth='flex'):
     m = NIMIWAE70(len(vocab['spgrpcd']), len(vocab['epa_l3']), len(vocab['major_spgrpcd']), len(vocab['fortypcd']) + 1, len(vocab['spcd']), age=age, q=q, flow=flow, height=height, arch=arch, censor=censor,
-                  nbfate=M.frame_rules(vocab)[1], pool=M.pool_rules(vocab)[0], growth=growth, evyr=M.ev_rules(vocab))                                                   # D90: the vocabulary decides (older ones: off)
+                  nbfate=M.frame_rules(vocab)[1], pool=M.pool_rules(vocab)[0], growth=growth, evyr=M.ev_rules(vocab), plot=M.plot_rules(vocab))                                                   # D90: the vocabulary decides (older ones: off)
     m.vocab = vocab; m.cfg = dict(censor=censor, growth=growth, noise=False, prior_ctx=False, age=age, q=q, height=height, **({'flow': {**FLOW_DEFAULT, **(flow or {})}} if q == 'flow' else {}),
                                   **({'arch': arch_of(arch)} if arch_of(arch) else {})); return m
 
 def model_from_cfg(vocab, cfg):
     """rebuild a saved model's architecture; checkpoints from before D73 have no 'q' and are Gaussian"""
     return make_model(vocab, age=cfg['age'], q=cfg.get('q', 'gauss'), flow=cfg.get('flow'), height=cfg.get('height', 'gauss'), arch=cfg.get('arch'), censor=cfg.get('censor', 'known'), growth=cfg.get('growth', 'flex'))
+
+# D93 (am. 1): the predictive term. A practice copy is a microplot lineage with its records before the first one at the subplot level hidden
+# (the size benchmark's transform with the production evidence). The term scores what was hidden: the sizes of the hidden records and the
+# existence the copy no longer shows (a hidden record: the tree exists; a dropped FALSE label: it does not).
+PRED_AREA = (24.0 ** 2 - 6.8 ** 2) / 6.8 ** 2      # the subplot outside the microplot over the microplot: what one practice lineage stands for
+PRED_BS = 64
+
+def apply_constants(B, vocab, d74, d76, d85, age):
+    """the calibrated constants of a run (its vocabulary) applied to other tensors of the same frame rules, in the trainer's order"""
+    if d74 and age: apply_coupling(B, vocab['age_coupling'])
+    if d76: apply_miss(B, vocab['miss_eps'])
+    if d85:
+        apply_corr_miss(B, vocab['miss_eps'], vocab['miss_rho'])
+        if age: apply_tail(B, vocab['age_tail'])
+
+def practice_tensors(rows, vocab, d74=False, d76=False, d85=False, age=True, log=print):
+    """-> the tensors of the practice copies of `rows` (the microplot lineages the size benchmark would use, hidden as for a tree first seen at
+    the subplot level), with the targets the predictive term scores: p_mD / p_lD / p_var (a hidden sized record: its log DIA and FIA's
+    measurement variance) and p_mE / p_E (existence the copy hid: 1 at a hidden record, 0 where a FALSE label was dropped)."""
+    b = M.bench_sizes(rows, interval=False); keys = b[M.K_].drop_duplicates(); u = rows.merge(keys, on=M.K_)
+    Bc, _, sc = build(b, vocab); Bu, _, su = build(u, vocab)
+    assert (sc.drop_duplicates('_tid')[M.K_].to_numpy() == su.drop_duplicates('_tid')[M.K_].to_numpy()).all(), 'the copies and their originals are not in the same order'
+    apply_constants(Bc, vocab, d74, d76, d85, age)
+    hD = ((Bu['mD'] - Bc['mD']) > 0).float(); h1 = ((Bu['real'] - Bc['real']) > 0).float(); h0 = ((Bu['ev'] == M.EV['false_soft']) & (Bc['ev'] != M.EV['false_soft'])).float() * Bc['v']
+    assert float((hD * (1 - h1)).sum()) == 0 and float((h1 * h0).sum()) == 0, 'a hidden size without a hidden record, or a slot both hidden-present and hidden-absent'
+    Bc['p_mD'] = hD; Bc['p_lD'] = Bu['lD'] * hD; Bc['p_var'] = torch.where(hD > 0, torch.exp(2 * M.ls_dia(Bu['lD'])), torch.ones_like(hD))
+    Bc['p_mE'] = (h1 + h0).clamp(max=1.0); Bc['p_E'] = h1
+    log(f'D93 practice copies: {Bc["v"].shape[0]:,} microplot lineages; hidden: {int(hD.sum()):,} sized records, {int(h1.sum()):,} records (exists), {int(h0.sum()):,} FALSE labels (does not exist)')
+    return Bc
 
 def same_setup(a, b, rtol=1e-6):
     """Fingerprints agree: exactly, except that floats may differ by rtol. The calibrated constants in it (the D74 coupling, D76 eps, D85 rho and

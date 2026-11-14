@@ -37,6 +37,15 @@ def to_device(B):
     return out
 
 
+def record_tables(tm):
+    """what a pool model's subplot level reads besides the batch: the D91 record table R, and with plot-level pooling (D93) the tuple
+    (R, the plot table PV, the records' species); None without the subplot level"""
+    if not getattr(tm, 'pool', False): return None
+    R = jnp.asarray(M.CONTEXT.R.numpy())
+    if not getattr(tm, 'plot', False): return R
+    M.CONTEXT.plot_tables(); return (R, jnp.asarray(M.CONTEXT.PV.numpy()), jnp.asarray(M.CONTEXT.spc.numpy().astype(np.int32)))
+
+
 def _route(g_bound, g_dreg):
     """the encoder subtree takes the DReG gradient, the generative subtree the bound's"""
     return jax.tree_util.tree_map_with_path(lambda path, a, b: b if getattr(path[0], 'key', None) == 'encoder' else a, g_bound, g_dreg)
@@ -48,9 +57,24 @@ def make_optimizer(model, lr, warmup, weight_decay=1e-5, clip=5.0):
     return nnx.Optimizer(model, tx, wrt=nnx.Param)
 
 
+def pred_score(model, bp, eps, R=None):
+    """D93 am. 1: per practice lineage [n], the predictive score of what its copy hid, on the draws given the copy's visible evidence with
+    their normalised weights w: the Gaussian log score of each hidden record's log DIA under mean sum w log D and variance (weighted variance of
+    log D + FIA's measurement variance + the learned discrepancy), and the Bernoulli log score of each hidden existence under sum w P(exists)."""
+    lw, _, _, lDp, lp1 = model.joint(bp, eps, R, aux=True)
+    w = jax.nn.softmax(lw, 0)[..., None]
+    mu = (w * lDp).sum(0); var = (w * (lDp - mu[None]) ** 2).sum(0) + bp['p_var'] + jnp.exp(2 * model.generative.lsdisc[...])
+    sD = -0.5 * ((bp['p_lD'] - mu) ** 2 / var + jnp.log(var) + math.log(2 * math.pi)) * bp['p_mD']
+    pe = jnp.clip((w * jnp.exp(lp1)).sum(0), 1e-4, 1 - 1e-4)
+    sE = (bp['p_E'] * jnp.log(pe) + (1 - bp['p_E']) * jnp.log1p(-pe)) * bp['p_mE']
+    return (sD + sE).sum(-1)
+
+
 @nnx.jit(static_argnames=('K',))
-def train_step(model, optimizer, B, idx, key, K, R=None):
-    """one DReG step on the trees `idx` of the device-resident frame `B`; updates model and optimizer in place; -> (loss, lw)"""
+def train_step(model, optimizer, B, idx, key, K, R=None, Bp=None, idxp=None, lam=0.0):
+    """one DReG step on the trees `idx` of the device-resident frame `B`; updates model and optimizer in place; -> (loss, lw, pred).
+    D93 (Bp given): plus lam times the predictive score (pred_score) of the practice copies `idxp` of Bp; its gradient goes to the
+    generative parameters only. pred: the mean score per practice lineage (0 without practice)."""
     b = jax.tree.map(lambda a: a[idx], B)
     eps = jax.random.normal(key, (K, idx.shape[0], DZ))
     gdef, params, rest = nnx.split(model, nnx.Param, ...)
@@ -58,8 +82,13 @@ def train_step(model, optimizer, B, idx, key, K, R=None):
     n = lw.shape[1]; w = jax.nn.softmax(lw, 0)
     (g_bound,) = vjp((-w / n, jnp.zeros_like(lwd)))                     # d L_theta
     (g_dreg,) = vjp((jnp.zeros_like(lw), -jax.lax.stop_gradient(w) ** 2 / n))   # d L_phi
+    pred = jnp.zeros(())
+    if Bp is not None:
+        bp = jax.tree.map(lambda a: a[idxp], Bp); epsp = jax.random.normal(jax.random.fold_in(key, 1), (K, idxp.shape[0], DZ))
+        pred, g_pred = jax.value_and_grad(lambda p: pred_score(nnx.merge(gdef, p, rest), bp, epsp, R).mean())(params)
+        g_bound = jax.tree_util.tree_map_with_path(lambda path, a, b: a - lam * b if getattr(path[0], 'key', None) == 'generative' else a, g_bound, g_pred)   # raise the score
     optimizer.update(model, _route(g_bound, g_dreg))
-    return -(jax.nn.logsumexp(lw, 0) - math.log(K)).mean(), lw
+    return -(jax.nn.logsumexp(lw, 0) - math.log(K)).mean(), lw, pred
 
 
 def eval_params(model, optimizer):
@@ -94,7 +123,7 @@ def load_state(path, fingerprint, model, optimizer, rng):
 
 
 def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', opt_name='sf', on_epoch=None,
-          q='gauss', flow=None, d74=False, state_path=None, d76=False, sapling=False, arch=None, d85=False, frame=None, stop=None, growth='flex'):
+          q='gauss', flow=None, d74=False, state_path=None, d76=False, sapling=False, arch=None, d85=False, frame=None, stop=None, growth='flex', pred=False):
     """nimiwae70.train with this step. Returns (a PyTorch NIMIWAE70 with the averaged weights, the history). `device` is where the PyTorch model the
     hook scores lives; JAX trains on its default device. state_path: after every completed epoch (and its hook) the full training state is saved
     there, and an existing file resumes training after its epoch (the setup must match the saved fingerprint)."""
@@ -119,28 +148,36 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
         vocab['miss_rho'] = A.keep_saved(sv, 'miss_rho', A.calibrate_rho(B, log=log), log); A.apply_corr_miss(B, vocab['miss_eps'], vocab['miss_rho'])
         if age: assert d74, 'the D85 lower tail is calibrated on the D74 anchors'; vocab['age_tail'] = A.keep_saved(sv, 'age_tail', A.calibrate_tail(B, log=log), log); A.apply_tail(B, vocab['age_tail'])
     if max_trees and max_trees < n: B = M.sub(B, torch.tensor(rng.permutation(n)[:max_trees])); n = max_trees
+    Bpd = None; lam = 0.0
+    if pred:                                                            # D93: practice copies of the fitting rows' microplot lineages (after the calibrations: they use the run's constants)
+        Bc_ = A.practice_tensors(tr, vocab, d74=d74, d76=d76, d85=d85, age=age, log=log); ncp = Bc_['v'].shape[0]
+        Bpd = to_device(Bc_); lam = A.PRED_AREA * ncp / n
+        log(f'D93 predictive term: weight {lam:.4f} (= {A.PRED_AREA:.2f} x {ncp:,} practice lineages / {n:,} trees), {A.PRED_BS} practice lineages per step')
     # PyTorch initialisation (the same distributions and zero-initialised heads), copied into Flax
     tm = A.make_model(vocab, age=age, q=q, flow=flow, height='t' if d74 else 'gauss', growth=growth)   # D92: the growth law
     model = W.from_torch(tm); nb_ep = (n + bs - 1) // bs
     tm.to(device)                                                       # the hook's PyTorch model lives where the CV scores (load_state_dict keeps devices)
     opt = make_optimizer(model, lr, warmup=max(1, int(0.05 * epochs * nb_ep)))   # optax: 0 warmup steps would hold the learning rate at 0
     Bd = to_device(B); key = jax.random.key(seed)
-    R = jnp.asarray(M.CONTEXT.R.numpy()) if getattr(tm, 'pool', False) else None                # D91: the record table the neighbour indices point into
+    R = record_tables(tm)                                                                      # D91 / D93: what the subplot level reads (None without it)
     log(f'train trees {n:,}; slots {int(B["v"].sum()):,}; prior on {int(B["af_has"].sum()):,} trees; K {k} (DReG); age {age}; q {q}; '
         f'backend jax {jax.__version__} on {jax.devices()[0].platform}; scoring on {device}; optimizer schedule-free adamw (optax)')
     hist, start = [], 0
     fp = dict(backend='jax', n=n, epochs=epochs, k=k, bs=bs, seed=seed, lr=lr, age=age, q=q, cfg=tm.cfg, d74=d74, coupling=vocab.get('age_coupling'), miss_eps=vocab.get('miss_eps'),
-              **{x: vocab[x] for x in ('miss_rho', 'age_tail', 'frame') if x in vocab})   # D85 / D90 / D91 only when on
+              **{x: vocab[x] for x in ('miss_rho', 'age_tail', 'frame') if x in vocab},   # D85 / D90 / D91 only when on
+              **({'pred': dict(n=int(Bpd['v'].shape[0]), lam=float(lam), bs=A.PRED_BS)} if pred else {}))   # D93 only when on
     if state_path and os.path.exists(state_path):                       # resume after the last completed epoch
         start, key, hist = load_state(state_path, fp, model, opt, rng); log(f'resumed after epoch {start} of {epochs} from {state_path}')
     for ep in range(start, epochs):
-        t0, tot, nb = time.time(), jnp.zeros(()), 0
+        t0, tot, nb, ptot = time.time(), jnp.zeros(()), 0, jnp.zeros(())
         for ix in np.array_split(rng.permutation(n), range(bs, n, bs)):      # the batch order of nimiwae70.train
             key, sk = jax.random.split(key)
-            loss, lw = train_step(model, opt, Bd, jnp.asarray(ix, jnp.int32), sk, K=k, R=R); tot = tot + loss; nb += 1   # stays on device: no per-step sync
+            if pred: loss, lw, pv = train_step(model, opt, Bd, jnp.asarray(ix, jnp.int32), sk, K=k, R=R, Bp=Bpd, idxp=jnp.asarray(rng.integers(0, Bpd['v'].shape[0], A.PRED_BS), jnp.int32), lam=lam)
+            else: loss, lw, pv = train_step(model, opt, Bd, jnp.asarray(ix, jnp.int32), sk, K=k, R=R)
+            tot = tot + loss; ptot = ptot + pv; nb += 1                      # stays on device: no per-step sync
         tot = float(tot)
         ess = float(jnp.median(1 / (jax.nn.softmax(lw, 0) ** 2).sum(0)))
-        hist.append(dict(epoch=ep, loss=tot / nb, ess_last_batch=ess, sd_disc=float(jnp.exp(model.generative.lsdisc.value)), seconds=round(time.time() - t0, 1), steps=nb))
+        hist.append(dict(epoch=ep, loss=tot / nb, **({'pred': float(ptot) / nb} if pred else {}), ess_last_batch=ess, sd_disc=float(jnp.exp(model.generative.lsdisc.value)), seconds=round(time.time() - t0, 1), steps=nb))
         log(json.dumps(hist[-1]) + f' {time.time() - t0:.0f}s')
         if on_epoch: on_epoch(ep + 1, W.to_torch(model, tm, eval_params(model, opt)), hist[-1])   # the hook scores the averaged weights
         if state_path: save_state(state_path, ep, fp, model, opt, key, rng, hist)                   # after the hook: an interrupted hook redoes its epoch
