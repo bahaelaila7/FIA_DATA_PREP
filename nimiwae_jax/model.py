@@ -169,6 +169,11 @@ class Generative(nnx.Module):
         self.growth = growth                                             # D92: 'flex' | 'cr' (Chapman-Richards, state form) | 'cfc' | 'crx' (am. 3: persistent regime, one change point per interval)
         if growth == 'cfcx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 5: the split per interval
         if growth == 'cftx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 10: the split per interval
+        if growth in ('crp', 'cre'):                                     # D95: Chapman-Richards, a regime kept until a recorded event (crp: for life)
+            self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs); self.gra = nnx.Linear(D_MODEL, 2, rngs=rngs); self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)
+        if growth in ('cfp', 'cfe'):                                     # D95: the time-true cell, a regime kept until a recorded event (cfp: for life)
+            self.ct_x = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_f = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_h = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_o = nnx.Linear(CFC_M, 2, rngs=rngs)
+        if growth in ('cre', 'cfe'): self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)   # the split of a flagged interval
         if growth in ('cft', 'cftx'):                                    # am. 8: a cell true to time
             self.ct_f = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_h = nnx.Linear(D_MODEL, CFC_M, rngs=rngs); self.ct_o = nnx.Linear(CFC_M, 2, rngs=rngs)
         if growth == 'crx':
@@ -234,6 +239,33 @@ class Generative(nnx.Module):
                 xn = gate * jnp.tanh(self.cf_g(bb)) + (1 - gate) * jnp.tanh(self.cf_h(bb))
                 x = jnp.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(sp(self.cf_o(x)))
             inc = jnp.stack(inc, 2); D = jnp.cumsum(inc[..., 0] * B['v'], -1); H = jnp.cumsum(inc[..., 1] * B['v'], -1)
+        elif self.growth in ('crp', 'cre', 'cfp', 'cfe'):              # D95 (nimiwae56): a regime is kept until a recorded event (crp / cfp: for life)
+            cr_, ev_ = self.growth in ('crp', 'cre'), self.growth in ('cre', 'cfe')
+            dt = (jnp.maximum(B['cov'][..., COV.index('dt')], 0.0) * B['v'])[None, :, :, None] * (10.0 if cr_ else 1.0)
+            e = (B['evt'][None, :, :, None] > 0) if ev_ else jnp.zeros((1, n, T_MAX, 1), bool)
+            sf = jax.nn.sigmoid(self.evs(hh)) if ev_ else None
+            X = sp(o[:, :, 0, :2]); Xs = [X]
+            if cr_:
+                lk_, le_ = self.grk(hh), self.gra(hh); lk, le, ref = lk_[:, :, 0], le_[:, :, 0], X
+                pp = jnp.exp(jnp.clip(self.grp(B['spc']), -1.0, 1.5))[None]
+            else:
+                f_, h_ = sp(self.ct_f(hh)), jnp.tanh(self.ct_h(hh)); x, f, h = jnp.tanh(self.ct_x(hh[:, :, 0])), f_[:, :, 0], h_[:, :, 0]
+                rate = lambda x_: sp(self.ct_o(x_))
+            for t in range(1, T_MAX):
+                et = e[:, :, t]; d1 = jnp.where(et, sf[:, :, t] * dt[:, :, t], dt[:, :, t]) if ev_ else dt[:, :, t]; d2 = dt[:, :, t] - d1
+                if cr_:
+                    step = lambda X_, d_: cr_step(X_, jnp.maximum(ref + jnp.exp(jnp.clip(le, -5.0, 6.0)), X_ + 1e-3), jnp.exp(jnp.clip(lk, -9.0, 0.7)), pp, d_)
+                    Xm = step(X, d1); lk = jnp.where(et, lk_[:, :, t], lk); le = jnp.where(et, le_[:, :, t], le); ref = jnp.where(et, Xm, ref)
+                    step = lambda X_, d_: cr_step(X_, jnp.maximum(ref + jnp.exp(jnp.clip(le, -5.0, 6.0)), X_ + 1e-3), jnp.exp(jnp.clip(lk, -9.0, 0.7)), pp, d_)
+                    X = step(Xm, d2)
+                else:
+                    def part(x_, d_, f=f, h=h):
+                        xm = h + (x_ - h) * jnp.exp(-f * d_ / 2); xn = h + (x_ - h) * jnp.exp(-f * d_)
+                        return d_ * (rate(x_) + 4 * rate(xm) + rate(xn)) / 6, xn
+                    g1, xm_ = part(x, d1); f = jnp.where(et, f_[:, :, t], f); h = jnp.where(et, h_[:, :, t], h)
+                    g2, x = part(xm_, d2, f, h); X = X + g1 + g2
+                Xs.append(X)
+            XX = jnp.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
         elif self.growth in ('cft', 'cftx'):                           # D92 am. 8 (cftx, am. 10: with a split): exact relaxation of the state; the size integrates a positive rate (Simpson) (nimiwae56)
             dt = (jnp.maximum(B['cov'][..., COV.index('dt')], 0.0) * B['v'])[None, :, :, None]
             f_, h_ = sp(self.ct_f(hh)), jnp.tanh(self.ct_h(hh)); rate = lambda x_: sp(self.ct_o(x_))

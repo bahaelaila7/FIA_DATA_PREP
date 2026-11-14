@@ -432,7 +432,7 @@ z27 = torch.randn(4, B27['v'].shape[0], M.DZ); z27b = z27.clone(); z27b[..., 0] 
 g27 = torch.Generator().manual_seed(0); n27 = 500000; Dr = torch.rand(n27, generator=g27) * 30 + 0.05; Ar = Dr + F.softplus(torch.randn(n27, generator=g27) * 3) + 1e-3
 or27 = M.cr_step(Dr, Ar, F.softplus(torch.randn(n27, generator=g27) * 4 - 6), torch.exp(torch.empty(n27).uniform_(-1, 1.5, generator=g27)), torch.rand(n27, generator=g27) * 12)
 check('D92: over 500,000 random steps (tiny rates and tiny size / ceiling ratios among them) none steps down or passes its ceiling', bool((or27 >= Dr).all() and (or27 <= Ar).all()))
-check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx')))
+check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cfp', 'cre', 'cfe')))
 # D92 am. 3: crx starts as one regime per tree (the split then has no effect); the event-year channels
 torch.manual_seed(1); mx = A.make_model(v24, growth='crx')
 with torch.no_grad():
@@ -495,7 +495,47 @@ check('D92 cftx: with the split at the start it is cft; moving the split moves t
       float((Dx0 - Dt).abs().max()) < 1e-5 and float((Dx1[..., 0] - Dx0[..., 0]).abs().max()) == 0.0 and float((Dx1[..., 1:5] - Dx0[..., 1:5]).abs().max()) > 1e-4
       and float((xw - xb_).abs().max()) < 1e-6 and float(((gw - ga - gb).abs() / gw).max()) < 1e-3,
       f'vs cft {float((Dx0 - Dt).abs().max()):.1e}; later slots moved by up to {float((Dx1[..., 1:5] - Dx0[..., 1:5]).abs().max()):.3f}; one regime: growth {float(((gw - ga - gb).abs() / gw).max()):.1e} relative')
-for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'):
+# D95: forms whose constraint cannot be escaped. The decoder's state at a slot can move the path only where the form allows it:
+# crp / cfp at the first slot alone; cre / cfe also at flagged slots (from there on), never at an unflagged one
+B95 = with_dt(B27, base); B95['evt'] = torch.zeros_like(B95['v']); B95['evt'][:, 3] = 1.0                      # slots 0-4 valid; an event in the interval ending at slot 3
+def moved(mm, Bx, slot):
+    """max change of the DIA path per slot when the decoder's state at `slot` is perturbed"""
+    with torch.no_grad():
+        D0_ = mm.decode(z27, Bx)[0]
+        def hk(mod, inp, out): out = out.clone(); out[:, slot] = out[:, slot] + 0.5 * torch.randn_like(out[:, slot]); return out
+        h_ = mm.dtr.register_forward_hook(hk)
+        try: D1_ = mm.decode(z27, Bx)[0]
+        finally: h_.remove()
+    return (D1_ - D0_).abs().amax((0, 1))                                                                # [T]
+ok95, msg95 = True, []
+for g_ in ('crp', 'cfp', 'cre', 'cfe'):
+    torch.manual_seed(1); m95 = A.make_model(v24, growth=g_)
+    with torch.no_grad():
+        for p_ in m95.parameters(): p_.add_(0.05 * torch.randn_like(p_))
+    c0, c2, c3 = (moved(m95, B95, k_) for k_ in (0, 2, 3))
+    first = float(c0[1:5].max()) > 1e-4                                                                  # the first slot sets the regime: it moves the path
+    unfl = float(c2.max()) == 0.0                                                                       # an unflagged slot cannot move anything
+    flag = (float(c3[:3].max()) == 0.0 and float(c3[3:5].max()) > 1e-4) if g_ in ('cre', 'cfe') else float(c3.max()) == 0.0   # a flagged slot moves the path from there on (cre / cfe), or nothing (crp / cfp)
+    ok95 &= first and unfl and flag; msg95.append(f'{g_}: first {first}, unflagged inert {unfl}, flagged {flag}')
+check('D95: the decoder state moves the path at the first slot; at an unflagged slot never; at a flagged slot from there on in cre / cfe and never in crp / cfp', ok95, '; '.join(msg95))
+ok95b = True
+for gp, ge in (('crp', 'cre'), ('cfp', 'cfe')):
+    torch.manual_seed(1); mp_ = A.make_model(v24, growth=gp); torch.manual_seed(1); me_ = A.make_model(v24, growth=ge)
+    with torch.no_grad():
+        for p_ in mp_.parameters(): p_.add_(0.05 * torch.randn_like(p_))
+        me_.load_state_dict({**me_.state_dict(), **mp_.state_dict()}); Bz = dict(B95); Bz['evt'] = torch.zeros_like(B95['v'])
+        ok95b &= float((mp_.decode(z27, Bz)[0] - me_.decode(z27, Bz)[0]).abs().max()) < 1e-6 and float((me_.decode(z27, B95)[0] - me_.decode(z27, Bz)[0])[..., 3:5].abs().max()) > 1e-4
+check('D95: with no flag anywhere cre is crp and cfe is cfp (same weights); a flag changes the path', ok95b)
+sq95 = pd.DataFrame(dict(statecd=1, unitcd=1, countycd=1, plot=1, subp=1, tree=[1, 1, 1, 1, 2, 2], measdate=pd.to_datetime(['2000-07-01', '2005-07-01', '2010-07-01', '2015-07-01', '2005-07-01', '2010-07-01'])))
+for c_ in [f'trt_s{k}' for k in M.TRT] + [f'dst_s{k}' for k in M.DST] + M.NF_RAW: sq95[c_] = 0.0
+sq95.loc[0, 'dst_s30'] = 1.0                                 # a code at a first slot: no interval, no flag
+sq95.loc[1, 'dst_s60'] = 1.0                                 # code 60 alone: not an event
+sq95.loc[2, 'trt_s10'] = 0.4                                 # a treatment on part of the subplot: an event
+sq95.loc[3, ['nf_cut_t', 'nf_n_t']] = [1.0, 3.0]             # 1 of 3 neighbours cut: too few with an outcome
+sq95.loc[5, ['nf_fire_s', 'nf_wthr_t', 'nf_n_s', 'nf_n_t']] = [1.0, 1.0, 4.0, 4.0]   # 2 of 8 gone: 25 %, an event
+check('D95 event flag: a code (not 60) or 25 % of at least 4 neighbours gone; never at a first slot', M.evt_flags(sq95).tolist() == [0.0, 0.0, 1.0, 0.0, 0.0, 1.0], str(M.evt_flags(sq95).tolist()))
+B27['evt'] = torch.zeros_like(B27['v']); B27['evt'][:, 2] = 1.0
+for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cfp', 'cre', 'cfe'):
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
     with torch.no_grad():
         for p_ in mg.parameters(): p_.add_(0.05 * torch.randn_like(p_))                    # off the zero-initialised heads
@@ -602,6 +642,9 @@ if len(sys.argv) > 1 and 'd90_cut' in sq0:
         rd = float((o1 - m93.l2p(s2)).abs().max()) > 1e-6 and float((o1 - m93.l2p(s3)).abs().max()) > 1e-6
     check('D93 plot level: only the subplot level\'s input widens; its output starts at zero (the model without it); it reads the species flag and the records',
           m93.l2p.inp.in_features == m93b.l2p.inp.in_features + m93.d_model + 2 and not hasattr(m93b.l2p, 'phip') and float(o93.abs().max()) == 0.0 and rd and m93.plot and not m93b.plot)
+    Be95, ve95, se95 = A.build(f93, frame=dict(d90=True, pool=True, nohand=True, evt=True)); fl95 = Be95['evt'].numpy()[se95._tid.to_numpy(), se95._pos.to_numpy()]; fs95 = se95.groupby(M.K_, sort=False).cumcount().to_numpy() == 0
+    check('D95 event flag on the real frame: a share of intervals between 0.2 and 0.7 (0.39 over all training rows; these 120 plots are Alabama), never at a first slot, and nothing else in the tensors changes',
+          0.2 < float(fl95[~fs95].mean()) < 0.7 and float(fl95[fs95].max()) == 0.0 and all(torch.equal(Be95[k_], B93b[k_]) for k_ in B93b) and set(Be95) - set(B93b) == {'evt'}, f'{float(fl95[~fs95].mean()):.3f} of intervals flagged')
     pc93 = A.practice_tensors(f93, v93, log=lambda *x: None); bz93 = M.bench_sizes(f93, interval=False); hz = bz93[bz93.hidden & bz93.dia.notna()]
     check('D93 practice copies: one per benchmark lineage; a hidden sized record is scored and not visible; hidden existence 1 at hidden records, 0 at dropped FALSE labels',
           pc93['v'].shape[0] == bz93[M.K_].drop_duplicates().shape[0] and int(pc93['p_mD'].sum()) == len(hz) and float((pc93['p_mD'] * pc93['mD']).sum()) == 0.0

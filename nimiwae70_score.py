@@ -130,6 +130,51 @@ def size_by_distance(x, cols=('loss',)):
     return out
 
 @torch.no_grad()
+def readings95(m, val, n_trees=20000, K=4, seed=0):
+    """D95 readings of crp / cfp / cre / cfe on a sample of trees, latents from the prior. The share of intervals with a recorded event; for the
+    event forms, at flagged intervals: the split's quantiles, how far the regime moves there (cre: |change of the log rate|; cfe: the mean
+    |change of the target|) and, where the data date a disturbance or a treatment in that interval (never an input), the split against the
+    recorded year's position. crp / cre: the regime's rate and ceiling excess at the first slot."""
+    torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
+    B, _, sq = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; cap = {}; ev_ = m.growth in ('cre', 'cfe'); n = B['v'].shape[0]
+    evt = B['evt'] if 'evt' in B else torch.zeros_like(B['v']); valid = B['v'].clone(); valid[:, 0] = 0
+    out = dict(growth=m.growth, intervals=int(valid.sum()), flagged_share=float((evt * valid).sum() / valid.sum()) if 'evt' in B else None)
+    pos = None
+    if ev_ and set(M.EV_RAW) <= set(sq.columns):                                                 # the recorded years, from the data: disturbance first, else treatment
+        t = (pd.to_datetime(sq.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=1) / 365.25; ch = M.ev_channels(sq, t)
+        p_ = np.where(ch[0] > 0, ch[1], np.where(ch[3] > 0, ch[4], np.nan)); pos = np.full((n, M.T_MAX), np.nan, np.float32); pos[sq._tid.to_numpy(), sq._pos.to_numpy()] = p_; pos = torch.tensor(pos)
+    hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0])); S_, C_, P_, T_, G_ = [], [], [], [], []
+    try:
+        for i in range(0, n, 512):
+            sl = slice(i, i + 512); s = {k: v.to(dev) for k, v in M.sub(B, sl).items()}; z = torch.randn(K, s['v'].shape[0], M.DZ, device=dev); m.decode(z, s); hh = cap['hh']
+            if m.growth in ('cfp', 'cfe'):                                                       # the first regime: relaxation per decade, the DIA rate at the initial state and at the target
+                x0, h0 = torch.tanh(m.ct_x(hh[:, :, 0])), torch.tanh(m.ct_h(hh[:, :, 0])); r_ = lambda x_: F.softplus(m.ct_o(x_))[..., 0]
+                G_.append(torch.stack([F.softplus(m.ct_f(hh[:, :, 0])).mean(-1), r_(x0), r_(h0)], -1).reshape(-1, 3).cpu())
+            if m.growth in ('crp', 'cre'): T_.append(torch.cat([torch.exp(m.grk(hh[:, :, 0]).clamp(-9.0, 0.7)), torch.exp(m.gra(hh[:, :, 0]).clamp(-5.0, 6.0))], -1).reshape(-1, 4).cpu())
+            if not ev_: continue
+            fl = ((evt[sl] * valid[sl]) > 0).to(dev)[None].expand(K, -1, -1); sf = torch.sigmoid(m.evs(hh)[..., 0])
+            if m.growth == 'cre': par = m.grk(hh)[..., 0]                                         # the DIA log rate each visit's state would set
+            else: par = torch.tanh(m.ct_h(hh))                                                    # the target each visit's state would set
+            # the regime in force before a flagged slot: the last flagged slot's (or the first slot's)
+            idx = torch.zeros(K, s['v'].shape[0], dtype=torch.long, device=dev); ch = torch.zeros(K, s['v'].shape[0], M.T_MAX, device=dev)
+            for t in range(1, M.T_MAX):
+                prev = par[torch.arange(K, device=dev)[:, None], torch.arange(s['v'].shape[0], device=dev)[None], idx]
+                d_ = (par[:, :, t] - prev).abs(); ch[:, :, t] = d_ if d_.dim() == 2 else d_.mean(-1); idx = torch.where(fl[:, :, t], torch.full_like(idx, t), idx)
+            S_.append(sf[fl].cpu()); C_.append(ch[fl].cpu())
+            if pos is not None: pp = pos[sl].to(dev)[None].expand(K, -1, -1); ok = fl & ~torch.isnan(pp); P_.append(torch.stack([sf[ok], pp[ok]], 1).cpu())
+    finally: hk.remove()
+    qq = lambda x: {f'q{p}': float(np.quantile(x, p / 100)) for p in (10, 50, 90)} if len(x) else None
+    if T_: t_ = torch.cat(T_).numpy(); out.update(rate_per_year=dict(dia=qq(t_[:, 0]), ht=qq(t_[:, 1])), ceiling_excess=dict(dia_in=qq(t_[:, 2]), ht_ft=qq(t_[:, 3])))
+    if G_:
+        g_ = torch.cat(G_).numpy(); lr_ = np.abs(np.log(np.maximum(g_[:, 2], 1e-9) / np.maximum(g_[:, 1], 1e-9)))
+        out.update(relaxation_per_decade=qq(g_[:, 0]), dia_rate_in_per_decade=dict(initial=qq(g_[:, 1]), target=qq(g_[:, 2])), abs_log_target_over_initial_rate=qq(lr_))
+    if ev_:
+        s_ = torch.cat(S_).numpy(); c_ = torch.cat(C_).numpy(); out.update(split_at_events=qq(s_), regime_move_at_events=qq(c_), share_moves_above_0p1=float((c_ > 0.1).mean()) if len(c_) else None)
+        if P_ and len(torch.cat(P_)) > 1:
+            p2 = torch.cat(P_).numpy(); out['split_vs_recorded_year'] = dict(n=int(len(p2)), mean_abs_diff=float(np.abs(p2[:, 0] - p2[:, 1]).mean()), corr=float(np.corrcoef(p2[:, 0], p2[:, 1])[0, 1]) if p2[:, 0].std() > 0 and p2[:, 1].std() > 0 else None)
+    return out
+
+@torch.no_grad()
 def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     """D92 readings of a cr / cfc model on a sample of trees, latents from the prior (z ~ N(0, 1); z0 is not read by the decoder).
     cr: the fitted shapes p by species; per step with a real interval, the share of the gap to the ceiling that the step closes
@@ -138,6 +183,7 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     crx (am. 3): the split's quantiles; the size of the change in the DIA log rate in intervals with a recorded disturbance or treatment code
         against those without (the change is free: does the model spend it on recorded events?); the tree's rate and ceiling excess; with
         the event-year inputs, the predicted split against the recorded disturbance year's position."""
+    if m.growth in ('crp', 'cre', 'cfp', 'cfe'): return readings95(m, val, n_trees, K, seed)
     if m.growth not in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'): return {}
     torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
     B, _, _ = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; cap = {}

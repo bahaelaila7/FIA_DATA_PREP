@@ -150,6 +150,10 @@ if __name__ == '__main__':
         for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'):
             torch.manual_seed(0); tm = _perturb(A.make_model(vg, age=True, q='flow', height='t', growth=g_))
             print(f'growth {g_} (pool + nbfate):', end=' '); ok &= check(tm, Bg)['pass']
+        Be, ve, _ = A.build(b, frame=dict(d90=True, pool=True, nohand=True, evt=True)); A.apply_coupling(Be, cp); A.apply_corr_miss(Be, 0.05, 0.4); A.apply_tail(Be, dict(N=0.9, P=0.7))   # D95
+        for g_ in ('crp', 'cfp', 'cre', 'cfe'):
+            torch.manual_seed(0); tm = _perturb(A.make_model(ve, age=True, q='flow', height='t', growth=g_))
+            print(f'growth {g_} (pool, nohand, event flag on {float(Be["evt"].sum() / Be["v"].sum()):.2f} of slots):', end=' '); ok &= check(tm, Be)['pass']
         if 'ev_d_yr' in tr.columns:                                    # D92 am. 3: the change-point law with the event-year channels
             By, vy, _ = A.build(b, frame=dict(d90=True, pool=True, nohand=True, evyr=True)); A.apply_coupling(By, cp); A.apply_corr_miss(By, 0.05, 0.4); A.apply_tail(By, dict(N=0.9, P=0.7))
             for g_ in ('crx', 'cfcx', 'cftx'):
