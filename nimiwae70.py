@@ -47,6 +47,20 @@ SAP_RATE = (0.02, 0.1518)                # D78: its calibration's 1-99 % rate ra
 MISS_DIA = (5.0, 7.0)                    # D76: G_MAX comes from the measured growth of trees this size (just above the subplot limit)
 MISS_Q = 0.99                            # D76: G_MAX = this quantile of their annual DIA growth
 
+@contextlib.contextmanager
+def one_thread():
+    """PyTorch on one thread inside. Its vectorised float32 exp / log give last-bit differences that depend on how a tensor is split across
+    threads, which varies with the thread count and the machine's load: the same rows then build slightly different tensors (lrate, dia_la) and
+    calibrated constants in two processes, and two starts of one setup drift apart. One thread makes them the same everywhere."""
+    n = torch.get_num_threads(); torch.set_num_threads(1)
+    try: yield
+    finally: torch.set_num_threads(n)
+
+def _one_thread(f):
+    def g(*a, **k):
+        with one_thread(): return f(*a, **k)
+    g.__name__, g.__doc__ = f.__name__, f.__doc__; return g
+
 def soil_vocab(seq):
     return {c: (float(seq[c].mean()), float(seq[c].std()) or 1.0) for c in SOIL_COLS}
 
@@ -89,6 +103,7 @@ def build(seq, vocab=None, frame=None):
     if 'age_tail' in vocab: apply_tail(B, vocab['age_tail'])                                     # D85
     return B, vocab, sq
 
+@_one_thread
 def d74_features(B, seq_cols, ti, po):
     """D74 per-tree and per-slot inputs, all from visible records: observed log DIA growth rate, DIA and crown class at the prior's slot la,
     anchor ages (column anc_agedia, fit plots only), height method classes (column htcd; HTCD 4 heights masked). Absent columns leave the model as before."""
@@ -128,6 +143,7 @@ def apply_miss(B, eps):
     """D76: P(no record) = 1 - p_s (1 - eps) g sigma(x) at pre-debut subplot-level slots, i.e. the term's p_s scaled by miss_keep = 1 - eps there"""
     B['miss_keep'] = torch.where(pre_debut_subplot(B), torch.full_like(B['v'], 1.0 - eps), torch.ones_like(B['v']))
 
+@_one_thread
 def calibrate_miss(B, log=print):
     """D76: eps, the rate at which a not-yet-listed, tally-size tree on a fully sampled spot goes unrecorded without a code, fixed from the data
     in B (fit plots) before training. G_MAX = the MISS_Q quantile of annual DIA growth between consecutive measured visible records of trees
@@ -171,6 +187,7 @@ def apply_tail(B, sl):
 
 TAIL_MIN = 200                                                                                  # D85: anchors below the prior median a width needs
 
+@_one_thread
 def calibrate_tail(B, log=print):
     """D85 (am. 4: per direct model): sigma_L from the anchors in B (fit plots), against the coupled prior at the prior's slot: the half-normal fit
     sqrt(mean z^2) of the anchors below the prior median, clipped to [0.5, 1]; total age at la from each anchor as calibrate_coupling. One width per
@@ -212,6 +229,7 @@ def corr_keep(ps, lg, xt, B):
         Q = torch.where(elt, 1 - (1 - Q) * (1 - m), Q)
     return torch.stack(keep, -1)
 
+@_one_thread
 def calibrate_rho(B, log=print):
     """D85: rho from the coded misses in B (fit plots): trees with the missed mode at the visit before a debut >= 5 in at subplot level; their sampled
     pre-debut subplot-level visits at which the diameter, backcast from the debut with the tree's observed rate (else its wood type's median), was at or
@@ -252,6 +270,7 @@ def apply_coupling(B, cp):
         es = sapling_eligible(B); sp = cp['sapling']
         B['af_shift'] = torch.where(es, sp['delta'] * (sapling_x(B, cp) - sp['m']), B['af_shift'])
 
+@_one_thread
 def calibrate_coupling(B, log=print, sapling=False):
     """D74: fixed coupling from the anchors in B (fit plots), before training; nothing here is learned in the joint.
     Total age at la from each anchor: AGEDIA + l0 - (t_anchor - t_la). Regress log total age - af_mu on the log rate (classes 1-3 pooled): delta, and the
@@ -494,6 +513,7 @@ def model_from_cfg(vocab, cfg):
 PRED_AREA = (24.0 ** 2 - 6.8 ** 2) / 6.8 ** 2      # the subplot outside the microplot over the microplot: what one practice lineage stands for
 PRED_BS = 64
 
+@_one_thread
 def practice_tensors(rows, vocab, log=print):
     """-> the tensors of the practice copies of `rows` (the microplot lineages the size benchmark would use, hidden as for a tree first seen at
     the subplot level), with the targets the predictive term scores: p_mD / p_lD / p_var (a hidden sized record: its log DIA and FIA's
