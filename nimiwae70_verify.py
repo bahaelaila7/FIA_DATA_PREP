@@ -432,7 +432,7 @@ z27 = torch.randn(4, B27['v'].shape[0], M.DZ); z27b = z27.clone(); z27b[..., 0] 
 g27 = torch.Generator().manual_seed(0); n27 = 500000; Dr = torch.rand(n27, generator=g27) * 30 + 0.05; Ar = Dr + F.softplus(torch.randn(n27, generator=g27) * 3) + 1e-3
 or27 = M.cr_step(Dr, Ar, F.softplus(torch.randn(n27, generator=g27) * 4 - 6), torch.exp(torch.empty(n27).uniform_(-1, 1.5, generator=g27)), torch.rand(n27, generator=g27) * 12)
 check('D92: over 500,000 random steps (tiny rates and tiny size / ceiling ratios among them) none steps down or passes its ceiling', bool((or27 >= Dr).all() and (or27 <= Ar).all()))
-check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx')))
+check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx', 'cfcx')))
 # D92 am. 3: crx starts as one regime per tree (the split then has no effect); the event-year channels
 torch.manual_seed(1); mx = A.make_model(v24, growth='crx')
 with torch.no_grad():
@@ -452,7 +452,16 @@ t28 = (sq28.measdate - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=1) / 365.
 check('D92 evyr: positions are the year\'s middle in (previous slot, slot], clipped; a tree\'s first slot has no interval and reads 0',
       np.allclose(e28[0], [0, 1, 0, 0, 1]) and np.allclose(e28[1], [0, (2007.5 - 2005.4976) / 5.0, 0, 0, 0.0], atol=2e-3) and np.allclose(e28[2], [0, 0, 0.25, 0, 0])
       and np.allclose(e28[3], [0, 0, 1, 0, 1]) and np.allclose(e28[4], [0, 0, 1.0, 0, (2012.5 - 2010.4976) / 5.0], atol=2e-3), f'{[np.round(x, 3).tolist() for x in e28]}')
-for g_ in ('cr', 'cfc', 'crx'):
+# D92 am. 5: cfcx is the cell with a split; its first slot is cfc's first slot, and the split moves the path (it is a free quantity here)
+torch.manual_seed(1); mc = A.make_model(v24, growth='cfc'); torch.manual_seed(1); mcx = A.make_model(v24, growth='cfcx')
+with torch.no_grad():
+    for nm_, p_ in mc.named_parameters(): p_.add_(0.05 * torch.randn_like(p_))
+    sd_ = mc.state_dict(); mcx.load_state_dict({**mcx.state_dict(), **sd_}); Dc0 = mc.decode(z27, B27)[0]; Dx0 = mcx.decode(z27, B27)[0]
+    mcx.evs.bias.fill_(4.0); Dx1 = mcx.decode(z27, B27)[0]
+check('D92 cfcx: with cfc\'s weights its first slot is cfc\'s first slot; moving the split moves the later slots only',
+      float((Dc0[..., 0] - Dx0[..., 0]).abs().max()) < 1e-6 and float((Dx1[..., 0] - Dx0[..., 0]).abs().max()) == 0.0 and float((Dx1[..., 1:5] - Dx0[..., 1:5]).abs().max()) > 1e-4,
+      f'later slots moved by up to {float((Dx1[..., 1:5] - Dx0[..., 1:5]).abs().max()):.3f}')
+for g_ in ('cr', 'cfc', 'crx', 'cfcx'):
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
     with torch.no_grad():
         for p_ in mg.parameters(): p_.add_(0.05 * torch.randn_like(p_))                    # off the zero-initialised heads
