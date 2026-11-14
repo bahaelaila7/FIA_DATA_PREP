@@ -432,7 +432,7 @@ z27 = torch.randn(4, B27['v'].shape[0], M.DZ); z27b = z27.clone(); z27b[..., 0] 
 g27 = torch.Generator().manual_seed(0); n27 = 500000; Dr = torch.rand(n27, generator=g27) * 30 + 0.05; Ar = Dr + F.softplus(torch.randn(n27, generator=g27) * 3) + 1e-3
 or27 = M.cr_step(Dr, Ar, F.softplus(torch.randn(n27, generator=g27) * 4 - 6), torch.exp(torch.empty(n27).uniform_(-1, 1.5, generator=g27)), torch.rand(n27, generator=g27) * 12)
 check('D92: over 500,000 random steps (tiny rates and tiny size / ceiling ratios among them) none steps down or passes its ceiling', bool((or27 >= Dr).all() and (or27 <= Ar).all()))
-check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft')))
+check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx')))
 # D92 am. 3: crx starts as one regime per tree (the split then has no effect); the event-year channels
 torch.manual_seed(1); mx = A.make_model(v24, growth='crx')
 with torch.no_grad():
@@ -481,7 +481,21 @@ with torch.no_grad():
     i1, xa = st27(x27, 0.7); ia, xb = st27(x27, 0.3); ib, xc = st27(xb, 0.4)
 check('D92 cft: two steps over 0.3 and 0.4 equal one over 0.7: the state exactly, the growth to the quadrature error',
       float((xa - xc).abs().max()) < 1e-6 and float(((i1 - ia - ib).abs() / i1).max()) < 1e-3, f'state {float((xa - xc).abs().max()):.1e}, growth {float(((i1 - ia - ib).abs() / i1).max()):.1e} relative')
-for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft'):
+# D92 am. 10: cftx is cft with a split. With the split at the start of every interval it is cft; moving the split moves the later slots only;
+# and where two visits have the same regime (the same decoder state) the split is immaterial (the property cfcx lacks)
+torch.manual_seed(1); mtx = A.make_model(v24, growth='cftx')
+with torch.no_grad():
+    mtx.load_state_dict({**mtx.state_dict(), **mt.state_dict()}); mtx.evs.weight.zero_(); mtx.evs.bias.fill_(-30.0); Dx0 = mtx.decode(z27, with_dt(B27, base))[0]
+    mtx.evs.bias.fill_(0.0); Dx1 = mtx.decode(z27, with_dt(B27, base))[0]
+    f28, h28 = F.softplus(mtx.ct_f(hh27)), torch.tanh(mtx.ct_h(hh27)); r28 = lambda x_: F.softplus(mtx.ct_o(x_))[..., 0]
+    def pt28(x_, d):
+        xm, xn = h28 + (x_ - h28) * torch.exp(-f28 * d / 2), h28 + (x_ - h28) * torch.exp(-f28 * d); return d * (r28(x_) + 4 * r28(xm) + r28(xn)) / 6, xn
+    gw, xw = pt28(x27, 0.6); ga, xa_ = pt28(x27, 0.6 * 0.37); gb, xb_ = pt28(xa_, 0.6 * 0.63)
+check('D92 cftx: with the split at the start it is cft; moving the split moves the later slots only; under one regime the split is immaterial',
+      float((Dx0 - Dt).abs().max()) < 1e-5 and float((Dx1[..., 0] - Dx0[..., 0]).abs().max()) == 0.0 and float((Dx1[..., 1:5] - Dx0[..., 1:5]).abs().max()) > 1e-4
+      and float((xw - xb_).abs().max()) < 1e-6 and float(((gw - ga - gb).abs() / gw).max()) < 1e-3,
+      f'vs cft {float((Dx0 - Dt).abs().max()):.1e}; later slots moved by up to {float((Dx1[..., 1:5] - Dx0[..., 1:5]).abs().max()):.3f}; one regime: growth {float(((gw - ga - gb).abs() / gw).max()):.1e} relative')
+for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'):
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
     with torch.no_grad():
         for p_ in mg.parameters(): p_.add_(0.05 * torch.randn_like(p_))                    # off the zero-initialised heads

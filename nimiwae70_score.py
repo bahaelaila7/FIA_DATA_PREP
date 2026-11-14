@@ -95,7 +95,7 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     crx (am. 3): the split's quantiles; the size of the change in the DIA log rate in intervals with a recorded disturbance or treatment code
         against those without (the change is free: does the model spend it on recorded events?); the tree's rate and ceiling excess; with
         the event-year inputs, the predicted split against the recorded disturbance year's position."""
-    if m.growth not in ('cr', 'cfc', 'crx', 'cfcx', 'cft'): return {}
+    if m.growth not in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'): return {}
     torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
     B, _, _ = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; cap = {}
     hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0], o=o)); acc, tree = [], []
@@ -112,7 +112,7 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
                 for t in range(1, M.T_MAX):
                     d = dt[..., t] * v[..., t]; i1, xn = inc(x, t, d); ia, xa = inc(x, t, d / 2); ib, xb = inc(xa, t, d / 2); ok = v[..., t] & (dt[..., t] > 0)
                     acc.append(torch.stack([((i1 - ia - ib).abs() / i1.clamp(min=1e-6))[ok], (xn - xb).abs().amax(-1)[ok], (i1 / d.clamp(min=1e-6))[ok], f_[:, :, t].mean(-1)[ok]], 1).cpu()); x = xn
-            elif m.growth in ('crx', 'cfcx'):                                                # cfcx (am. 5): the split only (no persistent parameters, no change)
+            elif m.growth in ('crx', 'cfcx', 'cftx'):                                        # cfcx (am. 5), cftx (am. 10): the split only (no persistent parameters, no change)
                 ok = v[..., 1:] & (dt[..., 1:] > 0); sf = torch.sigmoid(m.evs(hh)[..., 0])[..., 1:]; dk = m.evc(hh)[..., 0][..., 1:].abs() if m.growth == 'crx' else torch.zeros_like(sf)
                 cd = (s['cov'][..., M.COV.index('dt') + 1:M.NCOV].sum(-1) > 0)[None].expand(K, -1, -1)[..., 1:]       # any treatment or disturbance code at the visit
                 e0 = M.NCOV + (M.NNF if m.nbfate else 0)
@@ -135,9 +135,9 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     a = torch.cat(acc).numpy(); qq = lambda x: {f'q{p}': float(np.quantile(x, p / 100)) for p in (10, 50, 90)} if len(x) else None
     if m.growth == 'cft':
         return dict(growth='cft', steps=int(len(a)), one_vs_two_half_steps_rel_diff=qq(a[:, 0]), state_max_abs_diff=float(a[:, 1].max()), dia_rate_in_per_decade=qq(a[:, 2]), relaxation_per_decade=qq(a[:, 3]))
-    if m.growth == 'cfcx':
+    if m.growth in ('cfcx', 'cftx'):
         c1, c0 = a[a[:, 2] > 0], a[a[:, 2] == 0]; dy = a[a[:, 3] > 0]
-        R = dict(growth='cfcx', steps=int(len(a)), split=qq(a[:, 0]), split_coded=dict(n=int(len(c1)), **(qq(c1[:, 0]) or {})), split_uncoded=dict(n=int(len(c0)), **(qq(c0[:, 0]) or {})))
+        R = dict(growth=m.growth, steps=int(len(a)), split=qq(a[:, 0]), split_coded=dict(n=int(len(c1)), **(qq(c1[:, 0]) or {})), split_uncoded=dict(n=int(len(c0)), **(qq(c0[:, 0]) or {})))
         if m.evyr and len(dy) > 1:
             R['split_vs_recorded_year'] = dict(n=int(len(dy)), mean_abs_diff=float(np.abs(dy[:, 0] - dy[:, 4]).mean()), corr=float(np.corrcoef(dy[:, 0], dy[:, 4])[0, 1]) if dy[:, 0].std() > 0 and dy[:, 4].std() > 0 else None)
         return R

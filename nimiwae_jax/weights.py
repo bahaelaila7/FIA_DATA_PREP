@@ -62,7 +62,8 @@ def pairs(m: NIMIWAE70):
     P += _transformer('dtr', gen.tr) + _linear('dout', gen.dout)
     if gen.growth == 'cr': P += _linear('grk', gen.grk) + _embed('grp', gen.grp)                 # D92
     if gen.growth == 'crx': P += _linear('grk', gen.grk) + _linear('gra', gen.gra) + _embed('grp', gen.grp) + _linear('evs', gen.evs) + _linear('evc', gen.evc)   # D92 am. 3
-    if gen.growth == 'cft': P += _linear('ct_f', gen.ct_f) + _linear('ct_h', gen.ct_h) + _linear('ct_o', gen.ct_o)   # D92 am. 8
+    if gen.growth == 'cftx': P += _linear('evs', gen.evs)                                        # D92 am. 10
+    if gen.growth in ('cft', 'cftx'): P += _linear('ct_f', gen.ct_f) + _linear('ct_h', gen.ct_h) + _linear('ct_o', gen.ct_o)   # D92 am. 8
     if gen.growth == 'cfcx': P += _linear('evs', gen.evs)                                        # D92 am. 5
     if gen.growth in ('cfc', 'cfcx'): P += _linear('cf_b', gen.cf_b) + _linear('cf_f', gen.cf_f) + _linear('cf_g', gen.cf_g) + _linear('cf_h', gen.cf_h) + _linear('cf_o', gen.cf_o)
     P += [('lsdisc', gen.lsdisc, None, None), ('lscr', gen.lscr, None, None), ('lrho', gen.lrho, None, None)]
@@ -72,7 +73,7 @@ def pairs(m: NIMIWAE70):
 
 def from_torch(tm, rngs=None) -> NIMIWAE70:
     """a Flax NIMIWAE70 holding the weights of the PyTorch nimiwae70.NIMIWAE70 `tm` (same architecture, built from its attributes)"""
-    assert tm.censor == 'known' and tm.growth in ('flex', 'cr', 'cfc', 'crx', 'cfcx', 'cft') and not tm.noise and not tm.prior_ctx, 'the JAX port covers the known rule, no noise, static prior; growth flex / cr / cfc / crx'
+    assert tm.censor == 'known' and tm.growth in ('flex', 'cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx') and not tm.noise and not tm.prior_ctx, 'the JAX port covers the known rule, no noise, static prior; growth flex / cr / cfc / crx'
     assert getattr(tm, 'd_model', 64) == 64 and getattr(tm, 'n_layers', 2) == 2, 'the JAX port covers the default network only (D82)'
     sizes = (tm.st_q.e[0].num_embeddings - 1, tm.st_q.e[1].num_embeddings - 1, tm.st_q.e[2].num_embeddings - 1, tm.st_q.e[3].num_embeddings - 1, tm.st_q.e[6].num_embeddings - 1)
     flow_cfg = None
