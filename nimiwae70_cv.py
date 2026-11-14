@@ -465,7 +465,9 @@ def rescore93(a):
     (the labelled benchmarks' instance rows), design93_e{epoch}.parquet (the pre-debut slots of subplot-level trees: P(exists), sharpness, width)
     and ruler93_e{epoch}.json (the design check by distance, the D92 readings)."""
     ep = a.compare_epoch or 60; d = f'{a.rescore93}/f{a.fold}_age1'; out, des = f'{d}/rows93_e{ep}.parquet', f'{d}/design93_e{ep}.parquet'
-    if all(os.path.exists(x) and os.path.getmtime(x) >= os.path.getmtime(f'{d}/model_e{ep}.pt') for x in (out, des, f'{d}/ruler93_e{ep}.json')): print('already done', out); return
+    import pyarrow.parquet as pq
+    if (all(os.path.exists(x) and os.path.getmtime(x) >= os.path.getmtime(f'{d}/model_e{ep}.pt') for x in (out, des, f'{d}/ruler93_e{ep}.json'))
+            and 'val' in pq.read_schema(out).names and 'bound_k100' in json.load(open(f'{d}/ruler93_e{ep}.json'))): print('already done', out); return   # files of an earlier ruler version are redone
     tr = pd.read_parquet(f'{a.data}/seq.parquet', filters=[('split', 'in', ['train', 'val'])]).merge(pd.read_parquet(f'{a.data}/ht_refs.parquet'), on=M.K_ + ['invyr'], how='left')
     held_k, _, _ = split_plots(sorted(tr[tr.split == 'train'].plot_key.unique()), a.fold); held = tr[tr.plot_key.isin(set(held_k)) | (tr.split == 'val')]; del tr
     assert not (set(held[held.split == 'val'].plot_key) & set(held[held.split == 'train'].plot_key)), 'a plot is in two splits'
@@ -476,9 +478,13 @@ def rescore93(a):
     for seed in (0, 1, 2):
         r = S.rows91(m, held, seed=seed); rows.append(r)
         print(f'[rescore93 {a.rescore93}] seed {seed}: ' + ', '.join(f'{b} {v:.4f}' for b, v in r.groupby('bench').loss.mean().items()), flush=True)
-    rows = pd.concat(rows); rows.to_parquet(out + '.tmp'); os.replace(out + '.tmp', out)
+    vk = set(held[held.split == 'val'].plot_key); rows = pd.concat(rows); rows['val'] = rows.plot_key.isin(vk)   # which plots are VAL: the comparison also reports the fold's held plots alone
+    rows.to_parquet(out + '.tmp'); os.replace(out + '.tmp', out)
     slots, R = S.design_rows(m, held); slots.to_parquet(des + '.tmp'); os.replace(des + '.tmp', des)
-    R = dict(design=R, size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held))
+    # the held-out bound at one K for every run (the training curve's bound uses the run's own K, so runs trained at different K cannot be compared on it)
+    hs = held[held.split == 'train']; kb = hs[M.K_].drop_duplicates().sample(min(20000, hs[M.K_].drop_duplicates().shape[0]), random_state=0)
+    Bb, _, _ = m.build(hs.merge(kb, on=M.K_), m.vocab); torch.manual_seed(0); lb, eb = bound(m, Bb, 100, a.device)
+    R = dict(design=R, bound_k100=dict(trees=int(Bb['v'].shape[0]), bound=lb, median_effective_draws=eb), size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held))
     json.dump(R, open(f'{d}/ruler93_e{ep}.json', 'w'), indent=1, default=float); print(json.dumps(R['design'], indent=1, default=float))
 
 def compare93(a):
@@ -490,14 +496,14 @@ def compare93(a):
     # --arms NAME[@EPOCH],...: the arms in their walk order, each at its own epoch (default: the reference's, --compare-epoch); D94 uses it
     spec = [x.split('@') for x in (a.arms or 'd93_pp,d93_pred,d93_pp_pred').split(',')]; ORDER = tuple(x[0] for x in spec); AEP = {x[0]: int(x[1]) if len(x) > 1 else ep for x in spec}; AEP[refn] = ep
     P = lambda arm, f: f'{a.out}/{arm}/f0_age1/{f}_e{AEP[arm]}'
-    rows = lambda arm: pd.read_parquet(P(arm, 'rows93') + '.parquet').groupby(K + ['plot_key'], as_index=False).agg(loss=('loss', 'mean'))
+    rows = lambda arm: pd.read_parquet(P(arm, 'rows93') + '.parquet').groupby(K + ['plot_key'], as_index=False).agg(loss=('loss', 'mean'), val=('val', 'first'))
     def g1(arm):
         g = pd.read_parquet(P(arm, 'g1') + '.parquet'); g['plot_key'] = g[M.K_[:4]].astype(int).astype(str).agg('_'.join, axis=1)
         return g.assign(loss=(g.q50 - g.truth).abs())[M.K_ + ['invyr', 'plot_key', 'loss']]
-    des = lambda arm: pd.read_parquet(P(arm, 'design93') + '.parquet'); rul = lambda arm: json.load(open(P(arm, 'ruler93') + '.json'))['design']
+    des = lambda arm: pd.read_parquet(P(arm, 'design93') + '.parquet'); rul = lambda arm: json.load(open(P(arm, 'ruler93') + '.json'))['design']; bnd = lambda arm: json.load(open(P(arm, 'ruler93') + '.json')).get('bound_k100')
     pair = lambda x, y, on: x.merge(y, on=on, suffixes=('_a', '_b')).rename(columns={'loss_a': 'la', 'loss_b': 'lb'})
     ref, gref, dref, rref = rows(refn), g1(refn), des(refn), rul(refn)
-    R = dict(epoch=ep, arm_epochs={k: AEP[k] for k in ORDER}, bars=D91_BARS, reference=refn, reference_design=rref, arms={})
+    R = dict(epoch=ep, arm_epochs={k: AEP[k] for k in ORDER}, bars=D91_BARS, reference=refn, reference_design=rref, reference_bound_k100=bnd(refn), arms={})
     for arm in ORDER:
         if not os.path.exists(P(arm, 'rows93') + '.parquet'): continue
         x = pair(ref, rows(arm), K + ['plot_key']); assert len(x) >= 0.995 * len(ref), f'{arm}: only {len(x)} of the reference\'s {len(ref)} instances are scored by both'
@@ -507,7 +513,8 @@ def compare93(a):
         d_ = dref.merge(des(arm), on=M.K_ + ['invyr', 'plot_key'], suffixes=('_a', '_b')); ra = rul(arm)
         read = {c: _boot91(d_.rename(columns={f'{c}_a': 'la', f'{c}_b': 'lb'})[['plot_key', 'la', 'lb']].dropna(), rng) for c in ('sharp', 'width')}
         left = sorted(k for k, v in ra['by_lag'].items() if v.get('inside') is False and rref['by_lag'].get(k, {}).get('inside') is True)
-        R['arms'][arm] = dict(measures=m_, no_harm=noharm, gains=gains, passes=bool(noharm and any(gains.values())), readings=read, design=ra, leaves_microplot_range=left,
+        xh = x[~x.val_a.astype(bool)]; held_only = {b: _boot91(xh[xh.bench == b], rng) for b in ('E1', 'E2', 'E3', 'size')}   # a reading: the same on the fold's held plots alone (VAL plots served earlier design choices)
+        R['arms'][arm] = dict(measures=m_, measures_held_plots_only=held_only, bound_k100=bnd(arm), no_harm=noharm, gains=gains, passes=bool(noharm and any(gains.values())), readings=read, design=ra, leaves_microplot_range=left,
                               instances_both=int(len(x)), instances_reference=int(len(ref)))
     ok = [k for k in ORDER if k in R['arms'] and R['arms'][k]['passes'] and not R['arms'][k]['leaves_microplot_range']]
     R['flagged'] = [k for k in ORDER if k in R['arms'] and R['arms'][k]['passes'] and R['arms'][k]['leaves_microplot_range']]

@@ -494,22 +494,14 @@ def model_from_cfg(vocab, cfg):
 PRED_AREA = (24.0 ** 2 - 6.8 ** 2) / 6.8 ** 2      # the subplot outside the microplot over the microplot: what one practice lineage stands for
 PRED_BS = 64
 
-def apply_constants(B, vocab, d74, d76, d85, age):
-    """the calibrated constants of a run (its vocabulary) applied to other tensors of the same frame rules, in the trainer's order"""
-    if d74 and age: apply_coupling(B, vocab['age_coupling'])
-    if d76: apply_miss(B, vocab['miss_eps'])
-    if d85:
-        apply_corr_miss(B, vocab['miss_eps'], vocab['miss_rho'])
-        if age: apply_tail(B, vocab['age_tail'])
-
-def practice_tensors(rows, vocab, d74=False, d76=False, d85=False, age=True, log=print):
+def practice_tensors(rows, vocab, log=print):
     """-> the tensors of the practice copies of `rows` (the microplot lineages the size benchmark would use, hidden as for a tree first seen at
     the subplot level), with the targets the predictive term scores: p_mD / p_lD / p_var (a hidden sized record: its log DIA and FIA's
-    measurement variance) and p_mE / p_E (existence the copy hid: 1 at a hidden record, 0 where a FALSE label was dropped)."""
+    measurement variance) and p_mE / p_E (existence the copy hid: 1 at a hidden record, 0 where a FALSE label was dropped). build applies
+    the run's calibrated constants from the vocabulary (coupling, crew misses, tail), as for every tensor built with it."""
     b = M.bench_sizes(rows, interval=False); keys = b[M.K_].drop_duplicates(); u = rows.merge(keys, on=M.K_)
     Bc, _, sc = build(b, vocab); Bu, _, su = build(u, vocab)
     assert (sc.drop_duplicates('_tid')[M.K_].to_numpy() == su.drop_duplicates('_tid')[M.K_].to_numpy()).all(), 'the copies and their originals are not in the same order'
-    apply_constants(Bc, vocab, d74, d76, d85, age)
     hD = ((Bu['mD'] - Bc['mD']) > 0).float(); h1 = ((Bu['real'] - Bc['real']) > 0).float(); h0 = ((Bu['ev'] == M.EV['false_soft']) & (Bc['ev'] != M.EV['false_soft'])).float() * Bc['v']
     assert float((hD * (1 - h1)).sum()) == 0 and float((h1 * h0).sum()) == 0, 'a hidden size without a hidden record, or a slot both hidden-present and hidden-absent'
     Bc['p_mD'] = hD; Bc['p_lD'] = Bu['lD'] * hD; Bc['p_var'] = torch.where(hD > 0, torch.exp(2 * M.ls_dia(Bu['lD'])), torch.ones_like(hD))
@@ -538,9 +530,16 @@ def saved_constants(state_path, backend):
     else: fp = torch.load(state_path, weights_only=False, map_location='cpu')['fingerprint']
     return {k: fp[k] for k in ('coupling', 'miss_eps', 'miss_rho', 'age_tail') if fp.get(k) is not None}
 
+def _sig9(x):
+    """floats of a calibrated constant (a number, or dicts / lists of them) rounded to 9 significant digits"""
+    if isinstance(x, dict): return {k: _sig9(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)): return type(x)(_sig9(v) for v in x)
+    if isinstance(x, float) or isinstance(x, np.floating): return float(f'{float(x):.9g}')
+    return x
+
 def keep_saved(saved, key, new, log=print):
     """the saved run's constant where the recomputed one agrees with it up to round-off; otherwise the new one (and the resume is then refused)"""
-    old = saved.get(key)
+    new = _sig9(new); old = saved.get(key)       # 9 significant digits: the recomputation differs in the 11th between processes, which made two starts of one setup diverge
     if old is None or not same_setup(old, new): return new
     if old != new: log(f'resume: {key} recomputed within round-off of the saved run; the saved value is used')
     return old
