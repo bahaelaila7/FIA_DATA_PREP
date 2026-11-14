@@ -2186,6 +2186,31 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Reported, not bars:** size error by years between the hidden visit and the tree's first visible record, and by interval length; the share of trees at their ceiling; the fitted shapes p by species; time-consistency of `cfc` (one long step against two).
 - **First, a diagnostic on D91's rows (no training):** `pool`'s size error against years back and interval length. If it does not grow with distance, a growth law has little to fix; the arms still run, and the reading goes with the result.
 
+**D92, measured (2026-11-14; fold 0, epoch 60, all 5,492 held plots, 3 scoring seeds, paired plot bootstrap against `d91_pool`; `out_d92/d92_compare.json`, read through the watcher): `cft` is adopted.**
+
+| arm - `d91_pool` (5 %, 95 %) | E1 | size | E2 | E3 | verdict |
+|---|---|---|---|---|---|
+| `crx` | **+0.0034 (+0.0021, +0.0048)** | -2.0 % (-3.5, -0.5) | -0.0003 | -0.0004 | fails (E1 harm) |
+| `crx_yr` | **+0.0028 (+0.0014, +0.0044)** | -2.2 % (-3.8, -0.8) | -0.0006 | -0.0001 | fails (E1 harm) |
+| `cr` | -0.0033 (-0.0048, -0.0017) | -3.3 % (-4.8, -1.8) | -0.0005 | -0.0003 | passes |
+| `cft` | -0.0039 (-0.0054, -0.0023) | **-5.1 % (-6.6, -3.7)** | -0.0006 | -0.0009 | passes; beats `cr`; **adopted** |
+| `cftx` | -0.0033 (-0.0047, -0.0018) | -4.2 % (-5.6, -2.9) | -0.0004 | -0.0005 | passes; does not beat `cft` |
+| `cftx_yr` | -0.0029 (-0.0043, -0.0015) | -3.0 % (-4.4, -1.5) | -0.0005 | -0.0002 | passes; does not beat `cft` |
+| `cfc` | -0.0032 (-0.0044, -0.0020) | -2.2 % (-3.7, -0.7) | -0.0006 | -0.0001 | passes; does not beat `cft` |
+| `cfcx` | -0.0047 (-0.0060, -0.0033) | -1.4 % (-3.1, +0.4) | -0.0006 | -0.0004 | passes (E1 only); does not beat `cft` |
+| `cfcx_yr` | **-0.0049 (-0.0063, -0.0035)** | -4.9 % (-6.4, -3.5) | -0.0007 | -0.0005 | passes; does not beat `cft` |
+
+- Levels of `d91_pool`: size 0.1341, E1 0.0491, E2 0.0822, E3 0.0239. G1 moves by at most 0.0012 yr in any arm.
+- **What the registered readings show.**
+  - **No arm uses a change point.** The trained split sits at the start of the interval in every split arm (median share of the interval before it: `cfcx` 0.0012, `cfcx_yr` 5e-05, `cftx` 6e-08, `crx_yr` 2e-07, `cftx_yr` 3e-15, `crx` 2e-21), in coded and uncoded intervals alike, and it does not follow the recorded year (correlation 0.004 in `cftx_yr`, 0.04 in `cfcx_yr`).
+  - **`crx` is not a persistent regime:** it changes the log rate by a median of 5.1 in every interval, coded or not (99.99 % above 0.1), so it is `cr` with more parameters; `crx_yr` by 0.44.
+  - **`cft` reduced to the simplest law true to time:** its state relaxes at a median rate of 75 per decade, i.e. at once, so growth is this visit's rate times the elapsed years, with no memory in the cell.
+  - **The trained `cfc` cell is not a function of elapsed time:** one step against two half steps differs by 97 % at the median (`cft`: 3 %).
+  - **Size error by years back** (under 6 / 6-11 / 11-16 / over 16; reference 0.092 / 0.124 / 0.192 / 0.249): `cft` -5.0 / -3.9 / -6.3 / -6.3 %; `cfcx_yr` -3.8 / -4.6 / -5.7 / -6.4 %; `cfc` -3.5 / -2.2 / -2.0 / -0.3 %; `cfcx` -2.5 / -2.5 / -1.8 / +5.5 %; `crx` +0.4 / -1.6 / -2.3 / -7.0 %.
+- **Reading.** Tying growth to elapsed years is what helps, and the gain holds at every distance; nothing else in the cells is used. With a split at zero, `cftx` is `cft` (a zero-length part does nothing in a cell true to time), while `cfcx` is `cfc` with a second update of the state per visit that reads the previous visit's decoder state (in `cfc` a zero-length step still moves the state): more depth, not a change point.
+- **`cfcx_yr` (user: "is it smuggling something?"): open.** It differs from `cfcx` only by the five year channels, used as inputs and not for the split. Of the size benchmark's lineages 49 % carry a dated treatment on some slot (86 % in planted stands, 34 % in natural ones), 87 % of them cutting, 27 % artificial and 17 % natural regeneration, 23 % site preparation; 38 % are dated before the tree's first record. So the channels can carry the stand's starting date, which is an estimated age in all but name and conflicts with the rule that estimated ages are never inputs. Against that reading: `crx_yr` and `cftx_yr` read the same channels and gain nothing on size. Test when the rows are copied back: `cfcx_yr` against `cfcx` by stand origin and by whether a dated treatment is on the lineage.
+- **Follows:** D94 and D93 take `d92_cft` as their base.
+
 **D92 amendment 11 (2026-11-14; the am. 10 code and a read of the `cft` code, before the arms run and before any `POST=d92`).**
 - **`cft` read again: nothing found.** Shapes, the interval in decades with 0 on padding (no growth, the state holds), the first slot, Simpson's weights, the readings on the model's device, the weight transfer. Its decoder outputs are bit-identical before and after the split was added to the shared step (8 tensors on a fixed input).
 - **Built as registered:** `--growth cftx` in both backends (the `cft` step applied to the two parts of the interval, plus one layer for the split); `cftx_yr` is `--growth cftx --evyr 1`. Default arms `crx crx_yr cr cfc cft cftx cftx_yr cfcx cfcx_yr`; `--compare92` walks the am. 10 order.
