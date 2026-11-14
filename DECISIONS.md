@@ -2186,6 +2186,12 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Reported, not bars:** size error by years between the hidden visit and the tree's first visible record, and by interval length; the share of trees at their ceiling; the fitted shapes p by species; time-consistency of `cfc` (one long step against two).
 - **First, a diagnostic on D91's rows (no training):** `pool`'s size error against years back and interval length. If it does not grow with distance, a growth law has little to fix; the arms still run, and the reading goes with the result.
 
+**D92 amendment 12 (2026-11-14; user, on the result: "I don't know why cft is adopted. cft is too loose (basically a new growth dynamics every visit). I thought cft, cr, and cfc are control only."): the script's "adopted" is not an adoption of a growth law.**
+- **Why the script says it:** the adoption rule (D92, am. 3, 5, 8, 10; written by the assistant) walks all nine arms as candidates. It never marked `cr`, `cft` and `cfc` as controls, although the assistant had called `cr` "the control for `crx`" to the user. That is an error of the registration, not a finding.
+- **What stands:** the measured table and readings below. `cft` in its trained form is this visit's rate times the elapsed years: as free per visit as `pool`'s increments, with time explicit. It is not a constrained growth law.
+- **What D92 did not test:** the user's question, a rigid form that constrains incomplete lineages. The constrained arm escaped: `crx` changes its rate in every interval (median 5.1 in log rate, coded or not) and puts the split at zero, as am. 4 warned a free change might.
+- **Pending the user:** the base for D94 and D93 (`d91_pool`, or `d92_cft` taken as an input-form change and recorded as such), and whether to register arms whose constraint cannot be escaped (strictly persistent parameters; a change allowed only at visits with a recorded event; the same in the time-true form).
+
 **D92, measured (2026-11-14; fold 0, epoch 60, all 5,492 held plots, 3 scoring seeds, paired plot bootstrap against `d91_pool`; `out_d92/d92_compare.json`, read through the watcher): `cft` is adopted.**
 
 | arm - `d91_pool` (5 %, 95 %) | E1 | size | E2 | E3 | verdict |
