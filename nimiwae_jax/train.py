@@ -29,6 +29,7 @@ def to_device(B):
     out = {}
     B = dict(B)
     if 'age_sl' not in B: B['age_sl'] = torch.ones_like(B['af_mu'])
+    if 'evt' not in B: B['evt'] = torch.zeros_like(B['v'])              # D95: no event flag (the forms that read none)
     if 'miss_keep' not in B: B['miss_keep'] = torch.ones_like(B['v'])
     if 'miss_elig' not in B: B['miss_elig'] = torch.zeros_like(B['v']); B['miss_eps_t'] = torch.zeros_like(B['af_mu']); B['miss_rho_t'] = torch.zeros_like(B['af_mu'])
     for k, v in B.items():
@@ -161,6 +162,8 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
     model = W.from_torch(tm); nb_ep = (n + bs - 1) // bs
     tm.to(device)                                                       # the hook's PyTorch model lives where the CV scores (load_state_dict keeps devices)
     opt = make_optimizer(model, lr, warmup=max(1, int(0.05 * epochs * nb_ep)))   # optax: 0 warmup steps would hold the learning rate at 0
+    assert growth not in ('cre', 'cfe') or 'evt' in B, 'the growth forms cre / cfe need the event flag (--evt 1): without it no regime would ever change'   # to_device would fill zeros
+    assert Bpd is None or growth not in ('cre', 'cfe') or 'evt' in Bc_, 'the practice copies carry no event flag'
     Bd = to_device(B); key = jax.random.key(seed)
     R = record_tables(tm)                                                                      # D91 / D93: what the subplot level reads (None without it)
     log(f'train trees {n:,}; slots {int(B["v"].sum()):,}; prior on {int(B["af_has"].sum()):,} trees; K {k} (DReG); age {age}; q {q}; '
