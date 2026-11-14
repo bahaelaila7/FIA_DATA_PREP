@@ -76,6 +76,49 @@ def rows91(m, val, seed=0):
     return pd.concat(out, ignore_index=True).assign(seed=seed)
 
 BINS92 = dict(yrs_back=[0, 6, 11, 16, 99], yrs_next=[0, 4.5, 6.5, 9, 99])
+LAG93 = [0, 6.5, 12, 18, 99]                # D93: years before the debut (subplot-level trees) or before reaching the subplot level (microplot lineages)
+AREA93 = (24.0 ** 2 - 6.8 ** 2) / 6.8 ** 2  # the subplot outside the microplot over the microplot (national design radii, ft): 11.46
+
+@torch.no_grad()
+def design_rows(m, rows, K=100, seed=0):
+    """D93 ruler, no labels needed. FIA's microplot is a random part of the subplot, so the microplot lineages that reach the subplot level
+    show what subplot-level trees were before their debut.
+    -> (slots, table). slots: one row per pre-debut slot without existence evidence of an ordinary new tree (RECONCILECD 1 / 2) first recorded
+    at or above the subplot level: years before the debut, the model's P(exists), sharpness p (1 - p), the width of the 80 % size interval.
+    table: per distance, the model's mean P(exists) there against the microplot lineages at the same distance before reaching the subplot
+    level: the share recorded (they exist), the share with a FALSE label, the rest unknown; `inside`: the model's mean within
+    [recorded, recorded + unknown] widened by 2 binomial standard errors."""
+    torch.manual_seed(seed); K_ = M.K_
+    md = pd.to_datetime(rows.measdate); real = rows[rows.slot_kind == 'real'].assign(_md=md[rows.slot_kind == 'real']).sort_values(K_ + ['_md'])
+    first = real.groupby(K_, sort=False).head(1).set_index(K_)[['_md', 'dia']].rename(columns={'_md': '_debut', 'dia': '_d1'})
+    grad = real[real.dia >= real.thr_subp].groupby(K_)._md.min().rename('_grad')
+    t = rows.assign(_md=md).join(first, on=K_).join(grad, on=K_)
+    sub_trees = t[(t._d1 >= t.thr_subp) & t.rcd0.isin([1, 2])][K_].drop_duplicates()
+    mic = t[(t._d1 < t.thr_subp) & t._grad.notna() & (t._md < t._grad) & t.slot_kind.isin(['real', 'pre'])]
+    B, _, sq = m.build(rows.merge(sub_trees.assign(_s=1), on=K_).drop(columns='_s'), m.vocab); R = M.impute(m, B, K); ti, po = sq._tid.to_numpy(), sq._pos.to_numpy()
+    inv = {v: k for k, v in M.EV.items()}; sq = sq.assign(_ev=[inv[int(e)] for e in B['ev'][ti, po].numpy()], pE=R['pE'][ti, po].numpy(), q10=R['q10'][ti, po].numpy(), q90=R['q90'][ti, po].numpy())
+    sq = sq.assign(_md=pd.to_datetime(sq.measdate)).join(first, on=K_); s = sq[(sq.slot_kind == 'pre') & (sq._ev == 'none')]
+    strat = lambda d: np.where(d.stdorgcd.fillna(0).to_numpy(float) == 1, 'planted', 'natural') + np.where(d.sftwd_hrdwd.to_numpy(object) == 'S', '_softwood', '_hardwood')
+    slots = s[K_ + ['invyr', 'plot_key']].assign(yb=((s._debut - s._md).dt.days / 365.25).to_numpy(), pE=s.pE.to_numpy(), sharp=(s.pE * (1 - s.pE)).to_numpy(), width=(s.q90 - s.q10).to_numpy(), stratum=strat(s))
+    # the microplot side: the same build gives their evidence (model-free: evidence codes only)
+    Bm, _, sm = m.build(rows.merge(mic[K_].drop_duplicates().assign(_s=1), on=K_).drop(columns='_s'), m.vocab); tm, pm = sm._tid.to_numpy(), sm._pos.to_numpy()
+    sm = sm.assign(_ev=[inv[int(e)] for e in Bm['ev'][tm, pm].numpy()], _md=pd.to_datetime(sm.measdate)).join(grad, on=K_); sm = sm[(sm._md < sm._grad) & sm.slot_kind.isin(['real', 'pre'])]
+    sm = sm.assign(yb=(sm._grad - sm._md).dt.days / 365.25, stratum=strat(sm)); cut = lambda x: pd.cut(x, LAG93, right=False)
+    a = slots.groupby(cut(slots.yb), observed=True).agg(slots=('pE', 'size'), model=('pE', 'mean'), sharp=('sharp', 'mean'), width=('width', 'mean'))
+    b = sm.groupby(cut(sm.yb), observed=True).agg(mic_slots=('_ev', 'size'), recorded=('slot_kind', lambda x: float((x == 'real').mean())), false=('_ev', lambda x: float((x == 'false_soft').mean())))
+    tab = a.join(b, how='outer'); tab['unknown'] = (1 - tab.recorded - tab.false).clip(lower=0)
+    se = lambda p, n: np.sqrt(np.clip(p * (1 - p), 1e-9, None) / n.clip(lower=1))
+    tab['lo'] = tab.recorded - 2 * se(tab.recorded, tab.mic_slots); tab['hi'] = (tab.recorded + tab.unknown) + 2 * se(tab.recorded + tab.unknown, tab.mic_slots)
+    tab['inside'] = (tab.model >= tab.lo) & (tab.model <= tab.hi)
+    # the same at the visit before the debut by stand origin and wood group (a reading: where a shortfall sits)
+    s1, m1 = slots[slots.yb < LAG93[1]], sm[sm.yb < LAG93[1]]
+    st = s1.groupby('stratum').agg(slots=('pE', 'size'), model=('pE', 'mean')).join(m1.groupby('stratum').agg(mic_slots=('_ev', 'size'), recorded=('slot_kind', lambda x: float((x == 'real').mean()))), how='outer')
+    out = dict(area_ratio=AREA93, subplot_trees=int(len(sub_trees)), microplot_lineages=int(mic[K_].drop_duplicates().shape[0]), count_ratio=float(len(sub_trees) / max(mic[K_].drop_duplicates().shape[0], 1)),
+               sharp=float(slots.sharp.mean()), width=float(slots.width.mean()), slots=int(len(slots)),
+               by_lag={str(k): {c: (None if pd.isna(v) else (bool(v) if c == 'inside' else float(v))) for c, v in r.items()} for k, r in tab.iterrows()},
+               first_lag_by_stratum={str(k): {c: (None if pd.isna(v) else float(v)) for c, v in r.items()} for k, r in st.iterrows()})
+    return slots, out
+
 
 def size_by_distance(x, cols=('loss',)):
     """D92 reading: mean size error by years back to the first visible record and by the interval to the next record (x: size instance rows)"""

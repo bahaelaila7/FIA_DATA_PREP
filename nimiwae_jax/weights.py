@@ -45,7 +45,8 @@ def _transformer(pre_t, tr, d=64, heads=4):
     return out
 
 def _level2(pre_t, l2):
-    return _linear(f'{pre_t}.phi.0', l2.phi0) + _linear(f'{pre_t}.phi.2', l2.phi1) + _linear(f'{pre_t}.inp', l2.inp) + _transformer(f'{pre_t}.tr', l2.tr) + _linear(f'{pre_t}.out', l2.out)
+    return (_linear(f'{pre_t}.phi.0', l2.phi0) + _linear(f'{pre_t}.phi.2', l2.phi1) + _linear(f'{pre_t}.inp', l2.inp) + _transformer(f'{pre_t}.tr', l2.tr) + _linear(f'{pre_t}.out', l2.out)
+            + ((_linear(f'{pre_t}.phip.0', l2.phip0) + _linear(f'{pre_t}.phip.2', l2.phip1)) if l2.plot else []))   # D93: the plot level's embedding
 
 def _static(pre_t, st):
     return [x for i, e in enumerate(st.emb) for x in _embed(f'{pre_t}.e.{i}', e)] + _linear(f'{pre_t}.out', st.out)
@@ -80,7 +81,7 @@ def from_torch(tm, rngs=None) -> NIMIWAE70:
     if tm.qfam == 'flow':
         L = tm.flow.layers
         flow_cfg = dict(layers=len(L), hidden=L[0].net[0].out_features, bins=L[0].K, bound=L[0].B)
-    m = NIMIWAE70(sizes, age=tm.age, qfam=tm.qfam, flow_cfg=flow_cfg, height=tm.height, ncov=getattr(tm, 'ncov', None) or tm.din.in_features, pool=bool(getattr(tm, 'pool', False)), growth=tm.growth, rngs=rngs or nnx.Rngs(0))
+    m = NIMIWAE70(sizes, age=tm.age, qfam=tm.qfam, flow_cfg=flow_cfg, height=tm.height, ncov=getattr(tm, 'ncov', None) or tm.din.in_features, pool=bool(getattr(tm, 'pool', False)), growth=tm.growth, plot=bool(getattr(tm, 'plot', False)), rngs=rngs or nnx.Rngs(0))
     if tm.qfam == 'flow':                                              # the coupling masks are structure: they must agree with PyTorch's buffers
         for Lj, Lt in zip(m.encoder.flow.layers, tm.flow.layers):
             assert Lj.ib == tuple(int(i) for i in torch.nonzero(Lt.mask).flatten()), 'coupling masks differ'
