@@ -432,7 +432,7 @@ z27 = torch.randn(4, B27['v'].shape[0], M.DZ); z27b = z27.clone(); z27b[..., 0] 
 g27 = torch.Generator().manual_seed(0); n27 = 500000; Dr = torch.rand(n27, generator=g27) * 30 + 0.05; Ar = Dr + F.softplus(torch.randn(n27, generator=g27) * 3) + 1e-3
 or27 = M.cr_step(Dr, Ar, F.softplus(torch.randn(n27, generator=g27) * 4 - 6), torch.exp(torch.empty(n27).uniform_(-1, 1.5, generator=g27)), torch.rand(n27, generator=g27) * 12)
 check('D92: over 500,000 random steps (tiny rates and tiny size / ceiling ratios among them) none steps down or passes its ceiling', bool((or27 >= Dr).all() and (or27 <= Ar).all()))
-check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx', 'cfcx')))
+check('D92: the default growth is flex and the config records another law, which a rebuilt model keeps', A.make_model(v24).growth == 'flex' and all(A.model_from_cfg(v24, A.make_model(v24, growth=g_).cfg).growth == g_ for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft')))
 # D92 am. 3: crx starts as one regime per tree (the split then has no effect); the event-year channels
 torch.manual_seed(1); mx = A.make_model(v24, growth='crx')
 with torch.no_grad():
@@ -461,7 +461,27 @@ with torch.no_grad():
 check('D92 cfcx: with cfc\'s weights its first slot is cfc\'s first slot; moving the split moves the later slots only',
       float((Dc0[..., 0] - Dx0[..., 0]).abs().max()) < 1e-6 and float((Dx1[..., 0] - Dx0[..., 0]).abs().max()) == 0.0 and float((Dx1[..., 1:5] - Dx0[..., 1:5]).abs().max()) > 1e-4,
       f'later slots moved by up to {float((Dx1[..., 1:5] - Dx0[..., 1:5]).abs().max()):.3f}')
-for g_ in ('cr', 'cfc', 'crx', 'cfcx'):
+# D92 am. 8: cft is true to time: an interval of length 0 gives exactly no growth (cfc does not), longer intervals give more, and splitting an interval in two changes almost nothing
+def with_dt(B_, dts):
+    B2 = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in B_.items()}; B2['cov'][..., M.COV.index('dt')] = torch.tensor(dts); return B2
+torch.manual_seed(1); mt = A.make_model(v24, growth='cft'); torch.manual_seed(1); mcf = A.make_model(v24, growth='cfc')
+with torch.no_grad():
+    for m_ in (mt, mcf):
+        for p_ in m_.parameters(): p_.add_(0.05 * torch.randn_like(p_))
+    base = [0.5, 0.54, 0.44, 0.63, 0.45, 0, 0, 0]; z0_ = [0.5, 0.54, 0.0, 0.63, 0.45, 0, 0, 0]; lng = [0.5, 0.54, 0.88, 0.63, 0.45, 0, 0, 0]
+    Dt, Dz, Dl = (mt.decode(z27, with_dt(B27, d_))[0] for d_ in (base, z0_, lng)); Cz = mcf.decode(z27, with_dt(B27, z0_))[0]
+check('D92 cft: an interval of length 0 gives exactly no growth (the cell of cfc grows there); a longer interval gives more',
+      float((Dz[..., 2] - Dz[..., 1]).abs().max()) == 0.0 and float((Cz[..., 2] - Cz[..., 1]).min()) > 1e-3 and bool((Dl[..., 2] - Dl[..., 1] > Dt[..., 2] - Dt[..., 1]).all()),
+      f'cfc grows {float((Cz[..., 2] - Cz[..., 1]).mean()):.3f} over no time')
+# the same path with one interval cut in two (a slot inserted, the decoder state of the later slot repeated): compare by calling the step directly
+with torch.no_grad():
+    hh27 = torch.randn(4, 6, mt.d_model); f27, h27 = F.softplus(mt.ct_f(hh27)), torch.tanh(mt.ct_h(hh27)); x27 = torch.tanh(torch.randn(4, 6, M.CFC_M)); r27 = lambda x_: F.softplus(mt.ct_o(x_))[..., 0]
+    def st27(x_, d):
+        xm, xn = h27 + (x_ - h27) * torch.exp(-f27 * d / 2), h27 + (x_ - h27) * torch.exp(-f27 * d); return d * (r27(x_) + 4 * r27(xm) + r27(xn)) / 6, xn
+    i1, xa = st27(x27, 0.7); ia, xb = st27(x27, 0.3); ib, xc = st27(xb, 0.4)
+check('D92 cft: two steps over 0.3 and 0.4 equal one over 0.7: the state exactly, the growth to the quadrature error',
+      float((xa - xc).abs().max()) < 1e-6 and float(((i1 - ia - ib).abs() / i1).max()) < 1e-3, f'state {float((xa - xc).abs().max()):.1e}, growth {float(((i1 - ia - ib).abs() / i1).max()):.1e} relative')
+for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft'):
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
     with torch.no_grad():
         for p_ in mg.parameters(): p_.add_(0.05 * torch.randn_like(p_))                    # off the zero-initialised heads

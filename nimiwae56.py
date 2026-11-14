@@ -362,7 +362,7 @@ class NIMIWAE56(nn.Module):
     growth: 'flex' (per-slot increments from the decoder on z + context) | 'struct' (Δt · exp(vigour(z) + g(size, species) + c(context)))."""
     def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False, pool=False, evyr=False):
         super().__init__()
-        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx', 'cfcx')
+        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx', 'cfcx', 'cft')
         assert growth in ('flex', 'struct') or not noise, 'the D92 growth laws have no process noise'
         s.censor, s.growth, s.noise, s.prior_ctx = censor, growth, noise, prior_ctx
         s.pool = pool
@@ -388,6 +388,9 @@ class NIMIWAE56(nn.Module):
             with torch.no_grad():
                 s.grk.weight.mul_(0.1); s.grk.bias.fill_(-3.0); s.gra.weight.mul_(0.1); s.gra.bias.copy_(torch.tensor([1.6, 3.0])); s.grp.weight.fill_(0.5)   # k = 0.05 / yr, ceiling 5 in / 20 ft above the start, p = 1.65
                 s.evs.weight.mul_(0.1); s.evs.bias.zero_(); s.evc.weight.zero_(); s.evc.bias.zero_()                                        # starts with no change: one regime per tree
+        if growth == 'cft':                                                           # D92 am. 8: a cell true to time. From the decoder state alone: relaxation rate and target; the size integrates a positive rate
+            s.ct_f = nn.Linear(d, CFC_M); s.ct_h = nn.Linear(d, CFC_M); s.ct_o = nn.Linear(CFC_M, 2)
+            with torch.no_grad(): s.ct_o.bias.copy_(torch.tensor([0.46, 3.37]))       # rates per decade: about 0.95 in and 3.4 ft, the flex start over a 5-yr interval
         if growth in ('cfc', 'cfcx'):                                                 # D92: closed-form continuous-time cell between the transformer and the increments (cfcx, am. 5: with a split per interval)
             s.cf_b = nn.Linear(CFC_M + d, CFC_M); s.cf_f = nn.Linear(CFC_M, CFC_M); s.cf_g = nn.Linear(CFC_M, CFC_M); s.cf_h = nn.Linear(CFC_M, CFC_M); s.cf_o = nn.Linear(CFC_M, 2)
             with torch.no_grad(): s.cf_o.bias.copy_(torch.tensor([-0.5, 1.5]))        # the increments start where flex starts
@@ -501,6 +504,16 @@ class NIMIWAE56(nn.Module):
                 xn = gate * torch.tanh(s.cf_g(bb)) + (1 - gate) * torch.tanh(s.cf_h(bb))
                 x = torch.where(B['v'][None, :, t, None] > 0, xn, x); inc.append(F.softplus(s.cf_o(x)))
             inc = torch.stack(inc, 2); D, H = torch.cumsum(inc[..., 0] * B['v'], -1), torch.cumsum(inc[..., 1] * B['v'], -1)
+        elif s.growth == 'cft':                                                       # D92 am. 8: x(s) = h + (x_prev - h) exp(-f s); increment = integral of softplus(W x(s)) over the interval (Simpson)
+            dt = (B['cov'][..., COV.index('dt')].clamp(min=0.0) * B['v'])[None, :, :, None]   # decades [1, n, T, 1]; 0 on padding: no growth, the state holds
+            f_, h_ = F.softplus(s.ct_f(hh)), torch.tanh(s.ct_h(hh))                          # [K, n, T, M]: from the decoder state alone, so the step composes exactly in time
+            rate = lambda x_: F.softplus(s.ct_o(x_))                                         # per decade (DIA, HT), positive
+            x = h_[:, :, 0]; Xs = [F.softplus(o[:, :, 0, :2])]                               # the first slot: the initial size (free) and the state at its target
+            for t in range(1, T_MAX):
+                e1, e2 = torch.exp(-f_[:, :, t] * dt[:, :, t] / 2), torch.exp(-f_[:, :, t] * dt[:, :, t])
+                xm = h_[:, :, t] + (x - h_[:, :, t]) * e1; xn = h_[:, :, t] + (x - h_[:, :, t]) * e2
+                Xs.append(Xs[-1] + dt[:, :, t] * (rate(x) + 4 * rate(xm) + rate(xn)) / 6); x = xn
+            XX = torch.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
         elif s.growth == 'cfcx':                                                      # D92 am. 5: the cell over s dt on the previous visit's state, then over (1 - s) dt on this visit's
             dt = B['cov'][..., COV.index('dt')].clamp(min=0.0); x = torch.zeros(K, n, CFC_M, device=z.device); inc = []
             sf = torch.sigmoid(s.evs(hh)[..., 0])                                            # [K, n, T]
