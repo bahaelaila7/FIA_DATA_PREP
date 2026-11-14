@@ -22,6 +22,7 @@ def check(tm, B, K=4, seed=0, log=print):
     """-> dict of max relative differences; 'pass' when all are within float32 noise. tm: a PyTorch NIMIWAE70; B: a batch from nimiwae70.build."""
     tm.eval(); m = W.from_torch(tm)
     torch.manual_seed(seed); noise = torch.randn(K, B['v'].shape[0], M.DZ)
+    if tm.dist: noise = torch.cat([noise, torch.randn(K, B['v'].shape[0], M.T_MAX)], -1)   # D96: PyTorch's second draw is the disturbance latent's noise
     torch.manual_seed(seed); o = tm.joint(B, K, dreg=True)              # PyTorch's first random draw is exactly `noise`
     Bj = TR.to_device(B); eps = jnp.asarray(noise.numpy())
     R_ = TR.record_tables(tm)                                                                 # D91 / D93: the record tables (PyTorch reads M.CONTEXT)
@@ -90,7 +91,9 @@ def check_pred(tm, Bc, K=4, seed=0, log=print):
     """D93 am. 1: the predictive score of practice copies and its gradient to the generative parameters, PyTorch (from joint's lw, D, p1)
     against the JAX trainer's pred_score."""
     tm.eval(); m = W.from_torch(tm); n = Bc['v'].shape[0]
-    torch.manual_seed(seed); noise = torch.randn(K, n, M.DZ); torch.manual_seed(seed); o = tm.joint(Bc, K, dreg=True)
+    torch.manual_seed(seed); noise = torch.randn(K, n, M.DZ)
+    if tm.dist: noise = torch.cat([noise, torch.randn(K, n, M.T_MAX)], -1)
+    torch.manual_seed(seed); o = tm.joint(Bc, K, dreg=True)
     w = torch.softmax(o['lw'], 0)[..., None]; lD = torch.log(o['D'].clamp(min=1e-3)); mu = (w * lD).sum(0)
     dev2 = (lD - mu[None]) ** 2; var = (w * dev2).sum(0) + (w ** 2).sum(0) * dev2.mean(0) + Bc['p_var'] + torch.exp(2 * tm.lsdisc.detach())
     sD = -0.5 * ((Bc['p_lD'] - mu) ** 2 / var + torch.log(var) + math.log(2 * math.pi)) * Bc['p_mD']
@@ -99,10 +102,12 @@ def check_pred(tm, Bc, K=4, seed=0, log=print):
     gt = dict(zip([k for k, _ in th], torch.autograd.grad(st.mean(), [x for _, x in th], allow_unused=True)))
     R_ = TR.record_tables(tm); Bj = TR.to_device(Bc); eps = jnp.asarray(noise.numpy()); gdef, params, rest = nnx.split(m, nnx.Param, ...)
     sj = TR.pred_score(m, Bj, eps, R_); g = jax.grad(lambda p: TR.pred_score(nnx.merge(gdef, p, rest), Bj, eps, R_).mean())(params); jg = W.torch_layout(nnx.merge(gdef, g, rest))
-    worst, name = 0.0, None
+    # a parameter's gradient agrees when its relative difference is small, or when its absolute difference is below the float32 floor of this
+    # sum (1e-5 of the largest gradient entry): scalar parameters whose contributions cancel have gradients near 0 and no stable relative error
+    gmax = max(float(g_.abs().max()) for g_ in gt.values() if g_ is not None); worst, name = 0.0, None
     for k_, g_ in gt.items():
         if k_ not in jg or g_ is None: continue
-        r = _rel(jg[k_], g_.numpy())
+        r = min(_rel(jg[k_], g_.numpy()), float(np.abs(np.asarray(jg[k_], np.float64) - g_.numpy()).max()) / (1e-5 * gmax) * 5e-3)   # on the scale of the 5e-3 bar
         if r > worst: worst, name = r, k_
     R = dict(score=_rel(sj, st.detach()), grad=worst, grad_worst=name, mean_score=float(np.asarray(sj).mean()), hidden_sizes=int(Bc['p_mD'].sum()), hidden_existence=int(Bc['p_mE'].sum()))
     R['pass'] = bool(R['score'] < 2e-4 and R['grad'] < 5e-3); log(json.dumps(R)); return R
@@ -154,6 +159,15 @@ if __name__ == '__main__':
         for g_ in ('crp', 'cfp', 'cre', 'cfe'):
             torch.manual_seed(0); tm = _perturb(A.make_model(ve, age=True, q='flow', height='t', growth=g_))
             print(f'growth {g_} (pool, nohand, event flag on {float(Be["evt"].sum() / Be["v"].sum()):.2f} of slots):', end=' '); ok &= check(tm, Be)['pass']
+        Bd, vd, _ = A.build(b, frame=dict(d90=True, pool=True, nohand=True, trig=True)); A.apply_coupling(Bd, cp); A.apply_corr_miss(Bd, 0.05, 0.4); A.apply_tail(Bd, dict(N=0.9, P=0.7))   # D96
+        for g_ in ('crd', 'cfd'):
+            torch.manual_seed(0); tm = _perturb(A.make_model(vd, age=True, q='flow', height='t', growth=g_))
+            with torch.no_grad(): tm.g_net[-1].bias[0] = -0.3                                   # about 4 in 10 draws disturbed: both branches of the gate are compared
+            print(f'growth {g_} (pool, nohand, trigger features on {float(((Bd["evf"].sum(-1) > 0) * Bd["v"]).sum() / Bd["v"].sum()):.2f} of slots):', end=' '); ok &= check(tm, Bd)['pass']
+        vq_ = dict(vd); vq_['age_coupling'] = cp; vq_['miss_eps'] = 0.05; vq_['miss_rho'] = 0.4; vq_['age_tail'] = dict(N=0.9, P=0.7)
+        Bq_ = A.practice_tensors(full, vq_, log=lambda *x: None); torch.manual_seed(0); tm = _perturb(A.make_model(vd, age=True, q='flow', height='t', growth='cfd'))
+        with torch.no_grad(): tm.g_net[-1].bias[0] = -0.3
+        print(f'predictive score with the disturbance latent (cfd, {Bq_["v"].shape[0]} practice copies):', end=' '); ok &= check_pred(tm, Bq_)['pass']
         if 'ev_d_yr' in tr.columns:                                    # D92 am. 3: the change-point law with the event-year channels
             By, vy, _ = A.build(b, frame=dict(d90=True, pool=True, nohand=True, evyr=True)); A.apply_coupling(By, cp); A.apply_corr_miss(By, 0.05, 0.4); A.apply_tail(By, dict(N=0.9, P=0.7))
             for g_ in ('crx', 'cfcx', 'cftx'):

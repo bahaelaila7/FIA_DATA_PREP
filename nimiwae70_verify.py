@@ -534,8 +534,70 @@ sq95.loc[2, 'trt_s10'] = 0.4                                 # a treatment on pa
 sq95.loc[3, ['nf_cut_t', 'nf_n_t']] = [1.0, 3.0]             # 1 of 3 neighbours cut: too few with an outcome
 sq95.loc[5, ['nf_fire_s', 'nf_wthr_t', 'nf_n_s', 'nf_n_t']] = [1.0, 1.0, 4.0, 4.0]   # 2 of 8 gone: 25 %, an event
 check('D95 event flag: a code (not 60) or 25 % of at least 4 neighbours gone; never at a first slot', M.evt_flags(sq95).tolist() == [0.0, 0.0, 1.0, 0.0, 0.0, 1.0], str(M.evt_flags(sq95).tolist()))
+# D96: the tree-level disturbance latent. g = 0 keeps the regime exactly (crd is crp, cfd is cfp); g = the D95 flag gives cre / cfe; the
+# decoder's state at an interval moves the path only if that interval's g is above 0; g raises the die, cut, damage and broken-top logits
+B96 = dict(B95); B96['evf'] = torch.zeros(*B95['v'].shape, M.NEVF); nT = B95['v'].shape; K96 = z27.shape[0]
+g_flag = B95['evt'][None].expand(K96, -1, -1).clone(); g_none = torch.zeros(K96, *nT)
+def moved96(mm, slot, g_):
+    with torch.no_grad():
+        D0_ = mm.decode(z27, B96, g=g_)[0]
+        def hk(mod, inp, out): out = out.clone(); out[:, slot] = out[:, slot] + 0.5 * torch.randn_like(out[:, slot]); return out
+        h_ = mm.dtr.register_forward_hook(hk)
+        try: D1_ = mm.decode(z27, B96, g=g_)[0]
+        finally: h_.remove()
+    return (D1_ - D0_).abs().amax((0, 1))
+ok96, msg96 = True, []
+for gd, gp, ge in (('crd', 'crp', 'cre'), ('cfd', 'cfp', 'cfe')):
+    torch.manual_seed(1); md_ = A.make_model(v24, growth=gd); mp_ = A.make_model(v24, growth=gp); me_ = A.make_model(v24, growth=ge)
+    with torch.no_grad():
+        for p_ in md_.parameters(): p_.add_(0.05 * torch.randn_like(p_))
+        sd_ = md_.state_dict(); mp_.load_state_dict({k_: v_ for k_, v_ in sd_.items() if k_ in mp_.state_dict()}); me_.load_state_dict({k_: v_ for k_, v_ in sd_.items() if k_ in me_.state_dict()})
+        o0 = md_.decode(z27, B96); o1 = md_.decode(z27, B96, g=g_flag); oh = md_.decode(z27, B96, g=0.5 * g_flag)
+        nest = float((o0[0] - mp_.decode(z27, B95)[0]).abs().max()) == 0.0 and float((md_.decode(z27, B96, g=g_none)[0] - o0[0]).abs().max()) == 0.0 and float((o1[0] - me_.decode(z27, B95)[0]).abs().max()) < 1e-5
+        part = float((oh[0] - o0[0])[..., 3:5].abs().max()) > 1e-5 and float((oh[0] - o1[0])[..., 3:5].abs().max()) > 1e-5 and float((oh[0] - o0[0])[..., :3].abs().max()) == 0.0
+        c2, c3, c3n = moved96(md_, 2, g_flag), moved96(md_, 3, g_flag), moved96(md_, 3, g_none)
+        inert = float(c2.max()) == 0.0 and float(c3[:3].max()) == 0.0 and float(c3[3:5].max()) > 1e-4 and float(c3n.max()) == 0.0
+        v3 = B96['v'][:, 3] > 0; lo = lambda o_: o_[2][:, v3, 3]                                                   # log (survive, die, cut) at the disturbed slot
+        fate = float((lo(o1)[..., 1] - lo(o1)[..., 0] - lo(o0)[..., 1] + lo(o0)[..., 0]).min()) > 0 and float((lo(o1)[..., 2] - lo(o1)[..., 0] - lo(o0)[..., 2] + lo(o0)[..., 0]).min()) > 0
+        dmg_ = float((o1[5] - o0[5])[:, v3, 3].min()) > 0 and float((o1[6] - o0[6])[:, v3, 3].min()) > 0
+        other = all(float((o1[j] - o0[j])[:, :, [0, 1, 2]].abs().max()) == 0.0 for j in (2, 5, 6)) and all(float((o1[j] - o0[j]).abs().max()) == 0.0 for j in (3, 4, 7))
+        gmix = torch.rand(K96, *nT); Dm, Hm = md_.decode(z27, B96, g=gmix)[:2]; mono = float((Dm[..., 1:] - Dm[..., :-1]).min()) >= 0.0 and float((Hm[..., 1:] - Hm[..., :-1]).min()) >= 0.0
+    ok96 &= nest and part and inert and fate and dmg_ and other and mono
+    msg96.append(f'{gd}: nested {nest}, partial g between {part}, state inert where g = 0 {inert}, fate up {fate}, damage up {dmg_}, nothing else moves {other}, monotone {mono}')
+check('D96: g = 0 is crp / cfp exactly and g = the flag is cre / cfe; the decoder state moves the path only where g > 0; g raises die, cut, damage, broken top there and nothing elsewhere', ok96, '; '.join(msg96))
+# the latent in the joint: no draw above 0 -> the single-regime path; the first slot and padding carry no latent; two posteriors give the same marginal likelihood
+ok96j, msg96j = True, []
+for gd, gp in (('crd', 'crp'), ('cfd', 'cfp')):
+    torch.manual_seed(1); md_ = A.make_model(v24, growth=gd); mp_ = A.make_model(v24, growth=gp)
+    with torch.no_grad():
+        for p_ in md_.parameters(): p_.add_(0.05 * torch.randn_like(p_))
+        mp_.load_state_dict({k_: v_ for k_, v_ in md_.state_dict().items() if k_ in mp_.state_dict()})
+        B96e = dict(B96); B96e['evf'] = torch.rand(*nT, M.NEVF) * (torch.rand(*nT, 1) < 0.5) * (torch.rand(*nT, M.NEVF) < 0.1); B96e['evf'][:, 0] = 0.0   # an event on half the slots, a few features each (as in the data)
+        pm = md_.g_prior(B96e); quiet_ = B96e['evf'].sum(-1) == 0
+        prior_ok = float((pm[quiet_] - M.G_M0).abs().max()) == 0.0 and float((pm - M.G_M0).min()) >= 0.0 and float((pm[~quiet_] - M.G_M0).min()) > 0.0
+        md_.g_net[-1].weight.zero_(); md_.g_net[-1].bias.copy_(torch.tensor([-40.0, -8.0])); torch.manual_seed(3); oo = md_.joint(B96e, K96, z=z27); op_ = mp_.joint(B95, K96, z=z27)
+        off = float(oo['g'].abs().max()) == 0.0 and float((oo['D'] - op_['D']).abs().max()) == 0.0
+        md_.g_net[-1].bias.copy_(torch.tensor([0.5, 0.0])); torch.manual_seed(3); oo = md_.joint(B96e, K96, z=z27); iv_ = md_.g_iv(B96e)
+        mask = float(oo['g'][:, :, 0].abs().max()) == 0.0 and float((oo['g'] * (1 - iv_[None])).abs().max()) == 0.0 and float(oo['g'].max()) <= 1.0 and float((oo['g'] > 0).float().mean()) > 0.2
+        # the latent's bookkeeping: with the decoder's output held fixed (the cache), the weights are const + log p(a) - log q(a) over the
+        # masked intervals, so their log mean must be the same constant whatever posterior the draws come from (E_q[p / q] = 1)
+        Bs = {k_: v_[:6] for k_, v_ in B96e.items()}; zs = z27[:1, :6].expand(20000, -1, -1); est = []
+        for bias in ((M.G_M0 + 0.5, 1.0), (-1.0, 1.3)):                                                       # two posteriors wider than the prior
+            md_.g_net[-1].bias.copy_(torch.tensor(bias)); qp = M.NIMIWAE56.q(md_, Bs); md_._cache = dict(q=qp, dec=md_.decode(zs, Bs)); torch.manual_seed(5)
+            try: lw_ = md_.joint(Bs, 20000, z=zs, lqz=torch.zeros(20000, 6))['lw']
+            finally: md_._cache = None
+            est.append(torch.logsumexp(lw_, 0) - math.log(20000))
+        iw = float((est[0] - est[1]).abs().max())
+    ok96j &= prior_ok and off and mask and iw < 0.1
+    msg96j.append(f'{gd}: prior {prior_ok}, no draw above 0 gives {gp} {off}, masks {mask}, two posteriors give the same log mean weight within {iw:.3f} nats')
+check('D96 joint: the prior is the background where nothing is recorded and never below it; with no draw above 0 the path is the single-regime one; no latent at the first slot or on padding; E_q[p(a) / q(a)] = 1 (the log mean weight does not depend on the posterior)', ok96j, '; '.join(msg96j))
+sq96 = sq95.copy(); ef96 = np.stack(M.evf_features(sq96), 1)
+check('D96 event features: 0 at a first slot and where only code 60 is recorded; the treatment share, the neighbour shares; all within [0, 1]',
+      ef96.shape == (6, M.NEVF) and float(ef96[0].max()) == 0.0 and float(ef96[1].max()) == 0.0 and ef96[2, 0] == 0.4 and float(ef96[2].sum()) == 0.4
+      and abs(ef96[3, len(M.TRT) + len(M.DST) - 1 + 5 + 4] - 1 / 3) < 1e-9 and abs(ef96[5, len(M.TRT) + len(M.DST) - 1 + 0] - 0.25) < 1e-9 and float(ef96[4].max()) == 0.0 and ef96.min() >= 0 and ef96.max() <= 1, str(ef96[[2, 3, 5]].round(3).tolist()))
 B27['evt'] = torch.zeros_like(B27['v']); B27['evt'][:, 2] = 1.0
-for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cfp', 'cre', 'cfe'):
+B27['evf'] = torch.zeros(*B27['v'].shape, M.NEVF)
+for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cfp', 'cre', 'cfe', 'crd', 'cfd'):
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
     with torch.no_grad():
         for p_ in mg.parameters(): p_.add_(0.05 * torch.randn_like(p_))                    # off the zero-initialised heads
@@ -645,6 +707,12 @@ if len(sys.argv) > 1 and 'd90_cut' in sq0:
     Be95, ve95, se95 = A.build(f93, frame=dict(d90=True, pool=True, nohand=True, evt=True)); fl95 = Be95['evt'].numpy()[se95._tid.to_numpy(), se95._pos.to_numpy()]; fs95 = se95.groupby(M.K_, sort=False).cumcount().to_numpy() == 0
     check('D95 event flag on the real frame: a share of intervals between 0.2 and 0.7 (0.39 over all training rows; these 120 plots are Alabama), never at a first slot, and nothing else in the tensors changes',
           0.2 < float(fl95[~fs95].mean()) < 0.7 and float(fl95[fs95].max()) == 0.0 and all(torch.equal(Be95[k_], B93b[k_]) for k_ in B93b) and set(Be95) - set(B93b) == {'evt'}, f'{float(fl95[~fs95].mean()):.3f} of intervals flagged')
+    Bd96, vd96, sd96 = A.build(f93, frame=dict(d90=True, pool=True, nohand=True, trig=True)); ef = Bd96['evf'].numpy()[sd96._tid.to_numpy(), sd96._pos.to_numpy()]; fs96 = sd96.groupby(M.K_, sort=False).cumcount().to_numpy() == 0
+    md96 = A.make_model(vd96, growth='cfd'); torch.manual_seed(2)
+    with torch.no_grad(), A.AgeGrid(md96, M.sub(Bd96, slice(0, 64)), K=4, G=5) as ag96: ga_, gb_ = ag96.joint(0), ag96.joint(4); grid96 = bool(torch.equal(ga_['g'], gb_['g']) and torch.equal(ga_['D'], gb_['D']) and torch.isfinite(ag96.log_weights()).all())
+    check('D96 on the real frame: the event features lie in [0, 1], are 0 at every first slot, are present on 0.4 to 0.9 of intervals (0.61 over all training rows); nothing else in the tensors changes; the age grid keeps one draw set of the latent',
+          ef.min() >= 0 and ef.max() <= 1 and float(ef[fs96].max()) == 0.0 and 0.4 < float((ef[~fs96].sum(1) > 0).mean()) < 0.9 and all(torch.equal(Bd96[k_], B93b[k_]) for k_ in B93b) and set(Bd96) - set(B93b) == {'evf'} and grid96,
+          f'{float((ef[~fs96].sum(1) > 0).mean()):.3f} of intervals with a recorded event')
     pc93 = A.practice_tensors(f93, v93, log=lambda *x: None); bz93 = M.bench_sizes(f93, interval=False); hz = bz93[bz93.hidden & bz93.dia.notna()]
     check('D93 practice copies: one per benchmark lineage; a hidden sized record is scored and not visible; hidden existence 1 at hidden records, 0 at dropped FALSE labels',
           pc93['v'].shape[0] == bz93[M.K_].drop_duplicates().shape[0] and int(pc93['p_mD'].sum()) == len(hz) and float((pc93['p_mD'] * pc93['mD']).sum()) == 0.0
