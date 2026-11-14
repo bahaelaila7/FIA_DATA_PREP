@@ -449,20 +449,24 @@ def rescore91(a):
     """D91 (no training): the run's checkpoint scored on ALL held plots with 3 scoring seeds; instance rows with losses -> RUN/f0_age1/rows91_e{epoch}.parquet"""
     ep = a.compare_epoch or 60; d = f'{a.rescore91}/f{a.fold}_age1'; out = f'{d}/rows91_e{ep}.parquet'
     import pyarrow.parquet as pq
-    if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(f'{d}/model_e{ep}.pt') and 'yrs_back' in pq.read_schema(out).names:
-        print('already done', out); return                                                # rows older than the checkpoint, or without the D92 columns, are redone
+    rd = f'{d}/readings92_e{ep}.json'; dist = json.load(open(f'{d}/q.json')).get('growth') in ('crd', 'cfd')
+    rows_done = os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(f'{d}/model_e{ep}.pt') and 'yrs_back' in pq.read_schema(out).names   # rows older than the checkpoint, or without the D92 columns, are redone
+    read_done = rows_done and os.path.exists(rd) and os.path.getmtime(rd) >= os.path.getmtime(out) and (not dist or 'handle' in json.load(open(rd)))   # the readings follow the rows; a D96 run needs its handle readings
+    if read_done: print('already done', out); return
     tr = pd.read_parquet(f'{a.data}/seq.parquet', filters=[('split', '==', 'train')]).merge(pd.read_parquet(f'{a.data}/ht_refs.parquet'), on=M.K_ + ['invyr'], how='left')
     held_k, _, _ = split_plots(sorted(tr.plot_key.unique()), a.fold); held = tr[tr.plot_key.isin(set(held_k))]; del tr
     m, _ = S.load(d, f'model_e{ep}.pt'); m.to(a.device)
     if M.pool_rules(m.vocab)[0]: M.set_context(held)
-    rows = []
-    for seed in (0, 1, 2):
-        r = S.rows91(m, held, seed=seed); rows.append(r)
-        print(f'[rescore91 {a.rescore91}] seed {seed}: ' + ', '.join(f'{b} {v:.4f}' for b, v in r.groupby('bench').loss.mean().items()), flush=True)
-    rows = pd.concat(rows); rows.to_parquet(out + '.tmp'); os.replace(out + '.tmp', out)
+    if rows_done: rows = pd.read_parquet(out); print(f'[rescore91 {a.rescore91}] rows kept, readings redone', flush=True)   # a run that stopped between the rows and the readings
+    else:
+        rows = []
+        for seed in (0, 1, 2):
+            r = S.rows91(m, held, seed=seed); rows.append(r)
+            print(f'[rescore91 {a.rescore91}] seed {seed}: ' + ', '.join(f'{b} {v:.4f}' for b, v in r.groupby('bench').loss.mean().items()), flush=True)
+        rows = pd.concat(rows); rows.to_parquet(out + '.tmp'); os.replace(out + '.tmp', out)
     R = dict(size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held))   # D92 readings (the first: the registered diagnostic)
     if m.dist: R['handle'] = S.readings96(m, held, n_trees=a.handle_trees)                  # D96: the handle bar's quantity and the trigger's readings
-    json.dump(R, open(f'{d}/readings92_e{ep}.json', 'w'), indent=1, default=float); print(json.dumps(R, indent=1, default=float))
+    json.dump(R, open(rd + '.tmp', 'w'), indent=1, default=float); os.replace(rd + '.tmp', rd); print(json.dumps(R, indent=1, default=float))
 
 def rescore93(a):
     """D93 ruler (no training): the run's checkpoint on the fold's held plots AND the VAL plots, 3 scoring seeds -> RUN/f0_age1/rows93_e{epoch}.parquet

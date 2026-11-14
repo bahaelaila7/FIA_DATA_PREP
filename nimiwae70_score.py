@@ -196,14 +196,16 @@ def readings96(m, val, n_trees=20000, K=100, seed=0, bs=256):
             o = m.joint(b, K); w = torch.softmax(o['lw'], 0); g = o['g']; hh = cap['hh']                       # [K, n], [K, n, T], [K, n, T, d]
             pg = (w[..., None] * (g > 0)).sum(0); mg = (w[..., None] * g).sum(0)
             pr = 0.5 * torch.erfc(-m.g_prior(b) / math.sqrt(2.0))                                             # the prior's P(a > 0)
-            bm = dict(b); bm['dmg'] = torch.zeros_like(b['dmg']); bm['m_dmg'] = torch.zeros_like(b['m_dmg'])    # the tree's damage records hidden
+            bm = dict(b); bm['dmg'] = torch.zeros_like(b['dmg']); bm['m_dmg'] = torch.zeros_like(b['m_dmg'])    # the tree's damage records hidden,
+            bm['summ'] = b['summ'].clone(); bm['summ'][:, 1:7] = 0.0                                          # and their per-tree summaries (columns 1-6 of nimiwae56.build's summ)
             om = m.joint(bm, K); pgm = (torch.softmax(om['lw'], 0)[..., None] * (om['g'] > 0)).sum(0)
             ab = b['dmg'][..., ABRUPT96].amax(-1) * b['m_dmg']; both = b['m_dmg'][:, 1:] * b['m_dmg'][:, :-1]
             dnew = torch.cat([torch.zeros_like(ab[:, :1]), ((ab[:, 1:] > 0) & (ab[:, :-1] == 0)).float() * both], 1); dboth = torch.cat([torch.zeros_like(ab[:, :1]), both], 1)
             # the split and the regime's move at draws with g > 0 (the DIA log rate for crd, the mean |target| for cfd)
             sf = torch.sigmoid(m.evs(hh)[..., 0]); par = m.grk(hh)[..., :1] if m.growth == 'crd' else torch.tanh(m.ct_h(hh)); reg = par[:, :, 0]; mv = torch.zeros_like(g)
+            eff = (lambda x: x.clamp(-9.0, 0.7)) if m.growth == 'crd' else (lambda x: x)                      # the rate the Chapman-Richards step uses
             for t in range(1, M.T_MAX):
-                d_ = g[:, :, t, None] * (par[:, :, t] - reg); mv[:, :, t] = d_.abs().mean(-1); reg = reg + d_
+                new = reg + g[:, :, t, None] * (par[:, :, t] - reg); mv[:, :, t] = (eff(new) - eff(reg)).abs().mean(-1); reg = new
             on = (g > 0) & (iv[None] > 0); wt = w[..., None].expand_as(g)[on]
             acc['sp'].append(torch.stack([sf[on], wt], 1).cpu()); acc['mv'].append(torch.stack([mv[on], g[on], wt], 1).cpu())
             # induce: the last recorded interval (the one ending at the tree's last visible record), g = 1 against 0 on the same draws
