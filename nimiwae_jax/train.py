@@ -60,10 +60,13 @@ def make_optimizer(model, lr, warmup, weight_decay=1e-5, clip=5.0):
 def pred_score(model, bp, eps, R=None):
     """D93 am. 1: per practice lineage [n], the predictive score of what its copy hid, on the draws given the copy's visible evidence with
     their normalised weights w: the Gaussian log score of each hidden record's log DIA under mean sum w log D and variance (weighted variance of
-    log D + FIA's measurement variance + the learned discrepancy), and the Bernoulli log score of each hidden existence under sum w P(exists)."""
+    log D + FIA's measurement variance + the learned discrepancy), and the Bernoulli log score of each hidden existence under sum w P(exists).
+    am. 3: the variance also takes the spread of all draws about the mean in proportion to sum w^2 (1 / effective draws): few effective draws
+    understate the spread. The discrepancy carries no gradient here."""
     lw, _, _, lDp, lp1 = model.joint(bp, eps, R, aux=True)
     w = jax.nn.softmax(lw, 0)[..., None]
-    mu = (w * lDp).sum(0); var = (w * (lDp - mu[None]) ** 2).sum(0) + bp['p_var'] + jnp.exp(2 * model.generative.lsdisc[...])
+    mu = (w * lDp).sum(0); dev2 = (lDp - mu[None]) ** 2
+    var = (w * dev2).sum(0) + (w ** 2).sum(0) * dev2.mean(0) + bp['p_var'] + jax.lax.stop_gradient(jnp.exp(2 * model.generative.lsdisc[...]))
     sD = -0.5 * ((bp['p_lD'] - mu) ** 2 / var + jnp.log(var) + math.log(2 * math.pi)) * bp['p_mD']
     pe = jnp.clip((w * jnp.exp(lp1)).sum(0), 1e-4, 1 - 1e-4)
     sE = (bp['p_E'] * jnp.log(pe) + (1 - bp['p_E']) * jnp.log1p(-pe)) * bp['p_mE']
@@ -150,7 +153,7 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
     if max_trees and max_trees < n: B = M.sub(B, torch.tensor(rng.permutation(n)[:max_trees])); n = max_trees
     Bpd = None; lam = 0.0
     if pred:                                                            # D93: practice copies of the fitting rows' microplot lineages (after the calibrations: they use the run's constants)
-        Bc_ = A.practice_tensors(tr, vocab, d74=d74, d76=d76, d85=d85, age=age, log=log); ncp = Bc_['v'].shape[0]
+        Bc_ = A.practice_tensors(tr, vocab, log=log); ncp = Bc_['v'].shape[0]
         Bpd = to_device(Bc_); lam = A.PRED_AREA * ncp / n
         log(f'D93 predictive term: weight {lam:.4f} (= {A.PRED_AREA:.2f} x {ncp:,} practice lineages / {n:,} trees), {A.PRED_BS} practice lineages per step')
     # PyTorch initialisation (the same distributions and zero-initialised heads), copied into Flax

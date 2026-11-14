@@ -92,7 +92,7 @@ def check_pred(tm, Bc, K=4, seed=0, log=print):
     tm.eval(); m = W.from_torch(tm); n = Bc['v'].shape[0]
     torch.manual_seed(seed); noise = torch.randn(K, n, M.DZ); torch.manual_seed(seed); o = tm.joint(Bc, K, dreg=True)
     w = torch.softmax(o['lw'], 0)[..., None]; lD = torch.log(o['D'].clamp(min=1e-3)); mu = (w * lD).sum(0)
-    var = (w * (lD - mu[None]) ** 2).sum(0) + Bc['p_var'] + torch.exp(2 * tm.lsdisc)
+    dev2 = (lD - mu[None]) ** 2; var = (w * dev2).sum(0) + (w ** 2).sum(0) * dev2.mean(0) + Bc['p_var'] + torch.exp(2 * tm.lsdisc.detach())
     sD = -0.5 * ((Bc['p_lD'] - mu) ** 2 / var + torch.log(var) + math.log(2 * math.pi)) * Bc['p_mD']
     pe = (w * o['p1']).sum(0).clamp(1e-4, 1 - 1e-4); sE = (Bc['p_E'] * torch.log(pe) + (1 - Bc['p_E']) * torch.log1p(-pe)) * Bc['p_mE']
     st = (sD + sE).sum(-1); pid = {id(x) for x in tm.enc_params()}; th = [(k, x) for k, x in tm.named_parameters() if id(x) not in pid]
@@ -157,7 +157,7 @@ if __name__ == '__main__':
                 print(f'growth {g_} + event years (pool, nohand; cov {By["cov"].shape[-1]}, {int((By["cov"][..., -5] > 0).sum())} dated disturbance slots):', end=' '); ok &= check(tm, By)['pass']
         # D93: the predictive term on practice copies (the subplot level with the plot's other subplots)
         vp_ = dict(vf_); vp_['age_coupling'] = cp; vp_['miss_eps'] = 0.05; vp_['miss_rho'] = 0.4; vp_['age_tail'] = dict(N=0.9, P=0.7)
-        Bc_ = A.practice_tensors(full, vp_, d74=True, d76=True, d85=True, age=True, log=lambda *x: None)
+        Bc_ = A.practice_tensors(full, vp_, log=lambda *x: None)
         torch.manual_seed(0); tm = _perturb(A.make_model(vf_, age=True, q='flow', height='t'))
         print(f'predictive score ({Bc_["v"].shape[0]} practice copies, frame {sorted(vf_["frame"])}):', end=' '); ok &= check_pred(tm, Bc_)['pass']
     print('optimizer:', end=' '); ok &= check_optimizer()['pass']
