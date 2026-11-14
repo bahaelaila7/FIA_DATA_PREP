@@ -2112,6 +2112,13 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Then D93** runs at the accepted K, on the accepted run as its base and reference (`d94_k100` if K = 100 is accepted).
 - Scoring (K = 100) and the products (K = 2000) do not change.
 
+**D94 amendment 1 (2026-11-14; user: "how about 32*3 instead of 100, so that we can compare it apple to apple (number of draws) against a 180 epoch run with k=32"; before any code or run): two arms of equal compute.**
+- **`k96`:** K = 96, 60 epochs. **`e180`:** K = 32, 180 epochs (checkpoints 60, 120, 180). Both trained from scratch on the adopted setup, so each uses three times the reference's draws (60 x 96 = 180 x 32). This replaces the K = 100 run. Reference: the adopted run (K = 32, 60 epochs).
+- **Bars (the D93 ruler), each arm at its last epoch against the reference:** no harm as D91; gain: 5th percentile of the gain above 0 on E1 or size.
+- **What D93 then uses:** the setting of the arm that passes. If both pass, `e180` unless `k96` beats it (5th percentile above 0 on E1 or size): on a tie more epochs are preferred, since they need no more memory and their checkpoints show where the gain comes. If neither passes: K = 32, 60 epochs. D93's base and reference is then that run.
+- **Reported:** `e180` at epoch 60 against the reference: the same setup trained twice with the same backend (a retraining-noise reading, with the longer run's longer warm-up as the only difference); the held-out bound of both arms; sharpness.
+- **Not built:** continuing the adopted run from epoch 60 to 180 would save a third of `e180`'s time, but the JAX trainer has no extension path and its exactness could not be tested here; `e180` starts from scratch, like `k96`.
+
 ## D93 — Train for the dominant completion task, pool at plot level, and a sharper ruler (user, 2026-11-14: "The modifications so far have been basically splitting hairs rather than noticeable improvements. Take a good look at the model so far and suggest improvements for data completion sake"; "yes, register 1, 2 and 3 and build them"; recorded before any code)
 **What a look at the adopted PyTorch model (`d90_nbfate`, fold 0, epoch 60) showed.** Exploratory readings from scratch scripts on its saved instance rows and on 450 held plots; they motivate this decision and are not bar numbers.
 - **What is completed.** Of all slots: 52 % recorded; 20.5 % after a recorded death or cut; **18.3 % before the debut of a tree first seen at the subplot level** (P(exists) between 0.1 and 0.9 on 31 % of them); 4.8 % before debut with a FALSE label; 2.5 % after an unknown end (unsure on 58 %). The work since D90 mostly served the 2.5 %.
