@@ -2104,6 +2104,13 @@ Scope: the anchors are observations of the joint likelihood (the D70 design, in 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D94 — More importance draws in training: K = 100 against 32 (2026-11-14; one run of the selected method after the current runs' `POST`, before the accepted K is used for D93; recorded before any code or run)
+- **Measured first (the adopted PyTorch model on 1,778 held trees, a reading):** the bound is 0.92 nats per tree at K = 32, 0.99 at 100, 1.01 at 320, 1.03 at 1000; about a quarter of the draws are effective at every K. So K = 32 leaves about 0.06 nats against 100, of the order of what the D92 laws add; training time grows with K (about 3 times).
+- **Run (fold 0, JAX, 60 epochs), after `POST=d92`:** the setup D92 adopts (else `d91_pool`), unchanged except K = 100, into `out/d94_k100`. Reference: the adopted run itself (K = 32).
+- **Bars, on the D93 ruler** (the fold's held plots and the VAL plots, 3 scoring seeds, paired plot bootstrap): no harm as D91; gain: 5th percentile of the gain above 0 on E1 or size. **K = 100 is accepted if it passes;** otherwise K stays 32. The held-out bound and the sharpness are reported.
+- **Then D93** runs at the accepted K, on the accepted run as its base and reference (`d94_k100` if K = 100 is accepted).
+- Scoring (K = 100) and the products (K = 2000) do not change.
+
 ## D93 — Train for the dominant completion task, pool at plot level, and a sharper ruler (2026-11-14; the changes so far split hairs and gave no noticeable improvement, so what would improve the completion is taken up; recorded before any code)
 **What a look at the adopted PyTorch model (`d90_nbfate`, fold 0, epoch 60) showed.** Exploratory readings from scratch scripts on its saved instance rows and on 450 held plots; they motivate this decision and are not bar numbers.
 - **What is completed.** Of all slots: 52 % recorded; 20.5 % after a recorded death or cut; **18.3 % before the debut of a tree first seen at the subplot level** (P(exists) between 0.1 and 0.9 on 31 % of them); 4.8 % before debut with a FALSE label; 2.5 % after an unknown end (unsure on 58 %). The work since D90 mostly served the 2.5 %.
