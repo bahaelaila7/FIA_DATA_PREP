@@ -166,12 +166,13 @@ if __name__ == '__main__':
             torch.manual_seed(0); tm = _perturb(A.make_model(vd, age=True, q='flow', height='t', growth=g_))
             with torch.no_grad(): tm.g_net[-1].bias[0] = -0.3                                   # about 4 in 10 draws disturbed: both branches of the gate are compared
             print(f'growth {g_} (pool, nohand, trigger features on {float(((Bd["evf"].sum(-1) > 0) * Bd["v"]).sum() / Bd["v"].sum()):.2f} of slots):', end=' '); ok &= check(tm, Bd)['pass']
+        Bc97, vc97, _ = A.build(b, frame=dict(d90=True, pool=True, nohand=True, trig=True, ceil=True)); A.apply_coupling(Bc97, cp); A.apply_corr_miss(Bc97, 0.05, 0.4); A.apply_tail(Bc97, dict(N=0.9, P=0.7))
         for g_ in M.CEIL:                                              # D97: one ceiling per tree; the three forms without and with the disturbance latent
-            torch.manual_seed(0); tm = _perturb(A.make_model(vd, age=True, q='flow', height='t', growth=g_))
+            torch.manual_seed(0); tm = _perturb(A.make_model(vc97, age=True, q='flow', height='t', growth=g_))
             with torch.no_grad():
                 tm.c_net.bias[:2] = torch.tensor([0.4, -0.6])
                 if tm.dist: tm.g_net[-1].bias[0] = -0.3
-            print(f'growth {g_} (one ceiling per tree):', end=' '); ok &= check(tm, Bd)['pass']
+            print(f'growth {g_} (one ceiling per tree):', end=' '); ok &= check(tm, Bc97)['pass']
         vq_ = dict(vd); vq_['age_coupling'] = cp; vq_['miss_eps'] = 0.05; vq_['miss_rho'] = 0.4; vq_['age_tail'] = dict(N=0.9, P=0.7)
         Bq_ = A.practice_tensors(full, vq_, log=lambda *x: None); torch.manual_seed(0); tm = _perturb(A.make_model(vd, age=True, q='flow', height='t', growth='cfd'))
         with torch.no_grad(): tm.g_net[-1].bias[0] = -0.3

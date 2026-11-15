@@ -202,6 +202,34 @@ CFC_M = 32                                  # D92: state size of the cfc growth 
 CEIL = ('cra', 'crk', 'cfa', 'cfk', 'csa', 'csk')     # D97: one absolute ceiling per tree for life; a disturbance never moves it
 DIST = ('crd', 'cfd', 'crk', 'cfk', 'csk')            # D96 / D97: forms with the tree-level disturbance latent
 NSB = 8                                               # D97: bins of the species curve
+CEIL_Q, CEIL_MIN_N = 0.99, 200                        # D97 am. 5: the reference size: this quantile of a species' recorded sizes; fewer records than this: the species group's, then all
+CEIL_LO, CEIL_HI, CEIL_S = 0.75, 2.0, 0.3             # the ceiling's mean lies within these multiples of the reference; the tree effect's spread (log) is at most CEIL_S
+
+def ceil_rules(vocab):
+    """ceil of a vocabulary (D97 am. 5): the reference sizes of the species are in it and every tree carries its own (B['cref'])"""
+    return bool((vocab or {}).get('frame', {}).get('ceil'))
+
+def ceil_reference(spcd, spgrp, dia, ht, mD, mH):
+    """D97 am. 5: the reference sizes from the fitting rows: per species the CEIL_Q quantile of its recorded DIA and of its recorded HT (rows
+    with a measured size); a species with fewer than CEIL_MIN_N such records takes its species group's, a group with fewer the value over all.
+    -> dict(sp={species code: [dia, ht]}, grp={group code: [dia, ht]}, all=[dia, ht], n=...) with only the entries that have enough records."""
+    out = dict(sp={}, grp={}, all=[None, None], q=CEIL_Q, min_n=CEIL_MIN_N)
+    for j, (x, m) in enumerate(((dia, mD), (ht, mH))):
+        d = pd.DataFrame(dict(sp=spcd, grp=spgrp, x=x))[np.asarray(m, bool)]; out['all'][j] = float(d.x.quantile(CEIL_Q))
+        for key, col in (('sp', 'sp'), ('grp', 'grp')):
+            a = d.dropna(subset=[col]).groupby(col).x.agg(['size', lambda s: s.quantile(CEIL_Q)]); a.columns = ['n', 'q']
+            for code, row in a[a.n >= CEIL_MIN_N].iterrows(): out[key].setdefault(str(int(code)), [None, None])[j] = float(row.q)
+    return out
+
+def ceil_lookup(ref, spcd, spgrp):
+    """the log reference sizes [n, 2] of trees with species codes spcd and group codes spgrp: the species' own, else its group's, else all"""
+    out = np.zeros((len(spcd), 2))
+    for i, (s_, g_) in enumerate(zip(spcd, spgrp)):
+        for j in (0, 1):
+            v = (ref['sp'].get(str(int(s_))) or [None, None])[j] if not pd.isna(s_) else None
+            if v is None: v = (ref['grp'].get(str(int(g_))) or [None, None])[j] if not pd.isna(g_) else None
+            out[i, j] = np.log(v if v is not None else ref['all'][j])
+    return out
 
 def cs_step(Dp, A, k, sp, dt):
     """D97: one step along a species curve S (a monotone rational-quadratic spline of [0, 1] onto itself; sp = its raw widths, heights and
@@ -271,9 +299,11 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
         vocab = {c: {v: i + 1 for i, v in enumerate(sorted(seq[c].dropna().unique()))} for c in ('spcd', 'spgrpcd', 'epa_l3', 'major_spgrpcd', 'fortypcd')}
         vocab['_norm'] = {c: (float(seq[c].mean()), float(seq[c].std()) or 1.0) for c in NORM_COLS}
         fr = {k: True for k, v in (frame or {}).items() if v}
-        assert set(fr) <= {'d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool', 'evt', 'trig'}, f'unknown frame rule {fr}'
+        assert set(fr) <= {'d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool', 'evt', 'trig', 'ceil'}, f'unknown frame rule {fr}'
         if fr: vocab['frame'] = fr                                                                    # recorded only when on: older vocabularies stay identical
+        new_vocab = True
     else:
+        new_vocab = False
         assert not frame, 'frame rules are fixed by the vocabulary (set vocab["frame"] for inference with another rule)'
     d90, nbf = frame_rules(vocab); pool, nohand = pool_rules(vocab)
     assert not (nohand and (nbf or not pool)), 'nohand replaces the hand-built neighbour inputs by the subplot level: it needs pool and excludes nbfate'
@@ -402,6 +432,10 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
              dmg=np.stack([mat(dmg[:, j]) for j in range(len(DMG_GROUPS))], -1), m_dmg=mat(m_dmg), brk=mat(brk), m_brk=mat(m_brk),
              cl=mat(cl), m_cl=mat(m_cl))
     st = g.head(1)
+    if ceil_rules(vocab):                                                                            # D97 am. 5: the species' reference sizes, from the fitting rows only
+        if 'ceil_ref' not in vocab:
+            assert new_vocab, 'the reference sizes are made with the vocabulary, from the fitting rows: this vocabulary has the rule but not the sizes'
+            vocab['ceil_ref'] = ceil_reference(seq.spcd.to_numpy(float), seq.spgrpcd.to_numpy(float), dia, ht, mD, mH)
     def ids(c): return st[c].map(vocab[c]).fillna(0).astype(int).to_numpy()
     def z_(c): mu, sd = vocab['_norm'][c]; return np.nan_to_num((st[c].to_numpy(dtype=float) - mu) / sd, nan=0.0)
     asp = np.deg2rad(st.aspect.fillna(0).to_numpy(dtype=float)); flat = st.slope.fillna(0).to_numpy(dtype=float) < 5
@@ -418,6 +452,7 @@ def build(seq: pd.DataFrame, vocab=None, frame=None):
              rcd=np.nan_to_num(rc0, nan=0).clip(0, 9).astype(int), f=f_idx, l=l_idx, cause=tree_cause, moved=tree_moved.astype(int),
              ndef=(endpos >= 0).astype(int))
     longs = ('spc', 'sp', 'l3', 'maj', 'fty', 'scl', 'phy', 'rcd', 'f', 'l', 'cause', 'moved', 'ndef')
+    if ceil_rules(vocab): S['cref'] = ceil_lookup(vocab['ceil_ref'], st.spcd.to_numpy(float), st.spgrpcd.to_numpy(float))   # [n, 2] log reference (DIA, HT)
     if trig: X['evf'] = np.stack([mat(x) for x in evf_features(seq)], -1)                           # D96: [n, T, NEVF], what the trigger's prior reads
     if evtr: X['evt'] = mat(evt_flags(seq))                                                         # D95: a recorded event in the interval ending at the slot
     if d90: X['old_list'] = mat(seq.old_list.fillna(False).to_numpy(bool))                          # D90 item 3: stand totals use one list per visit
@@ -506,8 +541,8 @@ class NIMIWAE56(nn.Module):
             with torch.no_grad(): s.ct_o.bias.copy_(torch.tensor([0.46, 3.37]))
         if s.ceil:                                                                    # log A = m + s r per dimension (DIA, HT); r ~ N(0, 1) is the tree effect
             s.c_m = nn.Linear(d + 2, 2); s.c_s = nn.Linear(d + 2, 2); s.c_net = nn.Linear(d, 4)   # mean and spread from the non-tree inputs; q(r | tree state): mean, log variance
-            with torch.no_grad():
-                s.c_m.weight.mul_(0.1); s.c_m.bias.copy_(torch.tensor([math.log(30.0), math.log(100.0)])); s.c_s.weight.zero_(); s.c_s.bias.fill_(-1.0)   # 30 in and 100 ft, spread 0.31 in log
+            with torch.no_grad():                                                     # am. 5: the mean starts at the reference size, the spread at half its bound
+                s.c_m.weight.mul_(0.1); s.c_m.bias.fill_(math.log(-math.log(CEIL_LO) / math.log(CEIL_HI))); s.c_s.weight.zero_(); s.c_s.bias.zero_()
                 s.c_net.weight.zero_(); s.c_net.bias.zero_()                           # q starts at the prior
         if growth in ('cre', 'cfe', 'crd', 'cfd', 'crk', 'cfk', 'csk'):
             s.evs = nn.Linear(d, 1)                                                   # the split of a flagged interval (logit)
@@ -592,13 +627,16 @@ class NIMIWAE56(nn.Module):
         return o[..., 0], o[..., 1].clamp(-8, 2)
     def ceil_prior(s, B):
         """D97: mean and spread [n, 2] of the log ceiling (DIA, HT) from what is not specific to the tree: the prior token (species, site,
-        climate normals, soil, ...) and the stand's crown cover (its mean over the lineage's visits with a record, and whether any has one)"""
+        climate normals, soil, ...) and the stand's crown cover (its mean over the lineage's visits with a record, and whether any has one).
+        am. 5: the mean is the species' reference size (B['cref'], from the fitting rows) times an adjustment within [CEIL_LO, CEIL_HI]; the
+        spread is at most CEIL_S"""
         can = torch.nan_to_num(B['cov'][..., COV.index('can')]); mc = B['cov'][..., COV.index('mcan')] * B['v']; nc = mc.sum(1)
         c = torch.cat([s.st_p(B), ((can * mc).sum(1) / nc.clamp(min=1.0))[:, None], (nc > 0).float()[:, None]], -1)
-        return s.c_m(c), F.softplus(s.c_s(c)) + 1e-3
+        lo, hi = math.log(CEIL_LO), math.log(CEIL_HI)                                 # am. 5: anchored at the species' reference size, the adjustment and the spread bounded
+        return B['cref'] + lo + (hi - lo) * torch.sigmoid(s.c_m(c)), CEIL_S * torch.sigmoid(s.c_s(c))
     def ceil_A(s, B, r):
         """D97: the ceilings [K, n, 2] at tree effects r [K, n, 2]"""
-        m_, s_ = s.ceil_prior(B); return torch.exp((m_[None] + s_[None] * r).clamp(-2.0, 7.0))
+        m_, s_ = s.ceil_prior(B); return torch.exp(m_[None] + s_[None] * r)
     def qr(s, hq, params=None):
         """D97: q(r | x): hq [n, d] the encoder's tree state -> mean, log variance [n, 2]"""
         o = s.c_net(hq) if params is None else functional_call(s.c_net, params, (hq,))
