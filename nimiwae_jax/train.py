@@ -162,6 +162,7 @@ def train(tr, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, 
     model = W.from_torch(tm); nb_ep = (n + bs - 1) // bs
     tm.to(device)                                                       # the hook's PyTorch model lives where the CV scores (load_state_dict keeps devices)
     opt = make_optimizer(model, lr, warmup=max(1, int(0.05 * epochs * nb_ep)))   # optax: 0 warmup steps would hold the learning rate at 0
+    assert growth not in M.HIER or 'evf' in B, 'the D98 forms need the recorded event features (the frame rule hier)'
     assert growth not in M.CEIL or 'cref' in B, 'the forms with a ceiling need the species\' reference sizes (the frame rule ceil)'
     assert growth not in M.DIST or 'evf' in B, 'the growth forms crd / cfd need the event features (--trig 1): the trigger\'s prior reads them'
     assert growth not in ('cre', 'cfe') or 'evt' in B, 'the growth forms cre / cfe need the event flag (--evt 1): without it no regime would ever change'   # to_device would fill zeros

@@ -664,13 +664,65 @@ check('D97 am. 5: the ceiling\'s mean stays within 0.75 to 2 times the reference
       bnd and twice and refok, f'bounds {bnd} (ratio {float(rt_.min()):.3f} to {float(rt_.max()):.3f}, spread up to {float(ps_.max()):.3f}); doubling {twice}; reference rule {refok}')
 check('D97 forms: the species curve at the identity is Chapman-Richards with shape 1; the cell under a far ceiling is cfp; two half intervals give one interval (species curve, saturating cell); no time, no growth',
       idn < 1e-4 and far < 5e-3 and comp, f'identity curve {idn:.1e}; far ceiling {far:.1e} relative; composition {comp}')
+# D98: a prior over trees. The growth path reads the decoder's state at the first slot only (the starting size); everything else comes from the
+# conditions, the crown class, the recorded events and three capped tree effects; height is the species curve at the diameter
+nt98, ns98 = len(M.TRT), len(M.DST) - 1; B98 = dict(B96); e98 = torch.zeros(*nT, M.NEVF); e98[:, 2, 0] = 1.0; e98[:, 3, nt98 + ns98 + 9] = 0.5; B98['evf'] = e98; B98z = dict(B96)
+r98 = 0.8 * torch.randn(K96, nT[0], 3); ok98, msg98 = True, []; e_ = 1e-5
+def moved98(mm, slot):
+    with torch.no_grad():
+        D0_ = mm.decode(z27, B98, r=r98)[0]
+        def hk(mod, inp, out): out = out.clone(); out[:, slot] = out[:, slot] + 0.5 * torch.randn_like(out[:, slot]); return out
+        h_ = mm.dtr.register_forward_hook(hk)
+        try: D1_ = mm.decode(z27, B98, r=r98)[0]
+        finally: h_.remove()
+    return (D1_ - D0_).abs().amax((0, 1))
+for g_ in M.HIER:
+    torch.manual_seed(1); mh = A.make_model(v24, growth=g_)
+    with torch.no_grad():
+        for p_ in mh.parameters(): p_.add_(3.0 * torch.randn_like(p_))                              # far away: the caps must hold whatever the weights
+        P = mh.hier_pop(B98); quiet = B98['evf'].sum(-1) == 0
+        caps = (float(P['sf'].max()) <= M.H_S + e_ and float(P['ph'].max()) <= M.H_PHI + e_ and float(P['sig'].max()) <= M.H_SIG + e_ and float(P['sh'].max()) <= M.H_SH + e_ and float(P['beta'].min()) >= 0
+                and float(P['beta'].max()) <= M.H_BE + e_ and float(P['alpha'].min()) >= M.H_AL[0] - e_ and float(P['alpha'].max()) <= M.H_AL[1] + e_)
+        if g_ == 'hir': caps &= float(P['lam'].max()) <= M.H_LAM + e_ and float(P['a'].abs().max()) <= M.H_A + e_ and float(P['mm1'].min()) >= 1 / 3 - 1 - e_ and float(P['mm1'].max()) <= 2 + 1e-4 and float(P['a'][quiet].abs().max() + P['mm1'][quiet].abs().max()) == 0.0
+        else: caps &= float(P['f'].max()) <= M.H_F + e_ and float(P['dl'].abs().max()) <= 1 and float(P['x0'].abs().max()) <= 1 and float(P['dl'][quiet].abs().max()) == 0.0
+        torch.manual_seed(1); mh = A.make_model(v24, growth=g_)
+        for p_ in mh.parameters(): p_.add_(0.3 * torch.randn_like(p_))
+        P = mh.hier_pop(B98); o_ = mh.decode(z27, B98, r=r98); D_, H_ = o_[0], o_[1]; D0_ = mh.decode(z27, B98z, r=r98)[0]; nv = int(B98['v'][0].sum())
+        mono = float((D_[..., 1:] - D_[..., :-1]).min()) >= 0.0 and float((H_[..., 1:] - H_[..., :-1]).min()) >= -1e-4 and float((D_[..., nv:] - D_[..., nv - 1:nv]).abs().max()) < 1e-5
+        c0, c2, c3 = moved98(mh, 0), moved98(mh, 2), moved98(mh, 3); state = float(c0[:nv].min()) > 1e-6 and float(c2.max()) == 0.0 and float(c3.max()) == 0.0   # the first slot gives the starting size; no later slot's state is read
+        local = float((D_ - D0_)[..., :3].abs().max()) == 0.0 and float((D_ - D0_)[..., 3].abs().max()) > 1e-6                    # the event the third visit records acts from that visit on
+        Bt = dict(B98); Bt['lD'] = B98['lD'] + 1.0; Bt['mD'] = 1 - B98['mD']; Bt['cr'] = B98['cr'] * 0.5; Bt['dmg'] = 1 - B98['dmg']; Bt['summ'] = 1 - B98['summ']; P2 = mh.hier_pop(Bt)
+        Bc = dict(B98); Bc['cc'] = torch.full_like(B98['cc'], 5.0); Bc['mcc'] = B98['v'].clone(); Bs_ = dict(B98); Bs_['spc'] = (B98['spc'] + 1) % 3
+        own = all(torch.equal(P[k_], P2[k_]) for k_ in P) and not torch.equal(mh.hier_pop(Bc)['sf'], P['sf']) and not torch.equal(mh.hier_pop(Bs_)['beta'], P['beta'])
+        hgt = float((H_ - torch.exp(P['alpha'][None, :, None] + P['beta'][None, :, None] * torch.log(D_.clamp(min=1e-3)) + (P['sh'][None] * r98[..., 2])[..., None])).abs().max()) < 1e-3
+        up = bool((mh.decode(z27, B98, r=r98 + torch.tensor([1.0, 0.0, 0.0]))[0][..., :nv] >= D_[..., :nv] - 1e-5).all()) and float((mh.decode(z27, B98, r=r98 + torch.tensor([1.0, 0.0, 0.0]))[0] - D_).abs().max()) > 1e-4
+        Bs = {k__: v__[:6] for k__, v__ in B98.items()}; zs = z27[:1, :6].expand(20000, -1, -1); est = []                         # the tree effects' bookkeeping: E_q[p(r) / q(r)] = 1
+        mh.c_net.weight.zero_()                                                                    # two posteriors near the prior and wider than it (a posterior far from the prior makes the estimate itself unusable)
+        for bias in ((0.3, -0.2, 0.1, 0.5, 0.4, 0.3), (-0.5, 0.6, -0.3, 0.9, 0.2, 0.6)):
+            mh.c_net.bias.copy_(torch.tensor(bias)); qp = M.NIMIWAE56.q(mh, Bs); mh._cache = dict(q=qp, dec=mh.decode(zs, Bs)); torch.manual_seed(5)
+            try: lw_ = mh.joint(Bs, 20000, z=zs, lqz=torch.zeros(20000, 6))['lw']
+            finally: mh._cache = None
+            est.append(torch.logsumexp(lw_, 0) - math.log(20000))
+        iw = float((est[0] - est[1]).abs().max()); ind = True
+        if g_ == 'hir':                                                                              # the path of one tree and one draw, computed again in plain arithmetic
+            i_, k_ = 0, 1; yr = (B98['cov'][i_, :, M.COV.index('tyr')] * 20).numpy().astype(np.float64); dt_ = (B98['cov'][i_, :, M.COV.index('dt')] * 10).numpy().astype(np.float64)
+            b_, sf_, lam_, ph_, sig_ = (float(P[x_][i_]) for x_ in ('b', 'sf', 'lam', 'ph', 'sig')); rho = max(b_ * (1 + sf_ * float(r98[k_, i_, 0])), 0.0); ki = math.exp(sig_ * float(r98[k_, i_, 1])); X_ = float(D_[k_, i_, 0]); ev, ref = [], [X_]
+            for t_ in range(1, nv):
+                def rate(x_):
+                    tt = yr[t_ - 1] + x_; fac = max(1 + sum(ki * m1 * math.exp(-ph_ * (tt - te)) for te, a1, m1 in ev), 0.0)
+                    return math.exp(-lam_ * (tt - yr[0])) * max(rho * fac + sum(ki * a1 * math.exp(-ph_ * (tt - te)) for te, a1, m1 in ev), 0.0)
+                X_ += dt_[t_] * (rate(0.0) + 4 * rate(dt_[t_] / 2) + rate(dt_[t_])) / 6; ref.append(X_); ev.append((yr[t_], float(P['a'][i_, t_]), float(P['mm1'][i_, t_])))
+            ind = max(abs(a1 - float(b1)) for a1, b1 in zip(ref, D_[k_, i_, :nv])) < 1e-4
+    ok98 &= caps and mono and state and local and own and hgt and up and iw < 0.1 and ind
+    msg98.append(f'{g_}: caps {caps}, monotone {mono}, only the first slot\'s state is read {state}, an event acts from its visit on {local}, population parts read the crown class and the species but not the tree\'s other records {own}, height is the curve {hgt}, the rate effect raises the path {up}, tree effects\' bookkeeping within {iw:.3f} nats' + (f', path equals plain arithmetic {ind}' if g_ == 'hir' else ''))
+check('D98: every cap holds whatever the weights and nothing responds where nothing is recorded; the growth path reads the decoder only for the starting size; an event acts from the visit that records it; the population\'s parts ignore the tree\'s sizes, crown ratio and damage; height is the species curve at the diameter; E_q[p(r) / q(r)] = 1', ok98, '; '.join(msg98))
 sq96 = sq95.copy(); ef96 = np.stack(M.evf_features(sq96), 1)
 check('D96 event features: 0 at a first slot and where only code 60 is recorded; the treatment share, the neighbour shares; all within [0, 1]',
       ef96.shape == (6, M.NEVF) and float(ef96[0].max()) == 0.0 and float(ef96[1].max()) == 0.0 and ef96[2, 0] == 0.4 and float(ef96[2].sum()) == 0.4
       and abs(ef96[3, len(M.TRT) + len(M.DST) - 1 + 5 + 4] - 1 / 3) < 1e-9 and abs(ef96[5, len(M.TRT) + len(M.DST) - 1 + 0] - 0.25) < 1e-9 and float(ef96[4].max()) == 0.0 and ef96.min() >= 0 and ef96.max() <= 1, str(ef96[[2, 3, 5]].round(3).tolist()))
 B27['evt'] = torch.zeros_like(B27['v']); B27['evt'][:, 2] = 1.0
 B27['evf'] = torch.zeros(*B27['v'].shape, M.NEVF); B27['cref'] = torch.log(torch.tensor([30.0, 100.0])).expand(B27['v'].shape[0], 2).clone()
-for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cfp', 'cre', 'cfe', 'crd', 'cfd') + M.CEIL:
+for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cfp', 'cre', 'cfe', 'crd', 'cfd') + M.CEIL + M.HIER:
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
     with torch.no_grad():
         for p_ in mg.parameters(): p_.add_(0.05 * torch.randn_like(p_))                    # off the zero-initialised heads
@@ -785,6 +837,9 @@ if len(sys.argv) > 1 and 'd90_cut' in sq0:
     with torch.no_grad(), A.AgeGrid(md96, M.sub(Bd96, slice(0, 64)), K=4, G=5) as ag96: ga_, gb_ = ag96.joint(0), ag96.joint(4); grid96 = bool(torch.equal(ga_['g'], gb_['g']) and torch.equal(ga_['D'], gb_['D']) and torch.isfinite(ag96.log_weights()).all())
     Bc97, vc97, sc97 = A.build(f93, frame=dict(d90=True, pool=True, nohand=True, trig=True, ceil=True)); rf97 = vc97['ceil_ref']; cr97 = np.exp(Bc97['cref'].numpy())
     grid96 &= all(torch.equal(Bc97[k_], Bd96[k_]) for k_ in Bd96) and set(Bc97) - set(Bd96) == {'cref'} and 5 < rf97['all'][0] < 60 and 40 < rf97['all'][1] < 200 and 3 < cr97[:, 0].min() and cr97[:, 0].max() < 80 and 20 < cr97[:, 1].min() and cr97[:, 1].max() < 250   # am. 5: only the references are added; they are sizes a tree can have
+    Bh98, vh98, _ = A.build(f93, frame=dict(d90=True, pool=True, nohand=True, hier=True)); mh98 = A.make_model(vh98, growth='hir'); torch.manual_seed(2)   # D98: the rule adds the event features only; the tree effects are drawn once for the grid
+    with torch.no_grad(), A.AgeGrid(mh98, M.sub(Bh98, slice(0, 64)), K=4, G=5) as ag98: ga_, gb_ = ag98.joint(0), ag98.joint(4); grid96 &= bool(torch.equal(ga_['r'], gb_['r']) and torch.equal(ga_['D'], gb_['D']) and torch.isfinite(ag98.log_weights()).all())
+    grid96 &= all(torch.equal(Bh98[k_], B93b[k_]) for k_ in B93b) and set(Bh98) - set(B93b) == {'evf'} and torch.equal(Bh98['evf'], Bd96['evf'])
     md97 = A.make_model(vc97, growth='csk'); torch.manual_seed(2)                                 # D97: the ceilings' tree effect is drawn once for the grid as well
     with torch.no_grad(), A.AgeGrid(md97, M.sub(Bc97, slice(0, 64)), K=4, G=5) as ag97: ga_, gb_ = ag97.joint(0), ag97.joint(4); grid96 &= bool(torch.equal(ga_['r'], gb_['r']) and torch.equal(ga_['g'], gb_['g']) and torch.equal(ga_['D'], gb_['D']) and torch.isfinite(ag97.log_weights()).all())
     check('D96 on the real frame: the event features lie in [0, 1], are 0 at every first slot, are present on 0.4 to 0.9 of intervals (0.61 over all training rows); nothing else in the tensors changes; the age grid keeps one draw set of the latent',

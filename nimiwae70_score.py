@@ -291,6 +291,45 @@ def readings97(m, val, n_trees=20000, K=100, seed=0, bs=256, top=12):
     return out
 
 @torch.no_grad()
+def readings98(m, val, n_trees=20000, K=100, seed=0, bs=256):
+    """D98 readings of hir / hic on a sample of held trees with their production evidence. population: what the conditions give (the rate, the
+    slowdown or the cell's start-to-target change and relaxation, the fade, the height curve). caps: the share of trees whose tree-effect
+    spread, response-strength spread or height-offset spread is within 1 % of its cap. tree_effects: the posterior sd (prior 1) and the sd
+    across trees of the posterior mean, for the rate effect, the response strength and the height offset (K posterior draws, self-normalised
+    weights). response: for four recorded events set at the second slot, by the crown class before that visit: the step and the factor (hir),
+    or the change of the population rate at the target (hic). induce: the DIA growth of the interval after the last recorded visit with half
+    of the neighbours at the tally level cut there against no event there, on the posterior draws."""
+    assert m.hier; torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
+    B, _, _ = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; n = B['v'].shape[0]; nt, ns = len(M.TRT), len(M.DST) - 1; hir = m.growth == 'hir'
+    EVS = {'cutting on the whole subplot (treatment 10)': (0, 1.0), 'fire on the whole subplot (disturbance 30)': (nt + 2, 1.0), 'weather on the whole subplot (disturbance 50)': (nt + 4, 1.0), 'half of the neighbours at the tally level cut': (nt + ns + 9, 0.5)}
+    pop = lambda x_: F.softplus(m.h_o(x_))[..., 0]; acc = {k: [] for k in ('P', 'rm', 'rs', 'cc', 'resp', 'ind')}
+    for i in range(0, n, bs):
+        b = {k: v.to(dev) for k, v in M.sub(B, slice(i, i + bs)).items()}; P = m.hier_pop(b); o = m.joint(b, K); w = torch.softmax(o['lw'], 0)[..., None]; r = o['r']; rm = (w * r).sum(0)
+        cols = [P['sf'], P['ph'], P['sig'], P['sh'], P['alpha'], P['beta']] + ([P['b'], P['lam']] if hir else [pop(P['x0']), pop(P['h']), P['f'].mean(-1)])
+        acc['P'].append(torch.stack(cols, 1).cpu()); acc['rm'].append(rm.cpu()); acc['rs'].append((w * (r - rm[None]) ** 2).sum(0).sqrt().cpu()); acc['cc'].append(P['ccev'][:, 1].cpu())
+        rows = []
+        for j, sh_ in EVS.values():                                                              # the event alone, at the second slot
+            b2 = dict(b); e2 = torch.zeros_like(b['evf']); e2[:, 1, j] = sh_; b2['evf'] = e2; P2 = m.hier_pop(b2)
+            rows += [P2['a'][:, 1], P2['mm1'][:, 1] + 1] if hir else [pop((P2['h'] + P2['dl'][:, 1]).clamp(-1, 1)) - pop(P2['h']), pop((P2['h'] + P2['dl'][:, 1]).clamp(-1, 1)) / pop(P2['h']).clamp(min=1e-6)]
+        acc['resp'].append(torch.stack(rows, 1).cpu())
+        l = b['l']; ar = torch.arange(b['v'].shape[0], device=dev); l1 = (l + 1).clamp(max=M.T_MAX - 1); ok = (l >= 1) & (l + 1 < M.T_MAX) & (b['v'].gather(1, l1[:, None])[:, 0] > 0)
+        e0 = b['evf'].clone(); e0[ar, l] = 0.0; e1 = e0.clone(); e1[ar, l, nt + ns + 9] = 0.5; b0, b1 = dict(b), dict(b); b0['evf'], b1['evf'] = e0, e1
+        D0, D1 = m.decode(o['z'], b0, r=r)[0], m.decode(o['z'], b1, r=r)[0]; gr = lambda D_: (w[..., 0] * (D_[:, ar, l1] - D_[:, ar, l])).sum(0)
+        acc['ind'].append(torch.stack([gr(D0), gr(D1), ok.float(), P['ccev'][ar, l].float()], 1).cpu())
+    C = {k: torch.cat(v).numpy() for k, v in acc.items()}; qq = lambda x: {f'q{p}': float(np.quantile(x, p / 100)) for p in (10, 50, 90)}; Pm = C['P']
+    out = dict(growth=m.growth, trees=int(n), draws=K, caps=dict(tree_effect_spread=float((Pm[:, 0] >= 0.99 * M.H_S).mean()), response_spread=float((Pm[:, 2] >= 0.99 * M.H_SIG).mean()), height_offset_spread=float((Pm[:, 3] >= 0.99 * M.H_SH).mean())),
+               population=dict(tree_effect_spread_share=qq(Pm[:, 0]), fade_per_year=qq(Pm[:, 1]), response_spread=qq(Pm[:, 2]), height_offset_spread=qq(Pm[:, 3]), height_ft_at_7in=qq(np.exp(Pm[:, 4] + Pm[:, 5] * np.log(7.0))), height_slope=qq(Pm[:, 5])))
+    if hir: out['population'].update(rate_in_per_year=qq(Pm[:, 6]), slowdown_per_year=qq(Pm[:, 7]), change_over_5p7_years=qq(np.exp(-5.7 * Pm[:, 7]) - 1))
+    else: out['population'].update(rate_at_start=qq(Pm[:, 6]), rate_at_target=qq(Pm[:, 7]), target_over_start=qq(Pm[:, 7] / np.maximum(Pm[:, 6], 1e-6)), relaxation_per_year=qq(Pm[:, 8]))
+    names = ('rate', 'response_strength', 'height_offset'); out['tree_effects'] = {nm: dict(posterior_sd_mean=float(C['rs'][:, j].mean()), sd_of_posterior_means=float(C['rm'][:, j].std()), mean=float(C['rm'][:, j].mean())) for j, nm in enumerate(names)}
+    resp = {}
+    for e_, nm in enumerate(EVS):
+        resp[nm] = {f'crown class {c}': dict(n=int((C['cc'] == c).sum()), step_in_per_year=float(C['resp'][C['cc'] == c, 2 * e_].mean()), factor=float(C['resp'][C['cc'] == c, 2 * e_ + 1].mean())) for c in (2, 3, 4, 5) if (C['cc'] == c).sum() >= 20}
+    out['response'] = resp; I = C['ind']; okI = I[:, 2] > 0
+    out['induce'] = {f'crown class {c}': dict(n=int((okI & (I[:, 3] == c)).sum()), next_growth_no_event=float(I[okI & (I[:, 3] == c), 0].mean()), next_growth_neighbours_cut=float(I[okI & (I[:, 3] == c), 1].mean())) for c in (2, 3, 4, 5) if (okI & (I[:, 3] == c)).sum() >= 20}
+    return out
+
+@torch.no_grad()
 def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     """D92 readings of a cr / cfc model on a sample of trees, latents from the model's prior p(z | statics) (prior_z; z0 is not read by the decoder).
     cr: the fitted shapes p by species; per step with a real interval, the share of the gap to the ceiling that the step closes

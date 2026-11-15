@@ -12,7 +12,7 @@ import jax, jax.numpy as jnp
 from flax import nnx
 
 import nimiwae56 as M, nimiwae70 as A
-from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F, COV, CFC_M, NEVF, G_M0, CEIL, DIST, NSB, CEIL_LO, CEIL_HI, CEIL_S
+from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F, COV, CFC_M, NEVF, G_M0, CEIL, DIST, NSB, CEIL_LO, CEIL_HI, CEIL_S, HIER, H_S, H_LAM, H_PHI, H_SIG, H_SH, H_A, H_M, H_F, H_STATE, H_AL, H_BE
 from .flow import CondFlow, rq_spline, D_ID
 
 C2 = 0.5 * math.log(2 * math.pi)
@@ -122,10 +122,10 @@ class Encoder(nnx.Module):
     """q(z | x_obs, r, c): a bidirectional transformer over a tree token and every slot's inputs. Optionally (D73) the non-age dimensions go
     through a conditional spline flow on the tree token; z0 (age) stays a separate Gaussian, so the exact age grid keeps working."""
 
-    def __init__(self, vocab_sizes, age: bool, qfam: str, flow_cfg, ncov: int = NCOV, pool: bool = False, plot: bool = False, dist: bool = False, ceil: bool = False, *, rngs: nnx.Rngs):
+    def __init__(self, vocab_sizes, age: bool, qfam: str, flow_cfg, ncov: int = NCOV, pool: bool = False, plot: bool = False, dist: bool = False, nlat: int = 0, *, rngs: nnx.Rngs):
         self.st = Static(vocab_sizes, use_summ=True, use_af=age, rngs=rngs)
-        self.dist = dist; self.ceil = ceil
-        if ceil: self.c_net = nnx.Linear(D_MODEL, 4, rngs=rngs)       # D97: q(r | tree state): mean, log variance of the ceilings' tree effect
+        self.dist = dist; self.nlat = nlat
+        if nlat: self.c_net = nnx.Linear(D_MODEL, 2 * nlat, rngs=rngs)   # D97 / D98: q(tree effects | tree state): mean, log variance
         if dist: self.g_net0 = nnx.Linear(D_MODEL + DZ + NEVF, D_MODEL, rngs=rngs); self.g_net1 = nnx.Linear(D_MODEL, 2, rngs=rngs)   # D96: q(a_t | slot state, z, e_t)
         self.l2 = Level2(ncov, plot, rngs=rngs) if pool else None       # D91: the encoder's subplot level
         self.ercd = nnx.Embed(10, 4, rngs=rngs)                       # RECONCILECD of the tree's debut
@@ -167,7 +167,7 @@ class Encoder(nnx.Module):
 
     def qr(self, hq, net=None):
         """D97: q(r | x): hq [n, d] the tree state -> mean, log variance [n, 2]"""
-        o = (net or self.c_net)(hq); return o[..., :2], jnp.clip(o[..., 2:], -8, 2)
+        o = (net or self.c_net)(hq); k = o.shape[-1] // 2; return o[..., :k], jnp.clip(o[..., k:], -8, 2)
 
     def log_qr_detached(self, r, hq):
         """D97: the DReG density of r: the posterior's weights and the tree state held fixed; r keeps its path"""
@@ -208,6 +208,12 @@ class Generative(nnx.Module):
         if growth == 'cftx': self.evs = nnx.Linear(D_MODEL, 1, rngs=rngs)          # am. 10: the split per interval
         self.dist = growth in DIST                                       # D96: a tree-level disturbance latent per interval
         self.ceil = growth in CEIL                                       # D97: one ceiling per tree for life
+        self.hier = growth in HIER                                       # D98: a prior over trees
+        if self.hier:
+            self.h_c = nnx.Linear(D_MODEL + 8, D_MODEL, rngs=rngs); self.h_p = nnx.Linear(D_MODEL, 5, rngs=rngs); self.h_beta = nnx.Embed(vocab_sizes[4] + 1, 1, rngs=rngs)
+            self.h_ev = nnx.Linear(D_MODEL + 6, (2 if growth == 'hir' else H_STATE) * NEVF, rngs=rngs)
+            if growth == 'hir': self.h_b = nnx.Linear(D_MODEL, 2, rngs=rngs)
+            else: self.h_x = nnx.Linear(D_MODEL, 3 * H_STATE, rngs=rngs); self.h_o = nnx.Linear(H_STATE, 1, rngs=rngs)
         if growth in ('cra', 'crk', 'csa', 'csk'): self.grk = nnx.Linear(D_MODEL, 2, rngs=rngs)
         if growth in ('cra', 'crk'): self.grp = nnx.Embed(vocab_sizes[4] + 1, 2, rngs=rngs)
         if growth in ('csa', 'csk'): self.cs_g = nnx.Param(jnp.zeros((2, 3 * NSB - 1))); self.cs_e = nnx.Embed(vocab_sizes[4] + 1, 2 * (3 * NSB - 1), rngs=rngs)
@@ -244,6 +250,25 @@ class Generative(nnx.Module):
         else: self.lsH = nnx.Param(jnp.float32(-2.0))
         self.age = age
 
+    def hier_pop(self, B):
+        """D98 (nimiwae56.hier_pop): what the population gives a tree, from the conditions, the crown class and the recorded events"""
+        n = B['v'].shape[0]; cc = jnp.clip(B['cc'].astype(jnp.int32), 0, 5); mcc = B['mcc'] * B['v']; has = mcc.sum(1) > 0
+        cc0 = jnp.take_along_axis(cc, jnp.argmax(mcc, 1)[:, None], 1)[:, 0] * has.astype(jnp.int32); seen, cur, ccev = jnp.zeros(n, bool), cc0, []
+        for t in range(T_MAX):
+            ccev.append(jnp.where(seen, cur, cc0)); m = mcc[:, t] > 0; cur = jnp.where(m, cc[:, t], cur); seen = seen | m
+        ccev = jnp.stack(ccev, 1); sg = jax.nn.sigmoid
+        can = jnp.nan_to_num(B['cov'][..., COV.index('can')]); mc = B['cov'][..., COV.index('mcan')] * B['v']; nc = mc.sum(1)
+        phi = gelu(self.h_c(jnp.concatenate([self.st(B), ((can * mc).sum(1) / jnp.maximum(nc, 1.0))[:, None], (nc > 0).astype(jnp.float32)[:, None], jax.nn.one_hot(cc0, 6)], -1)))
+        p = self.h_p(phi); P = dict(sf=H_S * sg(p[:, 0]), ph=H_PHI * sg(p[:, 1]), sig=H_SIG * sg(p[:, 2]), alpha=H_AL[0] + (H_AL[1] - H_AL[0]) * sg(p[:, 3]), sh=H_SH * sg(p[:, 4]), beta=H_BE * sg(self.h_beta(B['spc'])[:, 0]))
+        raw = self.h_ev(jnp.concatenate([jnp.broadcast_to(phi[:, None], (n, T_MAX, D_MODEL)), jax.nn.one_hot(ccev, 6)], -1)); e = B['evf']
+        if self.growth == 'hir':
+            q = self.h_b(phi); P.update(b=jnp.exp(jnp.clip(q[:, 0], -9.0, 1.0)), lam=H_LAM * sg(q[:, 1]))
+            P.update(a=H_A * jnp.tanh((raw[..., :NEVF] * e).sum(-1)), mm1=jnp.exp(H_M * jnp.tanh((raw[..., NEVF:] * e).sum(-1))) - 1)
+        else:
+            q = self.h_x(phi).reshape(n, 3, H_STATE); P.update(x0=jnp.tanh(q[:, 0]), h=jnp.tanh(q[:, 1]), f=H_F * sg(q[:, 2]))
+            P.update(dl=jnp.tanh((raw.reshape(n, T_MAX, H_STATE, NEVF) * e[:, :, None]).sum(-1)))
+        return P
+
     def ceil_A(self, B, r):
         """D97 (nimiwae56.ceil_prior / ceil_A): the ceilings [K, n, 2] at tree effects r, from the prior token and the stand's mean crown cover"""
         can = jnp.nan_to_num(B['cov'][..., COV.index('can')]); mc = B['cov'][..., COV.index('mcan')] * B['v']; nc = mc.sum(1)
@@ -274,6 +299,7 @@ class Generative(nnx.Module):
         if self.dist:                                                  # D96: g [K, n, T], the severity of the interval ending at the slot; None: no tree is disturbed
             iv = B['v'].at[:, 0].set(0.0); g = (jnp.zeros((K, n, T_MAX)) if g is None else g) * iv[None]
         if self.ceil: Ac = self.ceil_A(B, jnp.zeros((K, n, 2)) if r is None else r)   # (not `A`: that is the nimiwae70 module here)
+        if self.hier and r is None: r = jnp.zeros((K, n, 3))
         if self.growth == 'cr':                                        # D92: a closed-form step per visit toward a ceiling above the current size
             dt = jnp.maximum(B['cov'][..., COV.index('dt')] * 10.0, 0.0) * B['v']       # years; 0 on padding: the path holds
             kk = sp(self.grk(hh)); pp = jnp.exp(jnp.clip(self.grp(B['spc']), -1.0, 1.5))
@@ -334,6 +360,26 @@ class Generative(nnx.Module):
                     g2, x = part(xm_, d2, f, h); X = X + g1 + g2
                 Xs.append(X)
             XX = jnp.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
+        elif self.hier:                                                # D98 (nimiwae56): the population's rate plus the tree's capped effect; height follows the diameter
+            P = self.hier_pop(B); ue, ve, we = r[..., 0], r[..., 1], r[..., 2]; relu = jax.nn.relu
+            yr = B['cov'][..., COV.index('tyr')] * 20.0; tau = yr - yr[:, :1]; dt = jnp.maximum(B['cov'][..., COV.index('dt')], 0.0) * B['v'] * 10.0
+            X = sp(o[:, :, 0, 0]); Ds = [X]; ki = jnp.exp(P['sig'][None] * ve); ph = P['ph'][None]
+            if self.growth == 'hir':
+                rho = jnp.maximum(P['b'][None] * (1 + P['sf'][None] * ue), 0.0); lam = P['lam'][None]; Sa = jnp.zeros_like(X); Sm = jnp.zeros_like(X)
+                for t in range(1, T_MAX):
+                    d, t0 = dt[None, :, t], tau[None, :, t - 1]
+                    rate = lambda x_, Sa=Sa, Sm=Sm, t0=t0: jnp.exp(-lam * (t0 + x_)) * relu(rho * relu(1 + Sm * jnp.exp(-ph * x_)) + Sa * jnp.exp(-ph * x_))
+                    X = X + d * (rate(jnp.zeros_like(d)) + 4 * rate(d / 2) + rate(d)) / 6; Ds.append(X)
+                    Sa = Sa * jnp.exp(-ph * d) + ki * P['a'][None, :, t]; Sm = Sm * jnp.exp(-ph * d) + ki * P['mm1'][None, :, t]
+            else:
+                pop = lambda x_: sp(self.h_o(x_))[..., 0]; x = jnp.broadcast_to(P['x0'][None], (K, n, H_STATE)); S_ = jnp.zeros((K, n, H_STATE))
+                eff = (P['sf'] * pop(P['x0']))[None] * ue; h, f = P['h'][None], P['f'][None]
+                for t in range(1, T_MAX):
+                    d = dt[None, :, t]; tg = jnp.clip(h + S_ * jnp.exp(-ph * d / 2)[..., None], -1.0, 1.0)
+                    xs = lambda x_, x=x, tg=tg: tg + (x - tg) * jnp.exp(-f * x_[..., None]); rate = lambda x_, xs=xs: relu(pop(xs(x_)) + eff)
+                    X = X + d * (rate(jnp.zeros_like(d)) + 4 * rate(d / 2) + rate(d)) / 6; Ds.append(X)
+                    x = xs(d); S_ = S_ * jnp.exp(-ph * d)[..., None] + ki[..., None] * P['dl'][None, :, t]
+            D = jnp.stack(Ds, 2); H = jnp.exp(P['alpha'][None, :, None] + P['beta'][None, :, None] * jnp.log(jnp.maximum(D, 1e-3)) + (P['sh'][None] * we)[..., None])
         elif self.ceil:                                                # D97 (nimiwae56): steps toward the tree's one ceiling; only the rate side can change, where g > 0
             fam, dd_ = self.growth[:2], self.dist
             dt = (jnp.maximum(B['cov'][..., COV.index('dt')], 0.0) * B['v'])[None, :, :, None] * (1.0 if fam == 'cf' else 10.0)
@@ -416,9 +462,9 @@ class NIMIWAE70(nnx.Module):
 
     def __init__(self, vocab_sizes, age: bool = True, qfam: str = 'gauss', flow_cfg=None, height: str = 'gauss', ncov: int = NCOV, pool: bool = False, growth: str = 'flex', plot: bool = False, *, rngs: nnx.Rngs):
         self.age = age
-        self.dist, self.ceil = growth in DIST, growth in CEIL
-        self.eps_dim = DZ + (T_MAX if self.dist else 0) + (2 if self.ceil else 0)   # D96 / D97: the noise of the disturbance latent, then of the ceilings' tree effect, rides behind z's
-        self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, ncov, pool, plot, self.dist, self.ceil, rngs=rngs)
+        self.dist, self.ceil, self.hier = growth in DIST, growth in CEIL, growth in HIER; self.nlat = 2 if self.ceil else 3 if self.hier else 0   # tree effects that are latents
+        self.eps_dim = DZ + (T_MAX if self.dist else 0) + self.nlat   # D96 - D98: the noise of the disturbance latent, then of the tree effects, rides behind z's
+        self.encoder = Encoder(vocab_sizes, age, qfam, flow_cfg or {}, ncov, pool, plot, self.dist, self.nlat, rngs=rngs)
         self.generative = Generative(vocab_sizes, age, height, ncov, pool, growth, plot, rngs=rngs)
 
     # --- age (D70): one birth date per tree
@@ -443,8 +489,8 @@ class NIMIWAE70(nnx.Module):
             lpa = ((-0.5 * (a - gen.g_prior(B)[None]) ** 2 - C2) * iv).sum(-1); lqa = ((-0.5 * (a - mua) ** 2 / jnp.exp(lva) - 0.5 * lva - C2) * iv).sum(-1)
             lqa_d = enc.log_qa_detached(a, hs, z, B, iv); g = jnp.clip(a, 0.0, 1.0) * iv
         r, lpr, lqr, lqr_d = None, 0.0, 0.0, 0.0
-        if self.ceil:                                                  # D97 (nimiwae56.joint): the tree effect of the ceilings, r ~ q against N(0, 1); its noise is the last two columns
-            mur, lvr = enc.qr(hq); r = mur[None] + jnp.exp(0.5 * lvr)[None] * eps[..., -2:]
+        if self.nlat:                                                  # D97 / D98 (nimiwae56.joint): the tree effects, r ~ q against N(0, 1); their noise is the last columns
+            mur, lvr = enc.qr(hq); r = mur[None] + jnp.exp(0.5 * lvr)[None] * eps[..., -self.nlat:]
             lpr = (-0.5 * r ** 2 - C2).sum(-1); lqr = (-0.5 * (r - mur[None]) ** 2 / jnp.exp(lvr)[None] - 0.5 * lvr[None] - C2).sum(-1); lqr_d = enc.log_qr_detached(r, hq)
         D, H, lend, crm, ccl, dml, brl, cll = gen.decode(z, B, R, g, r)
         lDp, lHp = jnp.log(jnp.maximum(D, 1e-3)), jnp.log(jnp.maximum(H, 1.0))

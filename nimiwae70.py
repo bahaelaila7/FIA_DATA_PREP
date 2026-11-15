@@ -410,7 +410,7 @@ class AgeGrid:
         if model.dist:                                                                        # D96: the disturbance latent is drawn once too (its posterior does not read z0)
             mua, lva = model.qg(model._hs, s.rest, B); s.ga = (mua + torch.exp(0.5 * lva) * torch.randn_like(mua), mua, lva)
         s.ra = None
-        if model.ceil:                                                                        # D97: the tree effect of the ceilings is drawn once too
+        if model.lat:                                                                         # D97 / D98: the tree effects are drawn once too
             mur, lvr = model.qr(model._hq); s.ra = (mur[None] + torch.exp(0.5 * lvr)[None] * torch.randn(K, *mur.shape, device=mur.device), mur, lvr)
     def _lq0(s, x):
         return -0.5 * (x - s.mq[:, 0]) ** 2 / torch.exp(s.lq[:, 0]) - 0.5 * s.lq[:, 0] - s.c2
