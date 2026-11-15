@@ -23,7 +23,7 @@ def check(tm, B, K=4, seed=0, log=print):
     tm.eval(); m = W.from_torch(tm)
     torch.manual_seed(seed); noise = torch.randn(K, B['v'].shape[0], M.DZ)
     if tm.dist: noise = torch.cat([noise, torch.randn(K, B['v'].shape[0], M.T_MAX)], -1)   # D96: PyTorch's second draw is the disturbance latent's noise
-    if tm.ceil: noise = torch.cat([noise, torch.randn(K, B['v'].shape[0], 2)], -1)         # D97: then the ceilings' tree effect
+    if tm.lat: noise = torch.cat([noise, torch.randn(K, B['v'].shape[0], 3 if tm.hier else 2)], -1)   # D97 / D98: then the tree effects
     torch.manual_seed(seed); o = tm.joint(B, K, dreg=True)              # PyTorch's first random draw is exactly `noise`
     Bj = TR.to_device(B); eps = jnp.asarray(noise.numpy())
     R_ = TR.record_tables(tm)                                                                 # D91 / D93: the record tables (PyTorch reads M.CONTEXT)
@@ -94,7 +94,7 @@ def check_pred(tm, Bc, K=4, seed=0, log=print):
     tm.eval(); m = W.from_torch(tm); n = Bc['v'].shape[0]
     torch.manual_seed(seed); noise = torch.randn(K, n, M.DZ)
     if tm.dist: noise = torch.cat([noise, torch.randn(K, n, M.T_MAX)], -1)
-    if tm.ceil: noise = torch.cat([noise, torch.randn(K, n, 2)], -1)
+    if tm.lat: noise = torch.cat([noise, torch.randn(K, n, 3 if tm.hier else 2)], -1)
     torch.manual_seed(seed); o = tm.joint(Bc, K, dreg=True)
     w = torch.softmax(o['lw'], 0)[..., None]; lD = torch.log(o['D'].clamp(min=1e-3)); mu = (w * lD).sum(0)
     dev2 = (lD - mu[None]) ** 2; var = (w * dev2).sum(0) + (w ** 2).sum(0) * dev2.mean(0) + Bc['p_var'] + torch.exp(2 * tm.lsdisc.detach())
@@ -173,6 +173,11 @@ if __name__ == '__main__':
                 tm.c_net.bias[:2] = torch.tensor([0.4, -0.6])
                 if tm.dist: tm.g_net[-1].bias[0] = -0.3
             print(f'growth {g_} (one ceiling per tree):', end=' '); ok &= check(tm, Bc97)['pass']
+        Bh98, vh98, _ = A.build(b, frame=dict(d90=True, pool=True, nohand=True, hier=True)); A.apply_coupling(Bh98, cp); A.apply_corr_miss(Bh98, 0.05, 0.4); A.apply_tail(Bh98, dict(N=0.9, P=0.7))
+        for g_ in M.HIER:                                              # D98: a prior over trees, as a rate and as a cell
+            torch.manual_seed(0); tm = _perturb(A.make_model(vh98, age=True, q='flow', height='t', growth=g_))
+            with torch.no_grad(): tm.c_net.bias[:3] = torch.tensor([0.4, -0.6, 0.3]); tm.h_ev.weight.add_(0.3 * torch.randn_like(tm.h_ev.weight))   # tree effects off 0, responses to the recorded events
+            print(f'growth {g_} (a prior over trees; events on {float(((Bh98["evf"].sum(-1) > 0) * Bh98["v"]).sum() / Bh98["v"].sum()):.2f} of slots):', end=' '); ok &= check(tm, Bh98)['pass']
         vq_ = dict(vd); vq_['age_coupling'] = cp; vq_['miss_eps'] = 0.05; vq_['miss_rho'] = 0.4; vq_['age_tail'] = dict(N=0.9, P=0.7)
         Bq_ = A.practice_tensors(full, vq_, log=lambda *x: None); torch.manual_seed(0); tm = _perturb(A.make_model(vd, age=True, q='flow', height='t', growth='cfd'))
         with torch.no_grad(): tm.g_net[-1].bias[0] = -0.3
