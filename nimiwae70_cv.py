@@ -451,7 +451,9 @@ def rescore91(a):
     import pyarrow.parquet as pq
     rd = f'{d}/readings92_e{ep}.json'; dist = json.load(open(f'{d}/q.json')).get('growth') in ('crd', 'cfd')
     rows_done = os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(f'{d}/model_e{ep}.pt') and 'yrs_back' in pq.read_schema(out).names   # rows older than the checkpoint, or without the D92 columns, are redone
-    read_done = rows_done and os.path.exists(rd) and os.path.getmtime(rd) >= os.path.getmtime(out) and (not dist or 'handle' in json.load(open(rd)))   # the readings follow the rows; a D96 run needs its handle readings
+    def cur(p):                                                                               # readings taken with latents from the model's prior (D92 am. 13); a D96 run needs its handle readings
+        r = json.load(open(p)); return r.get('latents') == S.READ_LATENTS and (not dist or 'handle' in r)
+    read_done = rows_done and os.path.exists(rd) and os.path.getmtime(rd) >= os.path.getmtime(out) and cur(rd)   # the readings follow the rows
     if read_done: print('already done', out); return
     tr = pd.read_parquet(f'{a.data}/seq.parquet', filters=[('split', '==', 'train')]).merge(pd.read_parquet(f'{a.data}/ht_refs.parquet'), on=M.K_ + ['invyr'], how='left')
     held_k, _, _ = split_plots(sorted(tr.plot_key.unique()), a.fold); held = tr[tr.plot_key.isin(set(held_k))]; del tr
@@ -464,7 +466,7 @@ def rescore91(a):
             r = S.rows91(m, held, seed=seed); rows.append(r)
             print(f'[rescore91 {a.rescore91}] seed {seed}: ' + ', '.join(f'{b} {v:.4f}' for b, v in r.groupby('bench').loss.mean().items()), flush=True)
         rows = pd.concat(rows); rows.to_parquet(out + '.tmp'); os.replace(out + '.tmp', out)
-    R = dict(size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held))   # D92 readings (the first: the registered diagnostic)
+    R = dict(latents=S.READ_LATENTS, size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held))   # D92 readings (the first: the registered diagnostic)
     if m.dist: R['handle'] = S.readings96(m, held, n_trees=a.handle_trees)                  # D96: the handle bar's quantity and the trigger's readings
     json.dump(R, open(rd + '.tmp', 'w'), indent=1, default=float); os.replace(rd + '.tmp', rd); print(json.dumps(R, indent=1, default=float))
 
@@ -492,8 +494,14 @@ def rescore93(a):
     # the held-out bound at one K for every run (the training curve's bound uses the run's own K, so runs trained at different K cannot be compared on it)
     hs = held[held.split == 'train']; kb = hs[M.K_].drop_duplicates().sample(min(20000, hs[M.K_].drop_duplicates().shape[0]), random_state=0)
     Bb, _, _ = m.build(hs.merge(kb, on=M.K_), m.vocab); torch.manual_seed(0); lb, eb = bound(m, Bb, 100, a.device)
-    R = dict(design=R, bound_k100=dict(trees=int(Bb['v'].shape[0]), bound=lb, median_effective_draws=eb), size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held))
+    R = dict(design=R, bound_k100=dict(trees=int(Bb['v'].shape[0]), bound=lb, median_effective_draws=eb), size_by_distance=S.size_by_distance(rows[rows.bench == 'size']), growth=S.growth_readings(m, held), latents=S.READ_LATENTS)
     json.dump(R, open(f'{d}/ruler93_e{ep}.json', 'w'), indent=1, default=float); print(json.dumps(R['design'], indent=1, default=float))
+
+def _growth(rd):
+    """the growth readings of a rescoring file, if they were taken with latents from the model's prior; readings from before D92 am. 13 used
+    z ~ N(0, 1), latents the model does not use, and are withdrawn (a rerun of the POST step redoes them, the rows are kept)"""
+    if not os.path.exists(rd): return None
+    r = json.load(open(rd)); return r.get('growth') if r.get('latents') == S.READ_LATENTS else dict(withdrawn='taken with z ~ N(0, 1), not the model\'s prior (D92 am. 13): rerun the POST step to redo the readings')
 
 def compare95(a):
     """D95 bars (registered): the constrained forms OUT/d95_{crp,cfp,cre,cfe} against the base and control --ref95 (d92_cft) at epoch 60, paired plot
@@ -519,7 +527,7 @@ def compare95(a):
         xs = x[x.bench == 'size'].merge(pd.read_parquet(f'{a.out}/{arm}/f0_age1/rows91_e{ep}.parquet', columns=K + ['plot_key', 'yrs_back', 'yrs_next']).drop_duplicates(K + ['plot_key']), on=K + ['plot_key'])
         rd = f'{a.out}/{arm}/f0_age1/readings92_e{ep}.json'
         R['arms'][arm] = dict(no_harm=not harmed, passes=not harmed, harmed_bars=harmed, gains=gains, measures=m_, size_by_distance=S.size_by_distance(xs.rename(columns={'la': 'base', 'lb': 'arm'}), cols=('base', 'arm')),
-                              growth=json.load(open(rd))['growth'] if os.path.exists(rd) else None, instances_both=int(len(x)), instances_base=int(len(ref)))
+                              growth=_growth(rd), instances_both=int(len(x)), instances_base=int(len(ref)))
     ok = [k for k in ORDER if k in R['arms'] and R['arms'][k]['no_harm']]; R['winner'] = ok[0] if ok else refn; R['challenges'] = {}
     for arm in ok[1:]:
         x = pair(rows(R['winner']), rows(arm), K + ['plot_key']); c_ = {b: _boot91(x[x.bench == b], rng) for b in ('E1', 'size')}
@@ -556,11 +564,11 @@ def compare96(a):
         for o in ('d92_cft', 'd92_cr', 'd95_crp', 'd95_cfp', 'd95_cre', 'd95_cfe'):                # reported: the same paired differences against the other forms
             if o != ctl and have(o): y = pair(rows(o), rows(arm), K + ['plot_key']); against[o] = {b: _boot91(y[y.bench == b], rng) for b in ('E1', 'E2', 'E3', 'size')}
         xs = x[x.bench == 'size'].merge(pd.read_parquet(f'{a.out}/{arm}/f0_age1/rows91_e{ep}.parquet', columns=K + ['plot_key', 'yrs_back', 'yrs_next']).drop_duplicates(K + ['plot_key']), on=K + ['plot_key'])
-        rd = json.load(open(f'{a.out}/{arm}/f0_age1/readings92_e{ep}.json')); hd = rd.get('handle'); assert hd is not None, f'{arm}: its rescoring carries no handle readings (rescore it with this code)'
+        rdp = f'{a.out}/{arm}/f0_age1/readings92_e{ep}.json'; rd = json.load(open(rdp)); hd = rd.get('handle'); assert hd is not None, f'{arm}: its rescoring carries no handle readings (rescore it with this code)'
         hok = bool(hd['handle_ok']); nh = not harmed
         R['arms'][arm] = dict(control=ctl, no_harm=nh, harmed_bars=harmed, handle_ok=hok, quiet_on_share=hd['quiet_on_share'], passes=nh and hok,
                               status='pass' if nh and hok else 'handle holds, accuracy bars not met' if hok else 'handle bar not met', measures=m_, against=against,
-                              size_by_distance=S.size_by_distance(xs.rename(columns={'la': 'control', 'lb': 'arm'}), cols=('control', 'arm')), growth=rd.get('growth'), handle=hd,
+                              size_by_distance=S.size_by_distance(xs.rename(columns={'la': 'control', 'lb': 'arm'}), cols=('control', 'arm')), growth=_growth(rdp), handle=hd,
                               instances_both=int(len(x)), instances_control=int(len(ref)))
     ok = [k for k, v in R['arms'].items() if v['passes']]; R['winner'] = ok[0] if len(ok) == 1 else None
     if len(ok) == 2:
@@ -681,7 +689,7 @@ def compare92(a):
         gains = {b: bool(m_[b]['diff_p95'] < 0) for b in ('E1', 'size')}
         xs = x[x.bench == 'size'].merge(pd.read_parquet(f'{a.out}/{arm}/f0_age1/rows91_e{ep}.parquet', columns=K + ['plot_key', 'yrs_back', 'yrs_next']).drop_duplicates(K + ['plot_key']), on=K + ['plot_key'])
         rd = f'{a.out}/{arm}/f0_age1/readings92_e{ep}.json'
-        R['arms'][arm] = dict(size_by_distance=S.size_by_distance(xs.rename(columns={'la': 'reference', 'lb': 'arm'}), cols=('reference', 'arm')), growth=json.load(open(rd))['growth'] if os.path.exists(rd) else None,
+        R['arms'][arm] = dict(size_by_distance=S.size_by_distance(xs.rename(columns={'la': 'reference', 'lb': 'arm'}), cols=('reference', 'arm')), growth=_growth(rd),
                               measures=m_, no_harm=noharm, gains=gains, passes=bool(noharm and any(gains.values())), instances_both=int(len(x)), instances_reference=int(len(ref)))
     # am. 3: walk the order; the first passing arm is the incumbent; a later passing arm replaces it only if it beats it (5th percentile of the gain above 0 on E1 or size)
     ok = [k for k in ORDER if k in R['arms'] and R['arms'][k]['passes']]; R['adopt'] = ok[0] if ok else None; R['challenges'] = {}
