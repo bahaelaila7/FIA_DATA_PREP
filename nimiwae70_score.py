@@ -131,7 +131,7 @@ def size_by_distance(x, cols=('loss',)):
 
 @torch.no_grad()
 def readings95(m, val, n_trees=20000, K=4, seed=0):
-    """D95 readings of crp / cfp / cre / cfe on a sample of trees, latents from the prior. The share of intervals with a recorded event; for the
+    """D95 readings of crp / cfp / cre / cfe on a sample of trees, latents from the model's prior p(z | statics) (prior_z). The share of intervals with a recorded event; for the
     event forms, at flagged intervals: the split's quantiles, how far the regime moves there (cre: |change of the log rate|; cfe: the mean
     |change of the target|) and, where the data date a disturbance or a treatment in that interval (never an input), the split against the
     recorded year's position. crp / cre: the regime's rate and ceiling excess at the first slot."""
@@ -146,7 +146,7 @@ def readings95(m, val, n_trees=20000, K=4, seed=0):
     hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0])); S_, C_, P_, T_, G_ = [], [], [], [], []
     try:
         for i in range(0, n, 512):
-            sl = slice(i, i + 512); s = {k: v.to(dev) for k, v in M.sub(B, sl).items()}; z = torch.randn(K, s['v'].shape[0], M.DZ, device=dev); m.decode(z, s); hh = cap['hh']
+            sl = slice(i, i + 512); s = {k: v.to(dev) for k, v in M.sub(B, sl).items()}; z = prior_z(m, s, K); m.decode(z, s); hh = cap['hh']
             if m.growth in ('cfp', 'cfe', 'cfd'):                                                       # the first regime: relaxation per decade, the DIA rate at the initial state and at the target
                 x0, h0 = torch.tanh(m.ct_x(hh[:, :, 0])), torch.tanh(m.ct_h(hh[:, :, 0])); r_ = lambda x_: F.softplus(m.ct_o(x_))[..., 0]
                 G_.append(torch.stack([F.softplus(m.ct_f(hh[:, :, 0])).mean(-1), r_(x0), r_(h0)], -1).reshape(-1, 3).cpu())
@@ -173,6 +173,14 @@ def readings95(m, val, n_trees=20000, K=4, seed=0):
         if P_ and len(torch.cat(P_)) > 1:
             p2 = torch.cat(P_).numpy(); out['split_vs_recorded_year'] = dict(n=int(len(p2)), mean_abs_diff=float(np.abs(p2[:, 0] - p2[:, 1]).mean()), corr=float(np.corrcoef(p2[:, 0], p2[:, 1])[0, 1]) if p2[:, 0].std() > 0 and p2[:, 1].std() > 0 else None)
     return out
+
+READ_LATENTS = 'p(z | statics)'      # what the growth readings draw their latents from; readings92 files carry it, and files without it are redone
+
+def prior_z(m, s, K):
+    """K draws of z from the model's own prior p(z | statics) for the trees of batch s -> [K, n, DZ]. NOT N(0, 1): the learned prior has its own
+    means and scales (on a trained D90 model one dimension has mean 7 and sd 4, others means of 2 to 4 with sd 0.6), so standard normal draws
+    are latents the model never uses. The D92 and D95 readings were first taken with those (D92 am. 13)."""
+    mp, lp = m.p_z(s); return mp[None] + torch.exp(0.5 * lp)[None] * torch.randn(K, *mp.shape, device=mp.device)
 
 ABRUPT96 = [0, 2, 3, 4, 6]        # columns of the damage tensor (M.DMG_GROUPS order): insect, fire, animal, abiotic, human
 HANDLE_BAR = 0.05                 # D96: at most this posterior share of g > 0 on intervals with no recorded event (three times the background)
@@ -248,7 +256,7 @@ def readings96(m, val, n_trees=20000, K=100, seed=0, bs=256):
 
 @torch.no_grad()
 def growth_readings(m, val, n_trees=20000, K=4, seed=0):
-    """D92 readings of a cr / cfc model on a sample of trees, latents from the prior (z ~ N(0, 1); z0 is not read by the decoder).
+    """D92 readings of a cr / cfc model on a sample of trees, latents from the model's prior p(z | statics) (prior_z; z0 is not read by the decoder).
     cr: the fitted shapes p by species; per step with a real interval, the share of the gap to the ceiling that the step closes
         (its quantiles, and the share of steps closing more than 95 %: the tree sits at its ceiling and the law does not bind).
     cfc: one step over the interval against two half steps from the same state and input (relative difference of the DIA increment).
@@ -262,7 +270,7 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0], o=o)); acc, tree = [], []
     try:
         for i in range(0, B['v'].shape[0], 512):
-            s = {k: v.to(dev) for k, v in M.sub(B, slice(i, i + 512)).items()}; z = torch.randn(K, s['v'].shape[0], M.DZ, device=dev)
+            s = {k: v.to(dev) for k, v in M.sub(B, slice(i, i + 512)).items()}; z = prior_z(m, s, K)
             D = m.decode(z, s)[0]; hh, o = cap['hh'], cap['o']; v = s['v'][None].expand(K, -1, -1) > 0
             dt = s['cov'][..., M.COV.index('dt')].clamp(min=0.0)[None].expand(K, -1, -1)                    # decades
             if m.growth == 'cft':                                                            # am. 8: one step against two half steps of the DIA increment; rate and relaxation
