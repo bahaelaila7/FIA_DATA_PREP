@@ -593,6 +593,7 @@ for gd, gp in (('crd', 'crp'), ('cfd', 'cfp')):
 check('D96 joint: the prior is the background where nothing is recorded and never below it; with no draw above 0 the path is the single-regime one; no latent at the first slot or on padding; E_q[p(a) / q(a)] = 1 (the log mean weight does not depend on the posterior)', ok96j, '; '.join(msg96j))
 # D97: one ceiling per tree for life. The path never passes it, with or without disturbance; the ceiling reads nothing of the tree's own
 # records; with g = 0 the form with the trigger is the one without; the decoder's state moves the path only at the first slot or where g > 0
+B96['cref'] = torch.log(torch.tensor([30.0, 100.0])).expand(nT[0], 2).clone()                # am. 5: the species' reference sizes (here 30 in and 100 ft for every tree)
 r97 = 0.6 * torch.randn(K96, nT[0], 2); ok97, msg97 = True, []
 def moved97(mm, slot, g_):
     with torch.no_grad():
@@ -636,13 +637,31 @@ with torch.no_grad():
     for p_ in mf_.parameters(): p_.add_(0.05 * torch.randn_like(p_))
     ms_.cs_g.zero_(); ms_.cs_e.weight.zero_(); mc_.load_state_dict({k__: v__ for k__, v__ in ms_.state_dict().items() if k__ in mc_.state_dict()}, strict=False); mc_.grp.weight.zero_()
     idn = float((ms_.decode(z27, B96, r=r97)[0] - mc_.decode(z27, B96, r=r97)[0]).abs().max())
-    mp_.load_state_dict({k__: v__ for k__, v__ in mf_.state_dict().items() if k__ in mp_.state_dict()}, strict=False); mf_.c_m.weight.zero_(); mf_.c_m.bias.fill_(6.9)
-    Df_, Dp_ = mf_.decode(z27, B96)[0], mp_.decode(z27, B95)[0]; far = float(((Df_ - Dp_).abs() / Dp_.clamp(min=0.1)).max())
+    mp_.load_state_dict({k__: v__ for k__, v__ in mf_.state_dict().items() if k__ in mp_.state_dict()}, strict=False); Bfar = dict(B96); Bfar['cref'] = torch.full((nT[0], 2), math.log(1000.0))
+    Df_, Dp_ = mf_.decode(z27, Bfar)[0], mp_.decode(z27, B95)[0]; far = float(((Df_ - Dp_).abs() / Dp_.clamp(min=0.1)).max())
     X_ = torch.tensor([[2.0, 30.0], [11.0, 70.0]]); A_ = torch.tensor([[30.0, 90.0], [14.0, 75.0]]); k_ = torch.tensor([[0.02, 0.03], [0.05, 0.01]]); d_ = torch.tensor([[7.0], [5.5]])
     sp_ = tuple(0.5 * torch.randn(2, 2, n_) for n_ in (M.NSB, M.NSB, M.NSB - 1)); sp_ = (sp_[0], sp_[1], sp_[2] + 0.5)
     one, two = M.cs_step(X_, A_, k_, sp_, d_), M.cs_step(M.cs_step(X_, A_, k_, sp_, d_ / 2), A_, k_, sp_, d_ / 2)
     sat_ = lambda X__, R__: X__ + (A_ - X__) * (-torch.expm1(-R__ / A_)); R_ = torch.tensor([[1.5, 9.0], [2.0, 4.0]])
     comp = float((one - two).abs().max()) < 1e-4 and bool((one > X_).all() and (one < A_).all()) and float((sat_(sat_(X_, R_ / 2), R_ / 2) - sat_(X_, R_)).abs().max()) < 1e-4 and float((M.cs_step(X_, A_, k_, sp_, torch.zeros(2, 1)) - X_).abs().max()) < 1e-4
+# am. 5: the ceiling is anchored. Whatever the weights, its mean stays within [CEIL_LO, CEIL_HI] times the reference and the spread within CEIL_S;
+# it starts at the reference; the reference is the species' own quantile with enough records, else its group's, else the one over all
+with torch.no_grad():
+    torch.manual_seed(1); mb_ = A.make_model(v24, growth='crk'); pm0_, ps0_ = mb_.ceil_prior(B96)
+    for p_ in mb_.parameters(): p_.add_(3.0 * torch.randn_like(p_))
+    pm_, ps_ = mb_.ceil_prior(B96); rt_ = torch.exp(pm_ - B96['cref'])
+    bnd = float(rt_.min()) >= M.CEIL_LO - 1e-5 and float(rt_.max()) <= M.CEIL_HI + 1e-5 and float(ps_.max()) <= M.CEIL_S + 1e-6 and float(ps_.min()) >= 0 and float((torch.exp(pm0_ - B96['cref']) - 1).abs().max()) < 0.05 and float((ps0_ - M.CEIL_S / 2).abs().max()) < 1e-6
+    B2x = dict(B96); B2x['cref'] = B96['cref'] + math.log(2.0); twice = float((mb_.ceil_A(B2x, r97) / mb_.ceil_A(B96, r97) - 2.0).abs().max()) < 1e-4
+rng97 = np.random.default_rng(0); nA, nB, nC, nD = 400, 60, 180, 30                              # species 1 (group 10): enough records; 2 (group 10): too few, its group has enough; 3, 4 (group 20): group too small
+spc_ = np.r_[np.full(nA, 1.0), np.full(nB, 2.0), np.full(nC, 3.0), np.full(nD, 4.0)]; grp_ = np.r_[np.full(nA + nB, 10.0), np.full(nC + nD, 20.0)]
+dia_ = np.r_[rng97.uniform(1, 20, nA), rng97.uniform(1, 40, nB), rng97.uniform(1, 10, nC), rng97.uniform(1, 12, nD)]; ht_ = dia_ * 4; mD_ = np.ones(len(dia_), bool); mH_ = np.arange(len(dia_)) % 3 == 0     # heights on every third record: species 1 has 134, group 10 has 154, all 224
+ref_ = M.ceil_reference(spc_, grp_, dia_, ht_, mD_, mH_); lk_ = np.exp(M.ceil_lookup(ref_, np.array([1.0, 2.0, 3.0, 4.0, np.nan]), np.array([10.0, 10.0, 20.0, 20.0, np.nan])))
+qd = lambda m_: float(np.quantile(dia_[m_], M.CEIL_Q)); allq = float(np.quantile(dia_, M.CEIL_Q))
+refok = (sorted(ref_['sp']) == ['1'] and ref_['sp']['1'][1] is None and sorted(ref_['grp']) == ['10', '20'] and ref_['grp']['10'][1] is None and ref_['grp']['20'][1] is None       # no species or group has 200 heights
+         and abs(lk_[0, 0] - qd(spc_ == 1)) < 1e-9 and abs(lk_[1, 0] - qd(grp_ == 10)) < 1e-9 and abs(lk_[2, 0] - qd(grp_ == 20)) < 1e-9 and abs(lk_[3, 0] - qd(grp_ == 20)) < 1e-9 and abs(lk_[4, 0] - allq) < 1e-9
+         and abs(lk_[0, 1] - float(np.quantile(ht_[mH_], M.CEIL_Q))) < 1e-9 and abs(lk_[2, 1] - float(np.quantile(ht_[mH_], M.CEIL_Q))) < 1e-9)
+check('D97 am. 5: the ceiling\'s mean stays within 0.75 to 2 times the reference and the spread within 0.3 whatever the weights; it starts at the reference; a doubled reference doubles the ceiling; the reference is the species\' own quantile with 200 records, else its group\'s, else the one over all',
+      bnd and twice and refok, f'bounds {bnd} (ratio {float(rt_.min()):.3f} to {float(rt_.max()):.3f}, spread up to {float(ps_.max()):.3f}); doubling {twice}; reference rule {refok}')
 check('D97 forms: the species curve at the identity is Chapman-Richards with shape 1; the cell under a far ceiling is cfp; two half intervals give one interval (species curve, saturating cell); no time, no growth',
       idn < 1e-4 and far < 5e-3 and comp, f'identity curve {idn:.1e}; far ceiling {far:.1e} relative; composition {comp}')
 sq96 = sq95.copy(); ef96 = np.stack(M.evf_features(sq96), 1)
@@ -650,7 +669,7 @@ check('D96 event features: 0 at a first slot and where only code 60 is recorded;
       ef96.shape == (6, M.NEVF) and float(ef96[0].max()) == 0.0 and float(ef96[1].max()) == 0.0 and ef96[2, 0] == 0.4 and float(ef96[2].sum()) == 0.4
       and abs(ef96[3, len(M.TRT) + len(M.DST) - 1 + 5 + 4] - 1 / 3) < 1e-9 and abs(ef96[5, len(M.TRT) + len(M.DST) - 1 + 0] - 0.25) < 1e-9 and float(ef96[4].max()) == 0.0 and ef96.min() >= 0 and ef96.max() <= 1, str(ef96[[2, 3, 5]].round(3).tolist()))
 B27['evt'] = torch.zeros_like(B27['v']); B27['evt'][:, 2] = 1.0
-B27['evf'] = torch.zeros(*B27['v'].shape, M.NEVF)
+B27['evf'] = torch.zeros(*B27['v'].shape, M.NEVF); B27['cref'] = torch.log(torch.tensor([30.0, 100.0])).expand(B27['v'].shape[0], 2).clone()
 for g_ in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cfp', 'cre', 'cfe', 'crd', 'cfd') + M.CEIL:
     torch.manual_seed(1); mg = A.make_model(v24, growth=g_)
     with torch.no_grad():
@@ -764,8 +783,10 @@ if len(sys.argv) > 1 and 'd90_cut' in sq0:
     Bd96, vd96, sd96 = A.build(f93, frame=dict(d90=True, pool=True, nohand=True, trig=True)); ef = Bd96['evf'].numpy()[sd96._tid.to_numpy(), sd96._pos.to_numpy()]; fs96 = sd96.groupby(M.K_, sort=False).cumcount().to_numpy() == 0
     md96 = A.make_model(vd96, growth='cfd'); torch.manual_seed(2)
     with torch.no_grad(), A.AgeGrid(md96, M.sub(Bd96, slice(0, 64)), K=4, G=5) as ag96: ga_, gb_ = ag96.joint(0), ag96.joint(4); grid96 = bool(torch.equal(ga_['g'], gb_['g']) and torch.equal(ga_['D'], gb_['D']) and torch.isfinite(ag96.log_weights()).all())
-    md97 = A.make_model(vd96, growth='csk'); torch.manual_seed(2)                                 # D97: the ceilings' tree effect is drawn once for the grid as well
-    with torch.no_grad(), A.AgeGrid(md97, M.sub(Bd96, slice(0, 64)), K=4, G=5) as ag97: ga_, gb_ = ag97.joint(0), ag97.joint(4); grid96 &= bool(torch.equal(ga_['r'], gb_['r']) and torch.equal(ga_['g'], gb_['g']) and torch.equal(ga_['D'], gb_['D']) and torch.isfinite(ag97.log_weights()).all())
+    Bc97, vc97, sc97 = A.build(f93, frame=dict(d90=True, pool=True, nohand=True, trig=True, ceil=True)); rf97 = vc97['ceil_ref']; cr97 = np.exp(Bc97['cref'].numpy())
+    grid96 &= all(torch.equal(Bc97[k_], Bd96[k_]) for k_ in Bd96) and set(Bc97) - set(Bd96) == {'cref'} and 5 < rf97['all'][0] < 60 and 40 < rf97['all'][1] < 200 and 3 < cr97[:, 0].min() and cr97[:, 0].max() < 80 and 20 < cr97[:, 1].min() and cr97[:, 1].max() < 250   # am. 5: only the references are added; they are sizes a tree can have
+    md97 = A.make_model(vc97, growth='csk'); torch.manual_seed(2)                                 # D97: the ceilings' tree effect is drawn once for the grid as well
+    with torch.no_grad(), A.AgeGrid(md97, M.sub(Bc97, slice(0, 64)), K=4, G=5) as ag97: ga_, gb_ = ag97.joint(0), ag97.joint(4); grid96 &= bool(torch.equal(ga_['r'], gb_['r']) and torch.equal(ga_['g'], gb_['g']) and torch.equal(ga_['D'], gb_['D']) and torch.isfinite(ag97.log_weights()).all())
     check('D96 on the real frame: the event features lie in [0, 1], are 0 at every first slot, are present on 0.4 to 0.9 of intervals (0.61 over all training rows); nothing else in the tensors changes; the age grid keeps one draw set of the latent',
           ef.min() >= 0 and ef.max() <= 1 and float(ef[fs96].max()) == 0.0 and 0.4 < float((ef[~fs96].sum(1) > 0).mean()) < 0.9 and all(torch.equal(Bd96[k_], B93b[k_]) for k_ in B93b) and set(Bd96) - set(B93b) == {'evf'} and grid96,
           f'{float((ef[~fs96].sum(1) > 0).mean()):.3f} of intervals with a recorded event')

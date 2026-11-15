@@ -38,7 +38,7 @@ def run(a):
     if arch: qc['arch'] = arch                                                                # D82: recorded only off the default, so older run folders still match
     if a.d85: qc['d85'] = True                                                                 # D85: the same rule
     if a.censor != 'known': qc['censor'] = a.censor                                            # D89: recorded only off the default
-    frame = {k: True for k, v in (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr), ('plotpool', a.plotpool), ('evt', a.evt), ('trig', a.trig)) if v}   # D90 / D91: frame rules, recorded only when on
+    frame = {k: True for k, v in (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr), ('plotpool', a.plotpool), ('evt', a.evt), ('trig', a.trig), ('ceil', a.growth in M.CEIL)) if v}   # ceil (D97 am. 5): on with the forms that have a ceiling   # D90 / D91: frame rules, recorded only when on
     if frame: qc['frame'] = frame
     assert a.growth not in ('cre', 'cfe') or a.evt, '--growth cre / cfe needs --evt 1 (the event flag): without it no regime would ever change'
     assert not a.evt or a.growth in ('cre', 'cfe'), '--evt 1 is read only by --growth cre / cfe'   # D95: no unused rule in a run\'s record

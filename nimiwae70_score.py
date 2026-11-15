@@ -265,23 +265,27 @@ def readings97(m, val, n_trees=20000, K=100, seed=0, bs=256, top=12):
     within 0.1 % of the ceiling or above it. by_species: for the most frequent species, the prior and posterior median ceilings against the
     99th percentile of the recorded sizes of that species among the sampled trees."""
     assert m.ceil; torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
-    B, _, sq = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; n = B['v'].shape[0]; acc = {k: [] for k in ('pm', 'ps', 'rm', 'rs', 'la', 'atc', 'nv')}
+    B, _, sq = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; n = B['v'].shape[0]; acc = {k: [] for k in ('pm', 'ps', 'rm', 'rs', 'la', 'atc', 'nv', 'cref')}
     for i in range(0, n, bs):
         b = {k: v.to(dev) for k, v in M.sub(B, slice(i, i + bs)).items()}; o = m.joint(b, K); w = torch.softmax(o['lw'], 0)[..., None]; r = o['r']
         pm, ps = m.ceil_prior(b); rm = (w * r).sum(0); Ac = m.ceil_A(b, r); v = b['v'][None]
         atc = ((w * ((o['D'] >= Ac[..., :1] * (1 - 1e-3)).float() * v)).sum(0)).sum(1)                           # slots at the DIA ceiling, per tree
-        for k_, v_ in (('pm', pm), ('ps', ps), ('rm', rm), ('rs', (w * (r - rm[None]) ** 2).sum(0).sqrt()), ('la', (w * torch.log(Ac)).sum(0)), ('atc', atc), ('nv', b['v'].sum(1))): acc[k_].append(v_.cpu())
+        for k_, v_ in (('pm', pm), ('ps', ps), ('rm', rm), ('rs', (w * (r - rm[None]) ** 2).sum(0).sqrt()), ('la', (w * torch.log(Ac)).sum(0)), ('atc', atc), ('nv', b['v'].sum(1)), ('cref', b['cref'])): acc[k_].append(v_.cpu())
     C = {k: torch.cat(v).numpy() for k, v in acc.items()}; qq = lambda x: {f'q{p}': float(np.quantile(x, p / 100)) for p in (10, 50, 90)}; dims = ('dia_in', 'ht_ft')
     out = dict(growth=m.growth, trees=int(n), draws=K,
                prior=dict(ceiling={d: qq(np.exp(C['pm'][:, j])) for j, d in enumerate(dims)}, spread_log={d: qq(C['ps'][:, j]) for j, d in enumerate(dims)}),
                tree_effect={d: dict(posterior_sd_mean=float(C['rs'][:, j].mean()), sd_of_posterior_means=float(C['rm'][:, j].std()), mean=float(C['rm'][:, j].mean())) for j, d in enumerate(dims)},
                posterior_ceiling={d: qq(np.exp(C['la'][:, j])) for j, d in enumerate(dims)}, at_ceiling_share=float(C['atc'].sum() / C['nv'].sum()))
+    adj = np.exp(C['pm'] - C['cref'])                                                           # am. 5: the ceiling's mean over the species' reference size, bounded to [CEIL_LO, CEIL_HI]
+    out['anchor'] = dict(bounds=dict(adjustment=[M.CEIL_LO, M.CEIL_HI], spread=M.CEIL_S), reference={d: qq(np.exp(C['cref'][:, j])) for j, d in enumerate(dims)},
+                         adjustment={d: dict(**qq(adj[:, j]), at_lower_bound=float((adj[:, j] <= M.CEIL_LO * 1.02).mean()), at_upper_bound=float((adj[:, j] >= M.CEIL_HI / 1.02).mean())) for j, d in enumerate(dims)},
+                         spread_at_bound={d: float((C['ps'][:, j] >= M.CEIL_S - 0.01).mean()) for j, d in enumerate(dims)})
     first = sq.drop_duplicates('_tid').sort_values('_tid'); sp = first.spcd.to_numpy(); rec = sq[sq.slot_kind == 'real'] if 'slot_kind' in sq else sq
     p99 = rec.groupby('spcd').agg(dia=('dia', lambda x: x.quantile(0.99)), ht=('ht', lambda x: x.quantile(0.99)))
     rows = []
     for code, cnt in pd.Series(sp).value_counts().head(top).items():
         k = sp == code
-        rows.append(dict(spcd=int(code), trees=int(cnt), prior_ceiling=[float(np.median(np.exp(C['pm'][k, j]))) for j in (0, 1)], posterior_ceiling=[float(np.median(np.exp(C['la'][k, j]))) for j in (0, 1)],
+        rows.append(dict(spcd=int(code), trees=int(cnt), reference=[float(np.exp(C['cref'][k, j][0])) for j in (0, 1)], prior_ceiling=[float(np.median(np.exp(C['pm'][k, j]))) for j in (0, 1)], posterior_ceiling=[float(np.median(np.exp(C['la'][k, j]))) for j in (0, 1)],
                          spread_log=[float(np.median(C['ps'][k, j])) for j in (0, 1)], recorded_p99=[float(p99.dia.get(code, np.nan)), float(p99.ht.get(code, np.nan))]))
     out['by_species'] = rows
     return out

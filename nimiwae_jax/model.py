@@ -12,7 +12,7 @@ import jax, jax.numpy as jnp
 from flax import nnx
 
 import nimiwae56 as M, nimiwae70 as A
-from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F, COV, CFC_M, NEVF, G_M0, CEIL, DIST, NSB
+from nimiwae56 import T_MAX, DZ, D_MODEL, KAPPA, NEG, RHO_MAX, EV, MODE, DMG_GROUPS, NCOV, NSUMM, NDQ, NQ, NB_F, COV, CFC_M, NEVF, G_M0, CEIL, DIST, NSB, CEIL_LO, CEIL_HI, CEIL_S
 from .flow import CondFlow, rq_spline, D_ID
 
 C2 = 0.5 * math.log(2 * math.pi)
@@ -248,7 +248,8 @@ class Generative(nnx.Module):
         """D97 (nimiwae56.ceil_prior / ceil_A): the ceilings [K, n, 2] at tree effects r, from the prior token and the stand's mean crown cover"""
         can = jnp.nan_to_num(B['cov'][..., COV.index('can')]); mc = B['cov'][..., COV.index('mcan')] * B['v']; nc = mc.sum(1)
         c = jnp.concatenate([self.st(B), ((can * mc).sum(1) / jnp.maximum(nc, 1.0))[:, None], (nc > 0).astype(jnp.float32)[:, None]], -1)
-        return jnp.exp(jnp.clip(self.c_m(c)[None] + (jax.nn.softplus(self.c_s(c)) + 1e-3)[None] * r, -2.0, 7.0))
+        lo, hi = math.log(CEIL_LO), math.log(CEIL_HI)                  # am. 5: anchored at the species' reference size; the adjustment and the spread bounded
+        return jnp.exp((B['cref'] + lo + (hi - lo) * jax.nn.sigmoid(self.c_m(c)))[None] + (CEIL_S * jax.nn.sigmoid(self.c_s(c)))[None] * r)
 
     def g_prior(self, B):
         """D96: the prior mean of a [n, T]: the fixed background plus non-negative per-tree weights on the interval's recorded event features"""
