@@ -62,7 +62,13 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   POST=d96       no training: the controls (d92_cr for crd, d92_cft for cfd; D96_CR / D96_BASE override) and the arms rescored (the arms with
 #                  the handle readings), then out/d96_compare.json: no harm against the control and the handle bar; `winner` is the form D94
 #                  goes on with (none if no arm meets both: then `undecided` lists the arms that are the user's call).
-#   PROBE=d94      DECISIONS D94 on fold 0, JAX: D96's winner, else D95's (else what D92 adopted, else d91_pool; D94_BASE=<run folder> overrides) trained again with three
+#   PROBE=d97      DECISIONS D97 on fold 0, JAX, 60 epochs: one ceiling per tree for life, on the rules of d92_cft (D97_BASE overrides): a learned
+#                  curve per species (csk), Chapman-Richards (crk) and the cell with a ceiling (cfk), each with the disturbance trigger; then the
+#                  same three without it (csa, cra, cfa). D97_ARMS picks (e.g. D97_ARMS="csk crk cfk").
+#   POST=d97       no training: the controls (d92_cr for cs* / cr*, d92_cft for cf*; D97_CR / D97_BASE override) and the arms rescored (with the
+#                  ceiling and handle readings), then out/d97_compare.json: `winner` is the form D94 goes on with (D96's if that is better,
+#                  none if no arm meets its bars; `undecided` lists the arms that are the user's call).
+#   PROBE=d94      DECISIONS D94 on fold 0, JAX: D97's winner, else D96's, else D95's (else what D92 adopted, else d91_pool; D94_BASE=<run folder> overrides) trained again with three
 #                  times the draws, two ways: k96 (K = 96, 60 epochs) and e180 (K = 32, 180 epochs, checkpoints 60 / 120 / 180). D94_ARMS picks.
 #   POST=d94       no training: the base run and both arms on the D93 ruler, then out/d94_compare.json (which setting D93 uses) and
 #                  out/d94_noise.json (e180 at epoch 60 against the base: the same setup trained twice).
@@ -100,7 +106,7 @@ set -uo pipefail
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-jax}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
 CK=${CKPTS:-12,24,36,48,60}                                                        # scored checkpoints of new probes (D91 on); earlier probes keep their own lists
-case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91|d92|d93|d94|d95|d96) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
+case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91|d92|d93|d94|d95|d96|d97) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
 [ -n "$POST$LAYER$XCHECK$DUMP$TEST$G1R$GRR${RULER:-}" ] && BK=torch                          # no training in these modes: scoring is PyTorch, JAX is not needed
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
@@ -184,7 +190,8 @@ if [ -n "${RULER:-}" ]; then                                             # D93: 
 fi
 adopted92() { python -I -c "
 import json, os
-w = json.load(open('out/d96_compare.json')).get('winner') if os.path.exists('out/d96_compare.json') else None      # D96's winner goes on, else D95's (the order: D95, D96, then D94, then D93)
+w = json.load(open('out/d97_compare.json')).get('winner') if os.path.exists('out/d97_compare.json') else None      # D97's winner goes on, else D96's, else D95's (the order: D95, D96, D97, then D94, then D93)
+w = w or (json.load(open('out/d96_compare.json')).get('winner') if os.path.exists('out/d96_compare.json') else None)
 w = w or (json.load(open('out/d95_compare.json')).get('winner') if os.path.exists('out/d95_compare.json') else None)
 c = json.load(open('out/d92_compare.json')) if os.path.exists('out/d92_compare.json') else None
 print(w or (c.get('adopt') if c else None) or 'd91_pool')"; }
@@ -193,6 +200,37 @@ import json
 q = json.load(open('out/$1/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool'), 'the base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
 print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else ''))"; }
+if [ "$PROBE" = d97 ] || [ "$POST" = d97 ]; then                         # D97: one ceiling per tree, on the base's frame rules
+  BASE97=${D97_BASE:-d92_cft}; CR97=${D97_CR:-d92_cr}
+  [ -f "out/$BASE97/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE97/f0_age1/model_e60.pt (the D97 base, and the control of cfk / cfa; D97_BASE=<run folder> to name another)"; exit 1; }
+  FR97=$(python -I -c "
+import json
+q = json.load(open('out/$BASE97/f0_age1/q.json')); fr = q.get('frame', {})
+assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool') and not fr.get('evt') and not fr.get('trig'), 'the D97 base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
+print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool') if fr.get(k)))") || { echo "cannot read the base run's setup (out/$BASE97/f0_age1/q.json)"; exit 1; }
+  ARMS97=${D97_ARMS:-csk crk cfk csa cra cfa}
+  for x in $ARMS97; do case "$x" in csk|crk|cfk|csa|cra|cfa) ;; *) echo "unknown D97 arm $x (csk, crk, cfk, csa, cra, cfa)"; exit 1;; esac; done
+fi
+if [ "$PROBE" = d97 ]; then
+  python -I -c "import sys, pyarrow.parquet as pq; n = pq.read_schema('data/seq.parquet').names; sys.exit(0 if 'd90_cut' in n and 'nf_n_s' in n else 1)" || { echo "this bundle's data is not the d90 / d92 frame (the trigger's prior needs the neighbour fates)"; exit 1; }
+  echo "D97 on fold 0 (JAX): arms $ARMS97 on the frame rules of $BASE97 ($FR97), 60 epochs; one at a time"
+  for x in $ARMS97; do case "$x" in *k) echo "$x --growth $x --trig 1 $FR97";; *) echo "$x --growth $x $FR97";; esac; done > out/.d97_arms
+  cat out/.d97_arms | xargs -P 1 -L 1 bash -c 'python -I nimiwae70_cv.py --data data --out out/d97_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts '"$CK"' --backend jax --device '"$D"' --threads '"$N"' "$@"' || { echo "an arm stopped or FAILED: see out/d97_*/f0_age1/run.log; rerun PROBE=d97 (finished epochs are kept)"; exit 1; }
+  echo "done training: now POST=d97 bash run.sh $D"
+  exit 0
+fi
+if [ "$POST" = d97 ]; then
+  RUNS97=""; for x in $ARMS97; do [ -f "out/d97_$x/f0_age1/model_e60.pt" ] && RUNS97="$RUNS97 out/d97_$x"; done   # the arms trained so far (the comparison takes those that are there)
+  [ -n "$RUNS97" ] || { echo "no D97 arm is finished (out/d97_*/f0_age1/model_e60.pt)"; exit 1; }
+  CTL97=""; case "$RUNS97" in *d97_cs*|*d97_cr*) [ -f "out/$CR97/f0_age1/model_e60.pt" ] || { echo "missing out/$CR97/f0_age1/model_e60.pt (the control of the cs / cr arms; D97_CR=<run folder> to name another)"; exit 1; }; CTL97="out/$CR97";; esac
+  case "$RUNS97" in *d97_cf*) CTL97="$CTL97 out/$BASE97";; esac
+  for r in $CTL97 $RUNS97; do                                            # one at a time; runs already rescored are kept
+    python -I nimiwae70_cv.py --data data --fold 0 --rescore91 "$r" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d97 (finished runs are kept)"; exit 1; }
+  done
+  python -I nimiwae70_cv.py --out out --compare97 --ref97-cr "$CR97" --ref97-cf "$BASE97" | tail -250 || { echo "the D97 comparison FAILED"; exit 1; }
+  echo "done: copy out/d97_* (the arm folders and out/d97_compare.json) back"
+  exit 0
+fi
 if [ "$PROBE" = d96 ] || [ "$POST" = d96 ]; then                         # D96: the tree-level disturbance latent, on the base's frame rules
   BASE96=${D96_BASE:-d92_cft}; CR96=${D96_CR:-d92_cr}
   [ -f "out/$BASE96/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE96/f0_age1/model_e60.pt (the D96 base, and cfd's control; D96_BASE=<run folder> to name another)"; exit 1; }

@@ -14,6 +14,7 @@ import math, time, json
 import zlib
 from torch.func import functional_call
 import numpy as np, pandas as pd, torch, torch.nn as nn, torch.nn.functional as F
+import nimiwae_flow as NF_
 
 T_MAX, DZ, D_MODEL = 8, 16, 64
 KAPPA, NEG, RHO_MAX = 40.0, -1e4, 0.05
@@ -197,6 +198,20 @@ def neighbour_index(seq, ctx):
     return out, np.clip(ln - has, 0, None)
 
 CFC_M = 32                                  # D92: state size of the cfc growth cell
+
+CEIL = ('cra', 'crk', 'cfa', 'cfk', 'csa', 'csk')     # D97: one absolute ceiling per tree for life; a disturbance never moves it
+DIST = ('crd', 'cfd', 'crk', 'cfk', 'csk')            # D96 / D97: forms with the tree-level disturbance latent
+NSB = 8                                               # D97: bins of the species curve
+
+def cs_step(Dp, A, k, sp, dt):
+    """D97: one step along a species curve S (a monotone rational-quadratic spline of [0, 1] onto itself; sp = its raw widths, heights and
+    interior slopes, [..., NSB], [..., NSB], [..., NSB - 1]). Relative size u = D / A, clock position v = S^-1(u), the clock advances
+    v' = 1 - (1 - v) exp(-k dt), D' = A S(v'). Chapman-Richards is the case S(v) = v^p. Never decreases, never passes A, and a step over
+    dt1 + dt2 equals the two steps in a row; dt = 0 returns Dp."""
+    uw, uh, ud = sp
+    u = (Dp / A).clamp(1e-6, 1 - 1e-6); v = (NF_.rq_spline(2 * u - 1, uw, uh, ud, inverse=True, B=1.0)[0] + 1) / 2
+    v2 = (v + (1 - v) * (-torch.expm1(-k * dt))).clamp(1e-6, 1 - 1e-6)
+    return torch.maximum(A * (NF_.rq_spline(2 * v2 - 1, uw, uh, ud, B=1.0)[0] + 1) / 2, Dp)
 
 def cr_step(Dp, A, k, p, dt):
     """D92: one Chapman-Richards step in state form. With u = (D / A)^(1/p): u(t + dt) = 1 - (1 - u(t)) exp(-k dt), D = A u^p. Dp the size
@@ -444,10 +459,11 @@ class NIMIWAE56(nn.Module):
     growth: 'flex' (per-slot increments from the decoder on z + context) | 'struct' (Δt · exp(vigour(z) + g(size, species) + c(context)))."""
     def __init__(s, nsp, nl3, nmaj, nfty, nspc, censor='known', growth='flex', noise=True, prior_ctx=False, d_model=D_MODEL, layers=2, nbfate=False, pool=False, evyr=False, plot=False):
         super().__init__()
-        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd')
+        assert censor in ('known', 'mar') and growth in ('flex', 'struct', 'cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd') + CEIL
         assert growth in ('flex', 'struct') or not noise, 'the D92 growth laws have no process noise'
         s.censor, s.growth, s.noise, s.prior_ctx = censor, growth, noise, prior_ctx
-        s.pool = pool; s.plot = plot; s.dist = growth in ('crd', 'cfd')                              # D96: a tree-level disturbance latent per interval
+        s.pool = pool; s.plot = plot; s.dist = growth in DIST                                        # D96: a tree-level disturbance latent per interval
+        s.ceil = growth in CEIL                                                                      # D97: one ceiling per tree (a tree effect on a prior from the inputs that are not the tree's own)
         s.nbfate, s.evyr = nbfate, evyr
         nc = s.ncov = NCOV + (NNF if nbfate else 0) + (NEV if evyr else 0)                           # D90 neighbour fates, D92 event years: optional channels widen every covariate input
         d = s.d_model = d_model; s.n_layers = layers                                                  # D82: width and depth (defaults: the D55-D80 network)
@@ -476,7 +492,24 @@ class NIMIWAE56(nn.Module):
         if growth in ('cfp', 'cfe', 'cfd'):                                                  # D95: the time-true cell with one regime per tree (cfp) or a new one only at a recorded event (cfe)
             s.ct_x = nn.Linear(d, CFC_M); s.ct_f = nn.Linear(d, CFC_M); s.ct_h = nn.Linear(d, CFC_M); s.ct_o = nn.Linear(CFC_M, 2)   # initial state; a regime: relaxation rate and target; the growth rate
             with torch.no_grad(): s.ct_o.bias.copy_(torch.tensor([0.46, 3.37]))
-        if growth in ('cre', 'cfe', 'crd', 'cfd'):
+        if growth in ('cra', 'crk', 'csa', 'csk'):                                    # D97: the rate of the tree's clock (log, per year: DIA, HT) from the first slot's state
+            s.grk = nn.Linear(d, 2)
+            with torch.no_grad(): s.grk.weight.mul_(0.1); s.grk.bias.fill_(-4.6)      # k = 0.01 / yr: about 0.16 in / yr for a 5 in tree under a 30 in ceiling
+        if growth in ('cra', 'crk'):
+            s.grp = nn.Embedding(nspc + 1, 2)                                         # Chapman-Richards: log shape per species
+            with torch.no_grad(): s.grp.weight.fill_(0.5)
+        if growth in ('csa', 'csk'):                                                  # the species curve: a common spline plus a species offset, both starting at the identity
+            s.cs_g = nn.Parameter(torch.zeros(2, 3 * NSB - 1)); s.cs_e = nn.Embedding(nspc + 1, 2 * (3 * NSB - 1))
+            with torch.no_grad(): s.cs_e.weight.zero_()
+        if growth in ('cfa', 'cfk'):                                                  # the time-true cell (as cfp): starting state, target, relaxation rate, growth rate
+            s.ct_x = nn.Linear(d, CFC_M); s.ct_f = nn.Linear(d, CFC_M); s.ct_h = nn.Linear(d, CFC_M); s.ct_o = nn.Linear(CFC_M, 2)
+            with torch.no_grad(): s.ct_o.bias.copy_(torch.tensor([0.46, 3.37]))
+        if s.ceil:                                                                    # log A = m + s r per dimension (DIA, HT); r ~ N(0, 1) is the tree effect
+            s.c_m = nn.Linear(d + 2, 2); s.c_s = nn.Linear(d + 2, 2); s.c_net = nn.Linear(d, 4)   # mean and spread from the non-tree inputs; q(r | tree state): mean, log variance
+            with torch.no_grad():
+                s.c_m.weight.mul_(0.1); s.c_m.bias.copy_(torch.tensor([math.log(30.0), math.log(100.0)])); s.c_s.weight.zero_(); s.c_s.bias.fill_(-1.0)   # 30 in and 100 ft, spread 0.31 in log
+                s.c_net.weight.zero_(); s.c_net.bias.zero_()                           # q starts at the prior
+        if growth in ('cre', 'cfe', 'crd', 'cfd', 'crk', 'cfk', 'csk'):
             s.evs = nn.Linear(d, 1)                                                   # the split of a flagged interval (logit)
             with torch.no_grad(): s.evs.weight.mul_(0.1); s.evs.bias.zero_()
         if s.dist:                                                                    # D96: severity g = clip(a, 0, 1), a ~ N(G_M0 + w . e, 1) per interval
@@ -532,7 +565,7 @@ class NIMIWAE56(nn.Module):
         if detach: mq, lq = mq.detach(), lq.detach()
         return (-0.5 * (z - mq) ** 2 / torch.exp(lq) - 0.5 * lq - 0.5 * math.log(2 * math.pi)).sum(-1)
     def enc_params(s):
-        mods = (s.st_q, s.ercd, s.ecc, s.qin, s.qtr, s.qout) + ((s.u_net,) if s.noise else ()) + ((s.l2q,) if s.pool else ()) + ((s.g_net,) if s.dist else ())
+        mods = (s.st_q, s.ercd, s.ecc, s.qin, s.qtr, s.qout) + ((s.u_net,) if s.noise else ()) + ((s.l2q,) if s.pool else ()) + ((s.g_net,) if s.dist else ()) + ((s.c_net,) if s.ceil else ())
         return [p for m in mods for p in m.parameters()]
     def qu(s, hs, z, params=None):
         """q(u_t | z, x_obs, r): hs [n, T, d] per-slot encoder states, z [K, n, DZ] -> μ_u, log σ²_u [K, n, T, 2].
@@ -557,6 +590,23 @@ class NIMIWAE56(nn.Module):
         x = torch.cat([hs[None].expand(K, -1, -1, -1), s.z_dec(z)[:, :, None].expand(-1, -1, T_MAX, -1), B['evf'][None].expand(K, -1, -1, -1)], -1)
         o = s.g_net(x) if params is None else functional_call(s.g_net, params, (x,))
         return o[..., 0], o[..., 1].clamp(-8, 2)
+    def ceil_prior(s, B):
+        """D97: mean and spread [n, 2] of the log ceiling (DIA, HT) from what is not specific to the tree: the prior token (species, site,
+        climate normals, soil, ...) and the stand's crown cover (its mean over the lineage's visits with a record, and whether any has one)"""
+        can = torch.nan_to_num(B['cov'][..., COV.index('can')]); mc = B['cov'][..., COV.index('mcan')] * B['v']; nc = mc.sum(1)
+        c = torch.cat([s.st_p(B), ((can * mc).sum(1) / nc.clamp(min=1.0))[:, None], (nc > 0).float()[:, None]], -1)
+        return s.c_m(c), F.softplus(s.c_s(c)) + 1e-3
+    def ceil_A(s, B, r):
+        """D97: the ceilings [K, n, 2] at tree effects r [K, n, 2]"""
+        m_, s_ = s.ceil_prior(B); return torch.exp((m_[None] + s_[None] * r).clamp(-2.0, 7.0))
+    def qr(s, hq, params=None):
+        """D97: q(r | x): hq [n, d] the encoder's tree state -> mean, log variance [n, 2]"""
+        o = s.c_net(hq) if params is None else functional_call(s.c_net, params, (hq,))
+        return o[..., :2], o[..., 2:].clamp(-8, 2)
+    def cs_params(s, B, K):
+        """D97: the species curve's raw widths, heights and interior slopes per tree and dimension, [K, n, 2, .]"""
+        p = (s.cs_g[None] + s.cs_e(B['spc']).view(-1, 2, 3 * NSB - 1))[None].expand(K, -1, -1, -1)
+        return p[..., :NSB], p[..., NSB:2 * NSB], NF_.D_ID + p[..., 2 * NSB:]
     def q(s, B):
         m = B['mD']; cc = s.ecc(B['cc'].long().clamp(0, 5)) * B['mcc'][..., None]
         haslo = (B['mode'] == MODE['interval']).float()
@@ -584,9 +634,11 @@ class NIMIWAE56(nn.Module):
         """Noise multipliers [K, n, T, 2] = exp(σ u − σ²/2) (1 when noise is off or u is None)."""
         if not s.noise or u is None: return None
         sg = torch.exp(s.lsu); return torch.exp(sg * u - 0.5 * sg ** 2)
-    def decode(s, z, B, u=None, g=None):
-        """g [K, n, T] (D96, crd / cfd): the severity of each interval (the one ending at the slot); None: no tree is disturbed (all 0)"""
+    def decode(s, z, B, u=None, g=None, r=None):
+        """g [K, n, T] (D96): the severity of each interval (the one ending at the slot); None: no tree is disturbed (all 0).
+        r [K, n, 2] (D97): the tree effects of the ceilings; None: 0, the ceilings at their prior means"""
         K, n = z.shape[:2]; mu_ = s.mult(u, B)
+        if s.ceil: A = s.ceil_A(B, torch.zeros(K, n, 2, device=z.device) if r is None else r)
         if s.dist: g = (torch.zeros(K, n, T_MAX, device=z.device) if g is None else g) * s.g_iv(B)[None]
         tok = s.st_p(B)
         h = s.din(B['cov'])[None] + s.dz(z)[:, :, None] + tok[None, :, None]
@@ -650,6 +702,35 @@ class NIMIWAE56(nn.Module):
                     g1, xm_ = part(x, d1); gt = gg[:, :, t]; f = torch.where(et, f + gt * (f_[:, :, t] - f), f); h = torch.where(et, h + gt * (h_[:, :, t] - h), h); g2, x = part(xm_, d2); X = X + g1 + g2
                 else:
                     g1, xm_ = part(x, d1); f = torch.where(et, f_[:, :, t], f); h = torch.where(et, h_[:, :, t], h); g2, x = part(xm_, d2); X = X + g1 + g2
+                Xs.append(X)
+            XX = torch.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
+        elif s.ceil:                                                                  # D97: every interval is a step toward the tree's one ceiling; only the rate side can change, and only where g > 0
+            fam, dd_ = s.growth[:2], s.dist
+            dt = (B['cov'][..., COV.index('dt')].clamp(min=0.0) * B['v'])[None, :, :, None] * (1.0 if fam == 'cf' else 10.0)   # decades (cell) or years; 0 on padding
+            e = (g[..., None] > 0) if dd_ else torch.zeros(1, n, T_MAX, 1, dtype=torch.bool, device=z.device)
+            sf = torch.sigmoid(s.evs(hh)) if dd_ else None; gg = g[..., None] if dd_ else None
+            X = F.softplus(o[:, :, 0, :2]); Xs = [X]; Ae = lambda X_: torch.maximum(A, X_ + 1e-3)     # a tree at or above its ceiling: the step is toward its size + 0.001
+            if fam == 'cf':
+                f_, h_ = F.softplus(s.ct_f(hh)), torch.tanh(s.ct_h(hh)); x, f, h = torch.tanh(s.ct_x(hh[:, :, 0])), f_[:, :, 0], h_[:, :, 0]
+                rate = lambda x_: F.softplus(s.ct_o(x_))
+                def part(x_, d_):                                                            # the cell's growth over d_ and the state after
+                    xm = h + (x_ - h) * torch.exp(-f * d_ / 2); xn = h + (x_ - h) * torch.exp(-f * d_)
+                    return d_ * (rate(x_) + 4 * rate(xm) + rate(xn)) / 6, xn
+                sat = lambda X_, R_: X_ + (Ae(X_) - X_) * (-torch.expm1(-R_ / Ae(X_)))          # A - (A - X) exp(-R / A): the growth scaled by the room left
+            else:
+                lk_ = s.grk(hh); lk = lk_[:, :, 0]
+                if fam == 'cr': pp = torch.exp(s.grp(B['spc']).clamp(-1.0, 1.5))[None]; step = lambda X_, d_: cr_step(X_, Ae(X_), torch.exp(lk.clamp(-9.0, 0.7)), pp, d_)
+                else: sp_ = s.cs_params(B, K); step = lambda X_, d_: cs_step(X_, Ae(X_), torch.exp(lk.clamp(-9.0, 0.7)), sp_, d_)
+            for t in range(1, T_MAX):
+                et = e[:, :, t]; d1 = torch.where(et, sf[:, :, t] * dt[:, :, t], dt[:, :, t].expand(K, -1, -1)) if dd_ else dt[:, :, t]; d2 = dt[:, :, t] - d1
+                if fam == 'cf':
+                    R1, xm_ = part(x, d1); Xm = sat(X, R1)
+                    if dd_: gt = gg[:, :, t]; f = torch.where(et, f + gt * (f_[:, :, t] - f), f); h = torch.where(et, h + gt * (h_[:, :, t] - h), h)
+                    R2, x = part(xm_, d2); X = sat(Xm, R2)
+                else:
+                    Xm = step(X, d1)
+                    if dd_: lk = torch.where(et, lk + gg[:, :, t] * (lk_[:, :, t] - lk), lk)   # the rate alone moves
+                    X = step(Xm, d2)
                 Xs.append(X)
             XX = torch.stack(Xs, 2); D, H = XX[..., 0], XX[..., 1]
         elif s.growth in ('cft', 'cftx'):                                             # D92 am. 8: x(s) = h + (x_prev - h) exp(-f s); increment = integral of softplus(W x(s)) over the interval (Simpson)
@@ -725,7 +806,13 @@ class NIMIWAE56(nn.Module):
             else: mua, lva = s.qg(hs, z, B); a = mua + torch.exp(0.5 * lva) * torch.randn_like(mua)
             lpa = ((-0.5 * (a - s.g_prior(B)[None]) ** 2 - c2) * iv).sum(-1); lqa = ((-0.5 * (a - mua) ** 2 / torch.exp(lva) - 0.5 * lva - c2) * iv).sum(-1)
             g = a.clamp(0.0, 1.0) * iv
-        D, H, lend, crm, ccl, dml, brl, cll = s.decode(z, B, u, g) if s.dist else s.decode(z, B, u)
+        r, lpr, lqr = None, 0.0, 0.0
+        if s.ceil:                                                                                  # D97: the tree effect of the ceilings, r ~ q against N(0, 1)
+            ch = getattr(s, '_cache', None)
+            if ch and 'ra' in ch: r, mur, lvr = ch['ra']                                               # the age grid: one draw set
+            else: mur, lvr = s.qr(s._hq); r = mur[None] + torch.exp(0.5 * lvr)[None] * torch.randn(K, *mur.shape, device=mur.device)
+            lpr = (-0.5 * r ** 2 - c2).sum(-1); lqr = (-0.5 * (r - mur[None]) ** 2 / torch.exp(lvr)[None] - 0.5 * lvr[None] - c2).sum(-1)
+        D, H, lend, crm, ccl, dml, brl, cll = s.decode(z, B, u, g, r) if (s.dist or s.ceil) else s.decode(z, B, u)
         T = T_MAX; ar = torch.arange(T, device=z.device)
         lDp, lHp = torch.log(D.clamp(min=1e-3)), torch.log(H.clamp(min=1.0))
         xe = KAPPA * (lDp - B['lex'][None])                                                             # qualifies at the smallest level
@@ -788,9 +875,10 @@ class NIMIWAE56(nn.Module):
         lrec = lcr + lcc + ldm + lbk + lcl
         lpz = (-0.5 * (z - mp) ** 2 / torch.exp(lp) - 0.5 * lp - c2).sum(-1)
         lxt = s.extra_lw(lDp, z, B, mp, lp)                                                             # D70 hook; base model: 0
-        lw = lpx + lrec + lpz - lqz + lpu - lqu + lxt + lpa - lqa
+        lw = lpx + lrec + lpz - lqz + lpu - lqu + lxt + lpa - lqa + lpr - lqr
         out = dict(lw=lw, lpost=lj - lpx[..., None, None], D=D, H=H, p1=torch.exp(lp1), lsdisc=s.lsdisc, z=z, u=u, born=born)
         if s.dist: out.update(g=g, a=a)
+        if s.ceil: out.update(r=r)
         if dreg:
             lqu_d = 0.0
             if s.noise:                                                                               # stop-gradient on encoder-2 weights and slot states; z keeps its path
@@ -800,7 +888,11 @@ class NIMIWAE56(nn.Module):
             if s.dist:                                                                                # stop-gradient on the posterior's weights and slot states; a and z keep their paths
                 mua_d, lva_d = s.qg(hs.detach(), z, B, params={k: v.detach() for k, v in s.g_net.named_parameters()})
                 lqa_d = ((-0.5 * (a - mua_d) ** 2 / torch.exp(lva_d) - 0.5 * lva_d - c2) * s.g_iv(B)[None]).sum(-1)
-            out['lw_dreg'] = lpx + lrec + lpz - s.log_qz(z, mq, lq, detach=True) + lpu - lqu_d + lxt + lpa - lqa_d
+            lqr_d = 0.0
+            if s.ceil:                                                                                # stop-gradient on the posterior's weights and the tree state; r keeps its path
+                mur_d, lvr_d = s.qr(s._hq.detach(), params={k: v.detach() for k, v in s.c_net.named_parameters()})
+                lqr_d = (-0.5 * (r - mur_d[None]) ** 2 / torch.exp(lvr_d)[None] - 0.5 * lvr_d[None] - c2).sum(-1)
+            out['lw_dreg'] = lpx + lrec + lpz - s.log_qz(z, mq, lq, detach=True) + lpu - lqu_d + lxt + lpa - lqa_d + lpr - lqr_d
         return out
 
 def make_model(vocab, censor='known', growth='flex', noise=True, prior_ctx=False):
