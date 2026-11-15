@@ -846,10 +846,11 @@ if len(sys.argv) > 1 and 'd90_cut' in sq0:
           ef.min() >= 0 and ef.max() <= 1 and float(ef[fs96].max()) == 0.0 and 0.4 < float((ef[~fs96].sum(1) > 0).mean()) < 0.9 and all(torch.equal(Bd96[k_], B93b[k_]) for k_ in B93b) and set(Bd96) - set(B93b) == {'evf'} and grid96,
           f'{float((ef[~fs96].sum(1) > 0).mean()):.3f} of intervals with a recorded event')
     pc93 = A.practice_tensors(f93, v93, log=lambda *x: None); bz93 = M.bench_sizes(f93, interval=False); hz = bz93[bz93.hidden & bz93.dia.notna()]
-    check('D93 practice copies: one per benchmark lineage; a hidden sized record is scored and not visible; hidden existence 1 at hidden records, 0 at dropped FALSE labels',
+    f93_ = (bz93.truth_E == 0).to_numpy() & ~A.e1_mask(bz93.drop(columns='hidden')).to_numpy()   # the FALSE labels the originals carry: not those before a plot's move, which the frame never gives (D65 item 2)
+    check('D93 practice copies: one per benchmark lineage; a hidden sized record is scored and not visible; hidden existence 1 at hidden records, 0 at dropped FALSE labels (those the originals carry: none before a microplot move)',
           pc93['v'].shape[0] == bz93[M.K_].drop_duplicates().shape[0] and int(pc93['p_mD'].sum()) == len(hz) and float((pc93['p_mD'] * pc93['mD']).sum()) == 0.0
-          and float((pc93['p_mD'] * (1 - pc93['p_E'])).sum()) == 0.0 and int(((pc93['p_mE'] > 0) & (pc93['p_E'] == 0)).sum()) == int((bz93.truth_E == 0).sum())
-          and float((pc93['p_mE'] * pc93['real']).sum()) == 0.0, f'{pc93["v"].shape[0]} copies, {int(pc93["p_mD"].sum())} hidden sizes, {int(((pc93["p_mE"] > 0) & (pc93["p_E"] == 0)).sum())} hidden FALSE')
+          and float((pc93['p_mD'] * (1 - pc93['p_E'])).sum()) == 0.0 and int(((pc93['p_mE'] > 0) & (pc93['p_E'] == 0)).sum()) == int(f93_.sum())
+          and float((pc93['p_mE'] * pc93['real']).sum()) == 0.0, f'{pc93["v"].shape[0]} copies, {int(pc93["p_mD"].sum())} hidden sizes, {int(((pc93["p_mE"] > 0) & (pc93["p_E"] == 0)).sum())} hidden FALSE; {int((bz93.truth_E == 0).sum() - f93_.sum())} benchmark FALSE truths before a move')
 p4 = torch.nn.Parameter(torch.tensor([3.0, -2.0])); s4 = A.ScheduleFreeAdamW([p4], lr=0.1, wd=0.0, warmup=1)
 for t_ in range(5): s4.zero_grad(); (0.5 * (p4 ** 2).sum()).backward(); s4.step()
 y4 = p4.detach().clone()
