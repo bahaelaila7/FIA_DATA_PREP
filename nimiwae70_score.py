@@ -143,13 +143,14 @@ def readings95(m, val, n_trees=20000, K=4, seed=0):
     if ev_ and set(M.EV_RAW) <= set(sq.columns):                                                 # the recorded years, from the data: disturbance first, else treatment
         t = (pd.to_datetime(sq.measdate) - pd.Timestamp('2000-01-01')) / pd.Timedelta(days=1) / 365.25; ch = M.ev_channels(sq, t)
         p_ = np.where(ch[0] > 0, ch[1], np.where(ch[3] > 0, ch[4], np.nan)); pos = np.full((n, M.T_MAX), np.nan, np.float32); pos[sq._tid.to_numpy(), sq._pos.to_numpy()] = p_; pos = torch.tensor(pos)
-    hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0])); S_, C_, P_, T_, G_ = [], [], [], [], []
+    hk = m.dout.register_forward_hook(lambda mod, i, o: cap.update(hh=i[0])); S_, C_, P_, T_, G_, K_ = [], [], [], [], [], []
     try:
         for i in range(0, n, 512):
             sl = slice(i, i + 512); s = {k: v.to(dev) for k, v in M.sub(B, sl).items()}; z = prior_z(m, s, K); m.decode(z, s); hh = cap['hh']
-            if m.growth in ('cfp', 'cfe', 'cfd'):                                                       # the first regime: relaxation per decade, the DIA rate at the initial state and at the target
+            if m.growth in ('cfp', 'cfe', 'cfd', 'cfa', 'cfk'):                                                       # the first regime: relaxation per decade, the DIA rate at the initial state and at the target
                 x0, h0 = torch.tanh(m.ct_x(hh[:, :, 0])), torch.tanh(m.ct_h(hh[:, :, 0])); r_ = lambda x_: F.softplus(m.ct_o(x_))[..., 0]
                 G_.append(torch.stack([F.softplus(m.ct_f(hh[:, :, 0])).mean(-1), r_(x0), r_(h0)], -1).reshape(-1, 3).cpu())
+            if m.growth in ('cra', 'crk', 'csa', 'csk'): K_.append(torch.exp(m.grk(hh[:, :, 0]).clamp(-9.0, 0.7)).reshape(-1, 2).cpu())   # D97: the clock rate (no ceiling excess: the ceiling is the tree's own)
             if m.growth in ('crp', 'cre', 'crd'): T_.append(torch.cat([torch.exp(m.grk(hh[:, :, 0]).clamp(-9.0, 0.7)), torch.exp(m.gra(hh[:, :, 0]).clamp(-5.0, 6.0))], -1).reshape(-1, 4).cpu())
             if not ev_: continue
             fl = ((evt[sl] * valid[sl]) > 0).to(dev)[None].expand(K, -1, -1); sf = torch.sigmoid(m.evs(hh)[..., 0])
@@ -165,6 +166,7 @@ def readings95(m, val, n_trees=20000, K=4, seed=0):
     finally: hk.remove()
     qq = lambda x: {f'q{p}': float(np.quantile(x, p / 100)) for p in (10, 50, 90)} if len(x) else None
     if T_: t_ = torch.cat(T_).numpy(); out.update(rate_per_year=dict(dia=qq(t_[:, 0]), ht=qq(t_[:, 1])), ceiling_excess=dict(dia_in=qq(t_[:, 2]), ht_ft=qq(t_[:, 3])))
+    if K_: k_ = torch.cat(K_).numpy(); out.update(rate_per_year=dict(dia=qq(k_[:, 0]), ht=qq(k_[:, 1])))
     if G_:
         g_ = torch.cat(G_).numpy(); lr_ = np.abs(np.log(np.maximum(g_[:, 2], 1e-9) / np.maximum(g_[:, 1], 1e-9)))
         out.update(relaxation_per_decade=qq(g_[:, 0]), dia_rate_in_per_decade=dict(initial=qq(g_[:, 1]), target=qq(g_[:, 2])), abs_log_target_over_initial_rate=qq(lr_))
@@ -210,15 +212,15 @@ def readings96(m, val, n_trees=20000, K=100, seed=0, bs=256):
             ab = b['dmg'][..., ABRUPT96].amax(-1) * b['m_dmg']; both = b['m_dmg'][:, 1:] * b['m_dmg'][:, :-1]
             dnew = torch.cat([torch.zeros_like(ab[:, :1]), ((ab[:, 1:] > 0) & (ab[:, :-1] == 0)).float() * both], 1); dboth = torch.cat([torch.zeros_like(ab[:, :1]), both], 1)
             # the split and the regime's move at draws with g > 0 (the DIA log rate for crd, the mean |target| for cfd)
-            sf = torch.sigmoid(m.evs(hh)[..., 0]); par = m.grk(hh)[..., :1] if m.growth == 'crd' else torch.tanh(m.ct_h(hh)); reg = par[:, :, 0]; mv = torch.zeros_like(g)
-            eff = (lambda x: x.clamp(-9.0, 0.7)) if m.growth == 'crd' else (lambda x: x)                      # the rate the Chapman-Richards step uses
+            cr_ = m.growth in ('crd', 'crk', 'csk'); sf = torch.sigmoid(m.evs(hh)[..., 0]); par = m.grk(hh)[..., :1] if cr_ else torch.tanh(m.ct_h(hh)); reg = par[:, :, 0]; mv = torch.zeros_like(g)
+            eff = (lambda x: x.clamp(-9.0, 0.7)) if cr_ else (lambda x: x)                      # the rate the Chapman-Richards step uses
             for t in range(1, M.T_MAX):
                 new = reg + g[:, :, t, None] * (par[:, :, t] - reg); mv[:, :, t] = (eff(new) - eff(reg)).abs().mean(-1); reg = new
             on = (g > 0) & (iv[None] > 0); wt = w[..., None].expand_as(g)[on]
             acc['sp'].append(torch.stack([sf[on], wt], 1).cpu()); acc['mv'].append(torch.stack([mv[on], g[on], wt], 1).cpu())
             # induce: the last recorded interval (the one ending at the tree's last visible record), g = 1 against 0 on the same draws
             l = b['l']; ar = torch.arange(b['v'].shape[0], device=dev); ok = (l >= 1) & (l + 1 < M.T_MAX) & (b['v'].gather(1, (l + 1).clamp(max=M.T_MAX - 1)[:, None])[:, 0] > 0)
-            g1 = torch.zeros_like(g); g1[:, ar, l] = 1.0; o0, o1 = m.decode(o['z'], b, g=torch.zeros_like(g)), m.decode(o['z'], b, g=g1)
+            g1 = torch.zeros_like(g); g1[:, ar, l] = 1.0; o0, o1 = m.decode(o['z'], b, g=torch.zeros_like(g), r=o.get('r')), m.decode(o['z'], b, g=g1, r=o.get('r'))   # the same draws, the ceilings included
             pick = lambda x, j: (w * x[:, ar, j]).sum(0)                                                       # posterior mean at slot j
             l1 = (l + 1).clamp(max=M.T_MAX - 1); ind = []
             for oo in (o0, o1):
@@ -255,6 +257,36 @@ def readings96(m, val, n_trees=20000, K=100, seed=0, bs=256):
     return out
 
 @torch.no_grad()
+def readings97(m, val, n_trees=20000, K=100, seed=0, bs=256, top=12):
+    """D97 readings of the forms with one ceiling per tree, on a sample of held trees with their production evidence (K posterior draws,
+    self-normalised weights). prior: the ceiling the non-tree inputs give (the median over trees of exp(mean), and of the spread in log).
+    tree_effect: its posterior sd (prior: 1) and the sd across trees of its posterior mean (0: the ceiling is the prior's; near 1: the trees
+    spread as the prior allows), per dimension. posterior_ceiling: quantiles over trees. at_ceiling: the share of valid slots whose size is
+    within 0.1 % of the ceiling or above it. by_species: for the most frequent species, the prior and posterior median ceilings against the
+    99th percentile of the recorded sizes of that species among the sampled trees."""
+    assert m.ceil; torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
+    B, _, sq = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; n = B['v'].shape[0]; acc = {k: [] for k in ('pm', 'ps', 'rm', 'rs', 'la', 'atc', 'nv')}
+    for i in range(0, n, bs):
+        b = {k: v.to(dev) for k, v in M.sub(B, slice(i, i + bs)).items()}; o = m.joint(b, K); w = torch.softmax(o['lw'], 0)[..., None]; r = o['r']
+        pm, ps = m.ceil_prior(b); rm = (w * r).sum(0); Ac = m.ceil_A(b, r); v = b['v'][None]
+        atc = ((w * ((o['D'] >= Ac[..., :1] * (1 - 1e-3)).float() * v)).sum(0)).sum(1)                           # slots at the DIA ceiling, per tree
+        for k_, v_ in (('pm', pm), ('ps', ps), ('rm', rm), ('rs', (w * (r - rm[None]) ** 2).sum(0).sqrt()), ('la', (w * torch.log(Ac)).sum(0)), ('atc', atc), ('nv', b['v'].sum(1))): acc[k_].append(v_.cpu())
+    C = {k: torch.cat(v).numpy() for k, v in acc.items()}; qq = lambda x: {f'q{p}': float(np.quantile(x, p / 100)) for p in (10, 50, 90)}; dims = ('dia_in', 'ht_ft')
+    out = dict(growth=m.growth, trees=int(n), draws=K,
+               prior=dict(ceiling={d: qq(np.exp(C['pm'][:, j])) for j, d in enumerate(dims)}, spread_log={d: qq(C['ps'][:, j]) for j, d in enumerate(dims)}),
+               tree_effect={d: dict(posterior_sd_mean=float(C['rs'][:, j].mean()), sd_of_posterior_means=float(C['rm'][:, j].std()), mean=float(C['rm'][:, j].mean())) for j, d in enumerate(dims)},
+               posterior_ceiling={d: qq(np.exp(C['la'][:, j])) for j, d in enumerate(dims)}, at_ceiling_share=float(C['atc'].sum() / C['nv'].sum()))
+    first = sq.drop_duplicates('_tid').sort_values('_tid'); sp = first.spcd.to_numpy(); rec = sq[sq.slot_kind == 'real'] if 'slot_kind' in sq else sq
+    p99 = rec.groupby('spcd').agg(dia=('dia', lambda x: x.quantile(0.99)), ht=('ht', lambda x: x.quantile(0.99)))
+    rows = []
+    for code, cnt in pd.Series(sp).value_counts().head(top).items():
+        k = sp == code
+        rows.append(dict(spcd=int(code), trees=int(cnt), prior_ceiling=[float(np.median(np.exp(C['pm'][k, j]))) for j in (0, 1)], posterior_ceiling=[float(np.median(np.exp(C['la'][k, j]))) for j in (0, 1)],
+                         spread_log=[float(np.median(C['ps'][k, j])) for j in (0, 1)], recorded_p99=[float(p99.dia.get(code, np.nan)), float(p99.ht.get(code, np.nan))]))
+    out['by_species'] = rows
+    return out
+
+@torch.no_grad()
 def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     """D92 readings of a cr / cfc model on a sample of trees, latents from the model's prior p(z | statics) (prior_z; z0 is not read by the decoder).
     cr: the fitted shapes p by species; per step with a real interval, the share of the gap to the ceiling that the step closes
@@ -263,7 +295,7 @@ def growth_readings(m, val, n_trees=20000, K=4, seed=0):
     crx (am. 3): the split's quantiles; the size of the change in the DIA log rate in intervals with a recorded disturbance or treatment code
         against those without (the change is free: does the model spend it on recorded events?); the tree's rate and ceiling excess; with
         the event-year inputs, the predicted split against the recorded disturbance year's position."""
-    if m.growth in ('crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd'): return readings95(m, val, n_trees, K, seed)
+    if m.growth in ('crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd') + M.CEIL: return readings95(m, val, n_trees, K, seed)
     if m.growth not in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'): return {}
     torch.manual_seed(seed); keys = val[M.K_].drop_duplicates(); keys = keys.sample(min(n_trees, len(keys)), random_state=seed)
     B, _, _ = A.build(val.merge(keys, on=M.K_), m.vocab); dev = next(m.parameters()).device; cap = {}

@@ -13,6 +13,7 @@ import numpy as np, torch, jax.numpy as jnp
 from flax import nnx
 
 from .model import NIMIWAE70
+from nimiwae56 import CEIL
 
 
 def _linear(pre_t, mod):
@@ -66,6 +67,12 @@ def pairs(m: NIMIWAE70):
     if gen.growth in ('crp', 'cre', 'crd'): P += _linear('grk', gen.grk) + _linear('gra', gen.gra) + _embed('grp', gen.grp)   # D95
     if gen.growth in ('cfp', 'cfe', 'cfd'): P += _linear('ct_x', gen.ct_x) + _linear('ct_f', gen.ct_f) + _linear('ct_h', gen.ct_h) + _linear('ct_o', gen.ct_o)
     if gen.growth in ('cre', 'cfe', 'crd', 'cfd'): P += _linear('evs', gen.evs)
+    if gen.growth in ('cra', 'crk', 'csa', 'csk'): P += _linear('grk', gen.grk)                    # D97
+    if gen.growth in ('cra', 'crk'): P += _embed('grp', gen.grp)
+    if gen.growth in ('csa', 'csk'): P += [('cs_g', gen.cs_g, None, None)] + _embed('cs_e', gen.cs_e)
+    if gen.growth in ('cfa', 'cfk'): P += _linear('ct_x', gen.ct_x) + _linear('ct_f', gen.ct_f) + _linear('ct_h', gen.ct_h) + _linear('ct_o', gen.ct_o)
+    if gen.growth in ('crk', 'cfk', 'csk'): P += _linear('evs', gen.evs)
+    if gen.ceil: P += _linear('c_m', gen.c_m) + _linear('c_s', gen.c_s) + _linear('c_net', enc.c_net)
     if gen.dist: P += _linear('g_w', gen.g_w) + [('g_fx', gen.g_fx, None, None)] + _linear('g_net.0', enc.g_net0) + _linear('g_net.2', enc.g_net1)   # D96
     if gen.growth == 'cftx': P += _linear('evs', gen.evs)                                        # D92 am. 10
     if gen.growth in ('cft', 'cftx'): P += _linear('ct_f', gen.ct_f) + _linear('ct_h', gen.ct_h) + _linear('ct_o', gen.ct_o)   # D92 am. 8
@@ -78,7 +85,7 @@ def pairs(m: NIMIWAE70):
 
 def from_torch(tm, rngs=None) -> NIMIWAE70:
     """a Flax NIMIWAE70 holding the weights of the PyTorch nimiwae70.NIMIWAE70 `tm` (same architecture, built from its attributes)"""
-    assert tm.censor == 'known' and tm.growth in ('flex', 'cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd') and not tm.noise and not tm.prior_ctx, 'the JAX port covers the known rule, no noise, static prior; growth flex / cr / cfc / crx'
+    assert tm.censor == 'known' and tm.growth in ('flex', 'cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx', 'crp', 'cre', 'cfp', 'cfe', 'crd', 'cfd') + CEIL and not tm.noise and not tm.prior_ctx, 'the JAX port covers the known rule, no noise, static prior; growth flex / cr / cfc / crx'
     assert getattr(tm, 'd_model', 64) == 64 and getattr(tm, 'n_layers', 2) == 2, 'the JAX port covers the default network only (D82)'
     sizes = (tm.st_q.e[0].num_embeddings - 1, tm.st_q.e[1].num_embeddings - 1, tm.st_q.e[2].num_embeddings - 1, tm.st_q.e[3].num_embeddings - 1, tm.st_q.e[6].num_embeddings - 1)
     flow_cfg = None
