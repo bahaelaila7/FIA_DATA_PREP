@@ -11,7 +11,7 @@ Writes rows_<arm>_e<epoch>.parquet and summary.json (MAE and mean signed error p
 import sys, os, json, argparse, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, pandas as pd, torch, pyarrow.parquet as pq
-import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv as C, nimiwae70_score as S
+import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv_legacy as C, nimiwae70_score as S
 
 GROUPS = ('steps_before', 'years_before_cls', 'dia_cls', 'sftwd_hrdwd', 'planted', 'rate_cls')
 RATES = {}                                                                                 # sapling growth rates (in / yr) of the fold's fit plots: species, wood group

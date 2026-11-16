@@ -1,0 +1,227 @@
+<title>NIMIWAE code map</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+/* layout: one column of three pathway figures, each followed by the chain of functions to open in the editor; a module table at the end */
+:root {
+  --bg: #f6f8f6; --surface: #ffffff; --fg: #17211c; --muted: #5b6b62; --line: #c9d3cd;
+  --accent: #1f6b4a; --accent-soft: #e2efe8; --old: #8a5a12; --old-soft: #f6ecd9;
+  --display: "Space Grotesk", "Inter", system-ui, sans-serif; --body: "Inter", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #121815; --surface: #1a221e; --fg: #e4ebe7; --muted: #98a79f; --line: #34413a;
+  --accent: #6cc79c; --accent-soft: #1d3329; --old: #e0b062; --old-soft: #33290f; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #121815; --surface: #1a221e; --fg: #e4ebe7; --muted: #98a79f; --line: #34413a;
+  --accent: #6cc79c; --accent-soft: #1d3329; --old: #e0b062; --old-soft: #33290f; color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font-family: var(--body); font-size: 15px; line-height: 1.55; }
+.page { max-width: 1040px; margin: 0 auto; padding-block: 32px 64px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: flex; flex-direction: column; gap: 40px; }
+h1 { font-family: var(--display); font-size: 30px; font-weight: 600; margin: 0; text-wrap: balance; }
+h2 { font-family: var(--display); font-size: 20px; font-weight: 600; margin: 0; text-wrap: balance; }
+p { margin: 0; max-width: 68ch; }
+.lead { color: var(--muted); }
+header, section { display: flex; flex-direction: column; gap: 12px; }
+code, .fn { font-family: var(--mono); font-size: 0.87em; }
+.key { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 13px; color: var(--muted); }
+.key span { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 22px; height: 12px; border-radius: 3px; border: 1.5px solid var(--accent); background: var(--accent-soft); }
+.swatch.old { border: 1.5px dashed var(--old); background: var(--old-soft); }
+.swatch.file { border: none; background: none; border-bottom: 1.5px solid var(--muted); border-radius: 0; height: 8px; }
+figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+.scroll { overflow-x: auto; padding: 12px; }
+svg { display: block; min-width: 860px; width: 100%; height: auto; color: var(--fg); font-family: var(--mono); font-size: 12px; }
+svg .box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+svg .old { fill: var(--old-soft); stroke: var(--old); stroke-width: 1.5; stroke-dasharray: 5 3; }
+svg .group { fill: none; stroke: var(--line); stroke-width: 1; }
+svg .flow { stroke: currentColor; stroke-width: 1.3; fill: none; }
+svg .note { fill: var(--muted); font-family: var(--body); font-size: 11.5px; }
+svg .file { fill: var(--fg); text-decoration: underline; }
+svg text { fill: currentColor; }
+figcaption { border-top: 1px solid var(--line); padding: 10px 14px; font-size: 13.5px; color: var(--muted); }
+ol.chain { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; max-width: 78ch; }
+ol.chain li::marker { color: var(--muted); }
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 7px 12px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; color: var(--muted); font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; }
+td:first-child { white-space: nowrap; }
+.tag { font-size: 12px; padding: 1px 7px; border-radius: 3px; background: var(--old-soft); color: var(--old); white-space: nowrap; }
+</style>
+
+<div class="page">
+<header>
+  <h1>NIMIWAE code map</h1>
+  <p class="lead">Three paths through the code, drawn as the functions a call goes through. Names are <code>module.function</code> inside the <code>nimiwae/</code> package, so each step can be opened in the editor. State of 16 Nov 2026 (DECISIONS D99 am. 5).</p>
+  <div class="key">
+    <span><i class="swatch"></i> in the package</span>
+    <span><i class="swatch old"></i> code from before D99, still called</span>
+    <span><i class="swatch file"></i> a file written to the run folder</span>
+  </div>
+</header>
+
+<section>
+  <h2>1. One run: train a fold, score its checkpoints</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 960 330" role="img" aria-label="A run goes from the command through cli.run to the JAX trainer; after every epoch cli.after_epoch measures the bound and, at a checkpoint, scores the model and saves it.">
+      <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+      <rect class="box" x="20" y="20" width="170" height="44" rx="4"/><text x="105" y="47" text-anchor="middle">nimiwae70_cv.py</text>
+      <rect class="box" x="240" y="20" width="130" height="44" rx="4"/><text x="305" y="47" text-anchor="middle">cli.main</text>
+      <rect class="box" x="440" y="20" width="220" height="44" rx="4"/><text x="550" y="47" text-anchor="middle">cli.run</text>
+      <rect class="box" x="740" y="20" width="200" height="44" rx="4"/><text x="840" y="47" text-anchor="middle">folds.split_plots</text>
+      <rect class="old" x="200" y="120" width="210" height="44" rx="4"/><text x="305" y="147" text-anchor="middle">nimiwae70_cv_legacy.py</text>
+      <rect class="old" x="440" y="120" width="220" height="44" rx="4"/><text x="550" y="147" text-anchor="middle">nimiwae_jax.train.train</text>
+      <rect class="box" x="440" y="236" width="220" height="44" rx="4"/><text x="550" y="263" text-anchor="middle">cli.after_epoch</text>
+      <rect class="box" x="740" y="170" width="200" height="34" rx="4"/><text x="840" y="192" text-anchor="middle">cli.bound</text>
+      <rect class="box" x="740" y="226" width="200" height="34" rx="4"/><text x="840" y="248" text-anchor="middle">scoring.completion</text>
+      <rect class="box" x="740" y="282" width="200" height="34" rx="4"/><text x="840" y="304" text-anchor="middle">age_scoring.age_scores</text>
+      <line class="flow" x1="190" y1="42" x2="238" y2="42" marker-end="url(#a1)"/>
+      <line class="flow" x1="370" y1="42" x2="438" y2="42" marker-end="url(#a1)"/>
+      <line class="flow" x1="660" y1="42" x2="738" y2="42" marker-end="url(#a1)"/>
+      <text class="note" x="699" y="34" text-anchor="middle">held, monitor,</text><text class="note" x="699" y="60" text-anchor="middle">fit plots</text>
+      <line class="flow" x1="305" y1="64" x2="305" y2="118" marker-end="url(#a1)"/>
+      <text class="note" x="296" y="96" text-anchor="end">an option of before D91</text>
+      <line class="flow" x1="550" y1="64" x2="550" y2="118" marker-end="url(#a1)"/>
+      <text class="note" x="560" y="96">fit rows, setup</text>
+      <line class="flow" x1="550" y1="164" x2="550" y2="234" marker-end="url(#a1)"/>
+      <text class="note" x="560" y="196">after every epoch:</text><text class="note" x="560" y="211">the averaged model</text>
+      <polyline class="flow" points="660,250 700,250 700,187 738,187" marker-end="url(#a1)"/>
+      <line class="flow" x1="660" y1="258" x2="738" y2="246" marker-end="url(#a1)"/>
+      <polyline class="flow" points="660,266 700,266 700,299 738,299" marker-end="url(#a1)"/>
+      <text class="file" x="20" y="262">curve.json</text><text class="note" x="110" y="262">the bound on held-aside plots</text>
+      <text class="file" x="20" y="284">scores.json, end_e*.parquet</text>
+      <text class="file" x="20" y="306">g1_e*.parquet, model_e*.pt</text>
+      <text class="note" x="20" y="238">written by after_epoch:</text>
+    </svg>
+    </div>
+    <figcaption>The trainer is still the JAX port written against the old model; everything it hands back is scored by the package. Options decided before D91 are passed to the old command untouched.</figcaption>
+  </figure>
+  <ol class="chain">
+    <li><span class="fn">cli.main</span> reads the options; <span class="fn">cli.is_legacy</span> decides whether the old command takes the call.</li>
+    <li><span class="fn">cli.run</span> writes the run's record (<code>q.json</code>), splits the plots (<span class="fn">folds.split_plots</span>) and sets the record table (<span class="fn">records.set_record_table</span>).</li>
+    <li><span class="fn">nimiwae_jax.train.train</span> trains; after each epoch it calls <span class="fn">after_epoch</span> (inside <span class="fn">cli.run</span>) with the averaged model.</li>
+    <li><span class="fn">cli.package_model</span> turns that model into the package's (<span class="fn">legacy.translate_state</span>); <span class="fn">cli.bound</span> gives the curve point.</li>
+    <li>At a checkpoint: <span class="fn">scoring.completion</span> and <span class="fn">age_scoring.age_scores</span>, then the model is saved. Path 2 shows what a score goes through.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>2. What every score goes through: rows to tensors to the model and back</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 960 372" role="img" aria-label="Benchmark copies of frame rows are built into tensors, the model's joint gives weighted draws of each tree's path, and slot summaries turn them back into columns on the rows.">
+      <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+      <text class="file" x="20" y="47">frame rows</text>
+      <rect class="box" x="130" y="20" width="230" height="44" rx="4"/><text x="245" y="40" text-anchor="middle">benchmarks.size_benchmark</text><text x="245" y="56" text-anchor="middle">benchmarks.end_benchmark</text>
+      <rect class="box" x="440" y="20" width="200" height="44" rx="4"/><text x="540" y="47" text-anchor="middle">posterior.predictions</text>
+      <rect class="box" x="720" y="20" width="220" height="44" rx="4"/><text x="830" y="47" text-anchor="middle">tensors.build_tensors</text>
+      <rect class="box" x="720" y="96" width="220" height="30" rx="4"/><text x="830" y="116" text-anchor="middle">records.RecordTable</text>
+      <rect class="box" x="720" y="136" width="220" height="30" rx="4"/><text x="830" y="156" text-anchor="middle">calibration.apply_constants</text>
+      <rect class="box" x="440" y="196" width="200" height="44" rx="4"/><text x="540" y="223" text-anchor="middle">posterior.impute</text>
+      <rect class="box" x="130" y="196" width="230" height="44" rx="4"/><text x="245" y="216" text-anchor="middle">posterior.summaries</text><text x="245" y="232" text-anchor="middle">posterior.grid_products</text>
+      <rect class="group" x="20" y="272" width="620" height="84" rx="4"/>
+      <text x="32" y="292">model.TreeModel.joint</text>
+      <rect class="box" x="32" y="304" width="96" height="36" rx="4"/><text x="80" y="327" text-anchor="middle">encode</text>
+      <rect class="box" x="148" y="304" width="130" height="36" rx="4"/><text x="213" y="327" text-anchor="middle">sample_latent</text>
+      <rect class="box" x="298" y="304" width="96" height="36" rx="4"/><text x="346" y="327" text-anchor="middle">decode</text>
+      <rect class="box" x="414" y="304" width="214" height="36" rx="4"/><text x="521" y="327" text-anchor="middle">growth.&lt;Form&gt;.paths</text>
+      <rect class="box" x="720" y="196" width="220" height="44" rx="4"/><text x="830" y="223" text-anchor="middle">posterior.slot_summaries</text>
+      <text class="file" x="720" y="300">nim_pE, nim_lD, nim_q10 ...</text><text class="note" x="720" y="318">columns on the rows; a loss per instance</text>
+      <line class="flow" x1="96" y1="42" x2="128" y2="42" marker-end="url(#a2)"/>
+      <line class="flow" x1="360" y1="42" x2="438" y2="42" marker-end="url(#a2)"/>
+      <text class="note" x="399" y="34" text-anchor="middle">copies, part</text><text class="note" x="399" y="60" text-anchor="middle">hidden</text>
+      <line class="flow" x1="640" y1="42" x2="718" y2="42" marker-end="url(#a2)"/>
+      <line class="flow" x1="830" y1="64" x2="830" y2="94" marker-end="url(#a2)"/>
+      <text class="note" x="840" y="84">reads</text>
+      <polyline class="flow" points="720,52 680,52 680,206 642,206" marker-end="url(#a2)"/>
+      <text class="note" x="672" y="130" text-anchor="end">batch</text>
+      <line class="flow" x1="440" y1="218" x2="362" y2="218" marker-end="url(#a2)"/>
+      <line class="flow" x1="245" y1="240" x2="245" y2="270" marker-end="url(#a2)"/>
+      <text class="note" x="255" y="260">K draws per tree</text>
+      <line class="flow" x1="128" y1="322" x2="146" y2="322" marker-end="url(#a2)"/>
+      <line class="flow" x1="278" y1="322" x2="296" y2="322" marker-end="url(#a2)"/>
+      <line class="flow" x1="394" y1="322" x2="412" y2="322" marker-end="url(#a2)"/>
+      <polyline class="flow" points="640,314 680,314 680,230 718,230" marker-end="url(#a2)"/>
+      <text class="note" x="690" y="270">weights,</text><text class="note" x="690" y="285">paths</text>
+      <line class="flow" x1="830" y1="240" x2="830" y2="284" marker-end="url(#a2)"/>
+    </svg>
+    </div>
+    <figcaption>The same chain serves checkpoint scoring, rescoring and the products. With an age model, <code>grid_products</code> wraps the joint in <code>posterior.AgeGrid</code>: the rest of the latent is drawn once, the age is integrated on a grid.</figcaption>
+  </figure>
+  <ol class="chain">
+    <li><span class="fn">benchmarks.size_benchmark</span> / <span class="fn">end_benchmark</span> copy real lineages, hide part of what is known and keep the truth (<code>truth_E</code>, <code>truth_cut</code>).</li>
+    <li><span class="fn">posterior.predictions</span> calls <span class="fn">tensors.build_tensors</span>: rows become one row per tree, eight slots; the other trees' records come from <span class="fn">records.RecordTable</span>, the saved constants from <span class="fn">calibration.apply_constants</span>.</li>
+    <li><span class="fn">posterior.impute</span> runs the batch in pieces through <span class="fn">posterior.summaries</span> (every latent by draws) or <span class="fn">posterior.grid_products</span> (age on the grid).</li>
+    <li><span class="fn">model.TreeModel.joint</span>: <span class="fn">encode</span> and <span class="fn">sample_latent</span> draw z; <span class="fn">decode</span> runs the decoder and hands its state to the growth form's <span class="fn">paths</span> (one class per family in <code>growth.py</code>); the rest of <span class="fn">joint</span> scores the draw against the evidence and sums out the end of the tree.</li>
+    <li><span class="fn">posterior.slot_summaries</span> turns weights and paths into per-slot numbers; <span class="fn">scoring.completion</span> or <span class="fn">scoring.instance_rows</span> compares them with the truth.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>3. Rescore a finished run, then compare runs</h2>
+  <figure>
+    <div class="scroll">
+    <svg viewBox="0 0 960 250" role="img" aria-label="Rescoring loads a saved model, writes instance rows for three scoring seeds and the readings; a comparison reads those files from several run folders and bootstraps the paired differences by plot.">
+      <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+      <rect class="box" x="20" y="20" width="150" height="44" rx="4"/><text x="95" y="47" text-anchor="middle">cli.rescore91</text>
+      <rect class="box" x="230" y="20" width="180" height="44" rx="4"/><text x="320" y="47" text-anchor="middle">scoring.load_model</text>
+      <rect class="box" x="470" y="20" width="210" height="44" rx="4"/><text x="575" y="47" text-anchor="middle">scoring.instance_rows</text>
+      <text class="file" x="740" y="47">rows91_e60.parquet</text>
+      <rect class="box" x="470" y="86" width="210" height="44" rx="4"/><text x="575" y="113" text-anchor="middle">readings.growth_readings</text>
+      <text class="file" x="740" y="113">readings92_e60.json</text>
+      <rect class="box" x="20" y="176" width="150" height="44" rx="4"/><text x="95" y="203" text-anchor="middle">compare.compare98</text>
+      <rect class="box" x="230" y="176" width="180" height="44" rx="4"/><text x="320" y="203" text-anchor="middle">compare.Runs.measures</text>
+      <rect class="box" x="470" y="176" width="210" height="44" rx="4"/><text x="575" y="203" text-anchor="middle">compare.bootstrap</text>
+      <text class="file" x="740" y="203">d98_compare.json</text>
+      <line class="flow" x1="170" y1="42" x2="228" y2="42" marker-end="url(#a3)"/>
+      <line class="flow" x1="410" y1="42" x2="468" y2="42" marker-end="url(#a3)"/>
+      <text class="note" x="439" y="34" text-anchor="middle">3 seeds</text>
+      <line class="flow" x1="680" y1="42" x2="734" y2="42" marker-end="url(#a3)"/>
+      <polyline class="flow" points="440,42 440,108 468,108" marker-end="url(#a3)"/>
+      <line class="flow" x1="680" y1="108" x2="734" y2="108" marker-end="url(#a3)"/>
+      <line class="flow" x1="170" y1="198" x2="228" y2="198" marker-end="url(#a3)"/>
+      <line class="flow" x1="410" y1="198" x2="468" y2="198" marker-end="url(#a3)"/>
+      <text class="note" x="439" y="190" text-anchor="middle">pairs</text>
+      <line class="flow" x1="680" y1="198" x2="734" y2="198" marker-end="url(#a3)"/>
+      <polyline class="flow" points="800,56 800,150 320,150 320,174" marker-end="url(#a3)"/>
+      <text class="note" x="560" y="144" text-anchor="middle">reads the rows of the arm and of its control, and the readings</text>
+    </svg>
+    </div>
+    <figcaption>All seven comparisons (D91 to D98) share <code>compare.Runs</code>; each function only names its arms, its control and the rule that picks a run.</figcaption>
+  </figure>
+  <ol class="chain">
+    <li><span class="fn">cli.rescore91</span> (or <span class="fn">rescore93</span> for the D93 ruler) loads the checkpoint with <span class="fn">scoring.load_model</span>; a model saved before D99 passes through <span class="fn">legacy.translate_state</span>.</li>
+    <li><span class="fn">scoring.instance_rows</span> runs path 2 on all held plots for three seeds: one row per benchmark instance with its loss.</li>
+    <li>The readings follow the form: <span class="fn">readings.growth_readings</span> always; <span class="fn">disturbance_readings</span>, <span class="fn">ceiling_readings</span> or <span class="fn">tree_prior_readings</span> where the form has that part.</li>
+    <li><span class="fn">compare.compareNN</span> pairs an arm's rows with its control's (<span class="fn">Runs.against</span>), bootstraps by plot (<span class="fn">Runs.measures</span>, <span class="fn">bootstrap</span>), applies the no-harm bars (<span class="fn">harmed_bars</span>) and writes the verdict.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>Where things are</h2>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Module</th><th>Holds</th></tr></thead>
+    <tbody>
+      <tr><td><code>constants.py</code></td><td>every fixed number and name list, with the decision that set it</td></tr>
+      <tr><td><code>rules.py</code></td><td>the frame rules of a run (which optional inputs the tensors carry)</td></tr>
+      <tr><td><code>tensors.py</code></td><td>frame rows to the model's tensors; the event channels; the reference sizes</td></tr>
+      <tr><td><code>records.py</code></td><td>the table of every tree record that a slot reads for its neighbours</td></tr>
+      <tr><td><code>calibration.py</code></td><td>the constants fixed before training: growth coupling, crew misses, age tail</td></tr>
+      <tr><td><code>growth.py</code></td><td>the 21 growth forms, one class per family, behind one method <code>paths</code></td></tr>
+      <tr><td><code>model.py</code></td><td>encoder, prior, decoder and the joint density</td></tr>
+      <tr><td><code>posterior.py</code></td><td>the age grid, imputation, lineage draws, stand totals</td></tr>
+      <tr><td><code>benchmarks.py</code></td><td>the size and end benchmarks; the interval widths</td></tr>
+      <tr><td><code>scoring.py</code>, <code>age_scoring.py</code></td><td>benchmark scores, instance rows, the D93 design check; G1, G5 and the age baselines</td></tr>
+      <tr><td><code>readings.py</code></td><td>diagnostics of what a trained form does (D92 to D98)</td></tr>
+      <tr><td><code>compare.py</code></td><td>the registered comparisons of runs, D91 to D98</td></tr>
+      <tr><td><code>cli.py</code>, <code>folds.py</code></td><td>the command line; the plots of each fold</td></tr>
+      <tr><td><code>legacy.py</code></td><td>old names of tensors and parameters, so saved models keep loading</td></tr>
+      <tr><td><code>nimiwae_jax/</code> <span class="tag">before D99</span></td><td>the JAX trainer and its copy of the model; moves into the package next</td></tr>
+      <tr><td><code>nimiwae70_verify.py</code> <span class="tag">before D99</span></td><td>the 170 checks, still written against the old model</td></tr>
+      <tr><td><code>nimiwae70_cv_legacy.py</code> <span class="tag">before D99</span></td><td>the comparisons and rescorings of D74 to D90, and PyTorch training</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+</div>

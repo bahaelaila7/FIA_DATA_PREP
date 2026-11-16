@@ -6,7 +6,7 @@ from nimiwae import tensors, records, legacy
 data = sys.argv[1]; k = M.K_ + ['invyr']
 tr = pd.read_parquet(f'{data}/seq.parquet', filters=[('split', '==', 'train')])
 site = pd.read_parquet(f'{data}/site_refs.parquet'); ht = pd.read_parquet(f'{data}/ht_refs.parquet')
-plots = sorted(tr.plot_key.unique())[::3]
+keys = sorted(tr.plot_key.unique()); plots = keys[::max(len(keys) // 80, 1)][:80]              # 80 plots across the frame
 full = tr[tr.plot_key.isin(set(plots))].merge(ht, on=k, how='left')
 b = full.merge(site[k + ['a_obs']].rename(columns={'a_obs': 'anc_agedia'}), on=k, how='left')
 M.set_context(full); records.set_record_table(full)
@@ -24,3 +24,4 @@ for frame in frames.values():
         if not (same_vocab and same_rows): bad += 1; print('DIFFERS', sorted(frame), tag, 'vocabulary' if not same_vocab else 'row index')
     print(sorted(frame), 'trees', Bn['valid'].shape[0], 'tensors', len(Bn), flush=True)
 print('PORT CHECK tensors:', 'identical' if not bad else f'{bad} differences')
+sys.exit(1 if bad else 0)

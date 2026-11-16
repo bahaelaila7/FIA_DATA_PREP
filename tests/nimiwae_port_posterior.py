@@ -46,3 +46,4 @@ for name in sorted(only):
     to, tn = (torch.manual_seed(3), M.stand_totals(mo, b, n_draws=4, K=20))[1], (torch.manual_seed(3), P.stand_totals(mn, b, n_draws=4, K=20))[1]
     check(f'{name}: stand totals', frames_equal(to, tn))
 print('PORT CHECK posterior:', 'identical' if not bad else f'{bad} differences')
+sys.exit(1 if bad else 0)

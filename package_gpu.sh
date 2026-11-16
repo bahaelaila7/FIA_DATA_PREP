@@ -2,8 +2,9 @@
 # Bundle what a GPU machine needs for the D70 cross-validation; it needs no database. Usage: bash package_gpu.sh DATA_DIR OUT.tar
 set -euo pipefail
 DATA=$1; OUT=$2; W=$(mktemp -d); mkdir -p "$W/nimiwae70/data"
-cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py "$W/nimiwae70/"
+cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_cv_legacy.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py nimiwae_golden.py "$W/nimiwae70/"
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
+mkdir -p "$W/nimiwae70/nimiwae" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp tests/nimiwae_port_*.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
 cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"
 cat > "$W/nimiwae70/requirements.txt" <<R
 torch
@@ -119,6 +120,8 @@ case "$BK" in torch) ;; jax) O=${O}_jax; export XLA_PYTHON_CLIENT_PREALLOCATE=fa
   python -I nimiwae_jax/equivalence.py data | tail -1 || exit 1;;   # the JAX port must match PyTorch on this machine first
   *) echo "BACKEND must be torch or jax, not $BK"; exit 1;; esac
 python -I nimiwae70_verify.py data | tail -1 || exit 1
+python -I tests/nimiwae_port_tensors.py data . | tail -1 || exit 1     # D99: the verifier checks the code of before D99; the package must equal it on this frame
+python -I tests/nimiwae_port_model.py data . | tail -1 || exit 1
 python -I nimiwae70_cv.py --selftest || exit 1
 if [ -n "$TEST" ]; then
   [ "$TEST" = d85 ] || { echo "TEST must be d85, not $TEST"; exit 1; }

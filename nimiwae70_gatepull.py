@@ -16,7 +16,7 @@ Writes RUN/gatepull_e{epoch}.json: counts per fold and pooled (pooled share = su
 import sys, os, json, argparse, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, pandas as pd, torch
-import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv as C, nimiwae70_score as S
+import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv_legacy as C, nimiwae70_score as S
 
 CUTS = (-1.0, -2.0, -3.0)
 CONTROLS = 2000                   # D84: non-pulled late large debuts kept per fold as the comparison set
