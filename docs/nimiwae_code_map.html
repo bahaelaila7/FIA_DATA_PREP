@@ -51,7 +51,7 @@ td:first-child { white-space: nowrap; }
 <div class="page">
 <header>
   <h1>NIMIWAE code map</h1>
-  <p class="lead">Three paths through the code, drawn as the functions a call goes through. Names are <code>module.function</code> inside the <code>nimiwae/</code> package, so each step can be opened in the editor. State of 16 Nov 2026 (DECISIONS D99 am. 5).</p>
+  <p class="lead">Three paths through the code, drawn as the functions a call goes through. Names are <code>module.function</code> inside the <code>nimiwae/</code> package, so each step can be opened in the editor. State of 16 Nov 2026 (DECISIONS D99 am. 7).</p>
   <div class="key">
     <span><i class="swatch"></i> in the package</span>
     <span><i class="swatch old"></i> code from before D99, still called</span>
@@ -63,14 +63,14 @@ td:first-child { white-space: nowrap; }
   <h2>1. One run: train a fold, score its checkpoints</h2>
   <figure>
     <div class="scroll">
-    <svg viewBox="0 0 960 330" role="img" aria-label="A run goes from the command through cli.run to the JAX trainer; after every epoch cli.after_epoch measures the bound and, at a checkpoint, scores the model and saves it.">
+    <svg viewBox="0 0 960 330" role="img" aria-label="A run goes from the command through cli.run to the trainer; after every epoch cli.after_epoch measures the bound and, at a checkpoint, scores the model and saves it.">
       <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
       <rect class="box" x="20" y="20" width="170" height="44" rx="4"/><text x="105" y="47" text-anchor="middle">nimiwae70_cv.py</text>
       <rect class="box" x="240" y="20" width="130" height="44" rx="4"/><text x="305" y="47" text-anchor="middle">cli.main</text>
       <rect class="box" x="440" y="20" width="220" height="44" rx="4"/><text x="550" y="47" text-anchor="middle">cli.run</text>
       <rect class="box" x="740" y="20" width="200" height="44" rx="4"/><text x="840" y="47" text-anchor="middle">folds.split_plots</text>
       <rect class="old" x="200" y="120" width="210" height="44" rx="4"/><text x="305" y="147" text-anchor="middle">nimiwae70_cv_legacy.py</text>
-      <rect class="old" x="440" y="120" width="220" height="44" rx="4"/><text x="550" y="147" text-anchor="middle">nimiwae_jax.train.train</text>
+      <rect class="box" x="440" y="120" width="220" height="44" rx="4"/><text x="550" y="147" text-anchor="middle">jax.train.train</text>
       <rect class="box" x="440" y="236" width="220" height="44" rx="4"/><text x="550" y="263" text-anchor="middle">cli.after_epoch</text>
       <rect class="box" x="740" y="170" width="200" height="34" rx="4"/><text x="840" y="192" text-anchor="middle">cli.bound</text>
       <rect class="box" x="740" y="226" width="200" height="34" rx="4"/><text x="840" y="248" text-anchor="middle">scoring.completion</text>
@@ -94,13 +94,13 @@ td:first-child { white-space: nowrap; }
       <text class="note" x="20" y="238">written by after_epoch:</text>
     </svg>
     </div>
-    <figcaption>The trainer is still the JAX port written against the old model; everything it hands back is scored by the package. Options decided before D91 are passed to the old command untouched.</figcaption>
+    <figcaption>Training runs in JAX on a Flax twin of the model; the trainer copies the averaged weights back into the PyTorch model, which does all the scoring. Options decided before D91 are passed to the old command untouched.</figcaption>
   </figure>
   <ol class="chain">
     <li><span class="fn">cli.main</span> reads the options; <span class="fn">cli.is_legacy</span> decides whether the old command takes the call.</li>
     <li><span class="fn">cli.run</span> writes the run's record (<code>q.json</code>), splits the plots (<span class="fn">folds.split_plots</span>) and sets the record table (<span class="fn">records.set_record_table</span>).</li>
-    <li><span class="fn">nimiwae_jax.train.train</span> trains; after each epoch it calls <span class="fn">after_epoch</span> (inside <span class="fn">cli.run</span>) with the averaged model.</li>
-    <li><span class="fn">cli.package_model</span> turns that model into the package's (<span class="fn">legacy.translate_state</span>); <span class="fn">cli.bound</span> gives the curve point.</li>
+    <li><span class="fn">jax.train.train</span> builds the tensors, fixes the constants (<span class="fn">calibration.calibrate_*</span>), copies the model into Flax (<span class="fn">jax.weights.from_torch</span>) and runs <span class="fn">train_step</span>; after each epoch it calls <span class="fn">after_epoch</span> (inside <span class="fn">cli.run</span>) with the averaged model.</li>
+    <li><span class="fn">cli.bound</span> gives the curve point on plots held aside from fitting.</li>
     <li>At a checkpoint: <span class="fn">scoring.completion</span> and <span class="fn">age_scoring.age_scores</span>, then the model is saved. Path 2 shows what a score goes through.</li>
   </ol>
 </section>
@@ -215,10 +215,11 @@ td:first-child { white-space: nowrap; }
       <tr><td><code>scoring.py</code>, <code>age_scoring.py</code></td><td>benchmark scores, instance rows, the D93 design check; G1, G5 and the age baselines</td></tr>
       <tr><td><code>readings.py</code></td><td>diagnostics of what a trained form does (D92 to D98)</td></tr>
       <tr><td><code>compare.py</code></td><td>the registered comparisons of runs, D91 to D98</td></tr>
+      <tr><td><code>jax/</code></td><td>the Flax twin of the model and its growth forms, the trainer, the weight transfer, the PyTorch = JAX test</td></tr>
+      <tr><td><code>training.py</code></td><td>the practice copies of the predictive term; resuming a run exactly</td></tr>
       <tr><td><code>cli.py</code>, <code>folds.py</code></td><td>the command line; the plots of each fold</td></tr>
       <tr><td><code>legacy.py</code></td><td>old names of tensors and parameters, so saved models keep loading</td></tr>
-      <tr><td><code>nimiwae_jax/</code> <span class="tag">before D99</span></td><td>the JAX trainer and its copy of the model; moves into the package next</td></tr>
-      <tr><td><code>nimiwae70_verify.py</code> <span class="tag">before D99</span></td><td>the 170 checks, still written against the old model</td></tr>
+      <tr><td><code>nimiwae70_verify.py</code> <span class="tag">before D99</span></td><td>the 170 checks, still written against the old model (<code>nimiwae56.py</code>, <code>nimiwae70.py</code>); the package is held equal to it by <code>tests/nimiwae_port_*.py</code></td></tr>
       <tr><td><code>nimiwae70_cv_legacy.py</code> <span class="tag">before D99</span></td><td>the comparisons and rescorings of D74 to D90, and PyTorch training</td></tr>
     </tbody>
   </table>
