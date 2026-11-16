@@ -1,7 +1,7 @@
 """The command line of the cross-validation (nimiwae70_cv.py keeps its name and its options).
 
     one run       --data DATA --out OUT/RUN --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --growth FORM [frame rules] --ckpts 12,24,..
-                  trains with the JAX trainer, tracks the bound on held-aside plots, scores every checkpoint; the same command resumes
+                  trains (nimiwae/jax/train.py), tracks the bound on held-aside plots, scores every checkpoint; the same command resumes
     rescoring     --data DATA --rescore91 OUT/RUN     instance rows of every benchmark on all held plots, 3 scoring seeds, and the readings
                   --data DATA --rescore93 OUT/RUN     the same on the held and the VAL plots, with the design check (the D93 ruler)
     comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98
@@ -11,14 +11,14 @@ What was decided before D91 (the comparisons of D74 - D90, their rescorings, --s
 unchanged, to the command of that time (LEGACY_COMMAND)."""
 import argparse, json, os, signal, sys, time
 import numpy as np, pandas as pd, torch
-from . import compare, legacy, readings, records, scoring
+from . import compare, readings, records, scoring
 from .age_scoring import age_scores
 from .constants import TREE_KEY
 from .folds import N_FOLDS, split_plots
 from .growth import FORMS, DISTURBED_FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, EVENT_FLAG_FORMS
-from .model import architecture_off_default, model_from_config
 from .rules import frame_rules
 from .tensors import build_tensors, subset
+from .training import Stopped
 
 REPOSITORY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEGACY_COMMAND = os.path.join(REPOSITORY, 'nimiwae70_cv_legacy.py')
@@ -92,15 +92,6 @@ def bound(model, batch, K, device, batch_size=512):
     return total / n, torch.cat(effective).median().item()
 
 
-def package_model(trained):
-    """the trainer's PyTorch model (legacy names) as the package's, on the same device"""
-    random_state = torch.get_rng_state()                  # building a model draws initial values: the curve's draws must not depend on it
-    model = model_from_config(trained.vocab, trained.cfg)
-    torch.set_rng_state(random_state)
-    model.load_state_dict(legacy.translate_state(trained.state_dict(), trained.cfg.get('growth', 'flex')))
-    return model.to(next(trained.parameters()).device).eval()
-
-
 def _held(data, fold, with_heights=True, splits=('train',)):
     """the frame rows of the splits, and the plot keys the fold holds out"""
     rows = pd.read_parquet(f'{data}/seq.parquet', filters=[('split', 'in', list(splits))])
@@ -126,8 +117,8 @@ def run(a):
 
     rows, (held_plots, monitor_plots, fit_plots) = _held(a.data, a.fold, with_heights=bool(a.d74))
     site, planted, site_old = (pd.read_parquet(f'{a.data}/{name}.parquet') for name in ('site_refs', 'planted_refs', 'site_refs_d70'))
-    import nimiwae56, nimiwae70, nimiwae_jax.train as trainer       # the trainer is the JAX port of the model of before D99 (it builds its own tensors)
-    if a.pool: nimiwae56.set_context(rows); records.set_record_table(rows)       # every tree reads its subplot's other records, in fit, monitor and held plots alike
+    from .jax import train as trainer                     # imported here: rescoring and comparing need no JAX
+    if a.pool: records.set_record_table(rows)             # every tree reads its subplot's other records, in fit, monitor and held plots alike
     held, monitor, fit = (rows[rows.plot_key.isin(set(plots))] for plots in (held_plots, monitor_plots, fit_plots))
     if a.d74 and a.age:                                   # anchors on fit plots only: held anchors are the G1 truth
         fit = fit.merge(site[VISIT + ['a_obs']].rename(columns={'a_obs': 'anc_agedia'}), on=VISIT, how='left')
@@ -150,11 +141,11 @@ def run(a):
     def write_once(name, content):
         if not os.path.exists(f'{folder}/{name}'): json.dump(content, open(f'{folder}/{name}', 'w'), indent=1)
 
-    def after_epoch(epoch, trained, history):
+    def after_epoch(epoch, model, history):
         """the bound on held-aside plots; at a checkpoint the scores and the saved model"""
         if epoch % a.curve_every and epoch not in checkpoints: return
-        trained.eval()
-        model, vocabulary = package_model(trained), trained.vocab
+        model.eval()
+        vocabulary = model.vocabulary
         if not curve_batches:                             # the bounds are taken without anchor terms, on fit plots as on monitor plots
             curve_batches.update(monitor=build_tensors(monitor_sample, vocabulary)[0], fit=build_tensors(fit_sample.drop(columns=['anc_agedia'], errors='ignore'), vocabulary)[0])
         device = next(model.parameters()).device
@@ -178,8 +169,8 @@ def run(a):
             scores[str(epoch)] = result
             json.dump(scores, open(f'{folder}/scores.json', 'w'), indent=1, default=float)
             log(f'scored epoch {epoch} in {time.time() - started:.0f} s: {json.dumps(result, default=float)[:300]}')
-            torch.save(dict(state={name: t.cpu() for name, t in trained.state_dict().items()}, vocab=vocabulary, cfg=trained.cfg), f'{folder}/model_e{epoch}.pt')
-        trained.train()
+            torch.save(dict(state={name: t.cpu() for name, t in model.state_dict().items()}, vocab=vocabulary, cfg=model.config), f'{folder}/model_e{epoch}.pt')
+        model.train()
         if str(a.device).startswith('cuda'): torch.cuda.empty_cache()      # PyTorch keeps freed scoring memory otherwise; JAX and other runs share the card
 
     if str(a.device).startswith('cuda'):                  # refuse to start on a card without room rather than fail at a checkpoint
@@ -189,10 +180,10 @@ def run(a):
         if free < needed: log(f'not started: {free:.1f} GB free on the GPU, {needed:g} needed. Wait for the other run, or lower NIMIWAE_MIN_FREE_GB'); sys.exit(1)
     started = time.time()
     try:
-        trainer.train(fit, epochs=max(checkpoints), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=log, age=bool(a.age), device=a.device, opt_name='sf',
-                      on_epoch=after_epoch, q=record['q'], flow=record['flow'], d74=bool(a.d74), state_path=state_path, d76=bool(a.d76), arch=None, d85=bool(a.d85),
-                      **({'frame': frame} if frame else {}), **({'growth': a.growth} if a.growth != 'flex' else {}), **({'pred': True} if a.pred else {}), stop=stop)
-    except nimiwae70.Stopped as stopped:
+        trainer.train(fit, epochs=max(checkpoints), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=log, age=bool(a.age), device=a.device,
+                      on_epoch=after_epoch, q=record['q'], flow=record['flow'], d74=bool(a.d74), state_path=state_path, d76=bool(a.d76), d85=bool(a.d85),
+                      frame=frame or None, growth=a.growth, pred=bool(a.pred), stop=stop)
+    except Stopped as stopped:
         print(f'stopped on request after epoch {stopped.args[0]}: rerun the same command to resume', flush=True); sys.exit(STOPPED)
     json.dump(dict(seconds=time.time() - started), open(f'{folder}/done.json', 'w'))
     log(f'done {time.time() - started:.0f} s')

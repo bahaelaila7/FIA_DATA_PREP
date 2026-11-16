@@ -1,0 +1,200 @@
+"""The Flax model against the PyTorch model it mirrors: one set of weights in both and the same noise; then the log weights, the DReG
+log weights, the draws and both gradient sets (bound -> generative side, DReG -> proposal) must agree, and the weights must survive the
+round trip. Also the predictive score (D93).
+
+    python -I nimiwae_jax/equivalence.py DATA      a real batch from the frame, every configuration the cross-validation trains"""
+import json, math, sys
+import numpy as np, pandas as pd, torch
+import jax, jax.numpy as jnp
+from flax import nnx
+from . import train, weights
+from .. import calibration, records
+from ..constants import TREE_KEY, LATENT_DIM, MAX_SLOTS, ABSENCE
+from ..growth import FORMS, CEILING_FORMS, TREE_PRIOR_FORMS
+from ..model import make_model, model_from_config
+from ..tensors import build_tensors
+from ..training import practice_tensors
+
+VISIT = TREE_KEY + ['invyr']
+COUPLING = dict(delta={str(c): -0.17 for c in (1, 2, 3)} | {'4': -0.10, '5': -0.07}, w={str(c): 0.9 for c in (1, 2, 3)} | {'4': 1.0, '5': 1.0}, m={str(c): -2.0 for c in range(1, 6)})
+CONSTANTS = dict(age_coupling=COUPLING, miss_eps=0.05, miss_rho=0.4, age_tail=dict(N=0.9, P=0.7))      # non-trivial values of every calibrated constant
+
+
+def _relative(a, b):
+    a, b = np.asarray(a, np.float64), np.asarray(b, np.float64)
+    return float(np.max(np.abs(a - b)) / (np.max(np.abs(b)) + 1e-12))
+
+
+def _noise(torch_model, n, K, seed):
+    """the noise PyTorch's joint draws, in its order: the latent's, the disturbance latent's, the tree effects'"""
+    torch.manual_seed(seed)
+    noise = torch.randn(K, n, LATENT_DIM)
+    if torch_model.disturbance is not None: noise = torch.cat([noise, torch.randn(K, n, MAX_SLOTS)], -1)
+    if torch_model.n_effects: noise = torch.cat([noise, torch.randn(K, n, torch_model.n_effects)], -1)
+    return jnp.asarray(noise.numpy())
+
+
+def _split_parameters(torch_model):
+    proposal = {id(p) for p in torch_model.encoder_parameters()}
+    named = list(torch_model.named_parameters())
+    return [(n, p) for n, p in named if id(p) not in proposal], [(n, p) for n, p in named if id(p) in proposal]
+
+
+def check(torch_model, batch, K=4, seed=0, log=print):
+    """-> the largest relative differences; 'pass' when all are within float32 noise"""
+    torch_model.eval()
+    model = weights.from_torch(torch_model)
+    noise = _noise(torch_model, batch['valid'].shape[0], K, seed)
+    torch.manual_seed(seed)
+    out = torch_model.joint(batch, K, dreg=True)                  # its first random draws are exactly `noise`
+    on_device, tables = train.to_device(batch), train.record_tables(torch_model)
+    graph, parameters, rest = nnx.split(model, nnx.Param, ...)
+    joint = lambda p: nnx.merge(graph, p, rest).joint(on_device, noise, tables)
+    log_weight, log_weight_dreg, z = jax.jit(joint)(parameters)
+    result = dict(z=_relative(z, out['z'].detach()), lw=_relative(log_weight, out['log_weight'].detach()), lw_dreg=_relative(log_weight_dreg, out['log_weight_dreg'].detach()))
+    # PyTorch's gradients, as a training step takes them
+    generative, proposal = _split_parameters(torch_model)
+    bound = -(torch.logsumexp(out['log_weight'], 0) - math.log(K)).mean()
+    dreg = -(torch.softmax(out['log_weight'], 0).detach() ** 2 * out['log_weight_dreg']).sum(0).mean()
+    gradients = dict(zip([n for n, _ in generative + proposal],
+                         list(torch.autograd.grad(bound, [p for _, p in generative], retain_graph=True, allow_unused=True)) + list(torch.autograd.grad(dreg, [p for _, p in proposal], allow_unused=True))))
+    # JAX's, through the training step's own routing
+    (lw, lwd), vjp = jax.vjp(lambda p: joint(p)[:2], parameters)
+    w = jax.nn.softmax(lw, 0)
+    (bound_gradient,) = vjp((-w / lw.shape[1], jnp.zeros_like(lwd)))
+    (dreg_gradient,) = vjp((jnp.zeros_like(lw), -w ** 2 / lw.shape[1]))
+    ours = weights.torch_layout(nnx.merge(graph, train.route(bound_gradient, dreg_gradient), rest), torch_model)
+    worst, worst_name, unused_zero = 0.0, None, True
+    for name, gradient in gradients.items():
+        if name not in ours: continue                             # log_sd_ht under the t height model
+        if gradient is None: unused_zero &= float(np.abs(ours[name]).max()) == 0.0; continue
+        difference = _relative(ours[name], gradient.numpy())
+        if difference > worst: worst, worst_name = difference, name
+    result.update(grad=worst, grad_worst=worst_name, unused_zero=unused_zero)
+    copy = model_from_config(torch_model.vocabulary, torch_model.config)
+    weights.to_torch(model, copy)
+    result['roundtrip'] = max(_relative(copy.state_dict()[n].numpy(), p.detach().numpy()) for n, p in torch_model.named_parameters() if n in ours)
+    result['pass'] = bool(max(result['z'], result['lw'], result['lw_dreg']) < 1e-4 and result['grad'] < 5e-3 and unused_zero and result['roundtrip'] == 0.0)
+    log(json.dumps(result))
+    return result
+
+
+def perturbed(torch_model, seed=1):
+    """zero-initialised parameters moved off zero so that the check exercises them: flow weights by 0.02 (a trained flow's last layers
+    average |w| ~ 0.004; at 0.2 the splines are too steep to invert stably), others by 0.2; the gate of the disturbance latent and the tree
+    effects set so that both sides of each are compared"""
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        for name, p in torch_model.named_parameters():
+            if name.startswith('flow.'): p.add_(0.02 * torch.randn(p.shape, generator=g))
+            elif p.abs().sum() == 0: p.add_(0.2 * torch.randn(p.shape, generator=g))
+        if torch_model.disturbance is not None: torch_model.disturbance.posterior[-1].bias[0] = -0.3      # about 4 in 10 draws disturbed
+        if torch_model.n_effects: torch_model.growth.effect_posterior.bias[:torch_model.n_effects] = torch.tensor([0.4, -0.6, 0.3][:torch_model.n_effects])
+        if torch_model.growth_name in TREE_PRIOR_FORMS: torch_model.growth.response.weight.add_(0.3 * torch.randn(torch_model.growth.response.weight.shape, generator=g))
+    return torch_model
+
+
+def check_predictive(torch_model, copies, K=4, seed=0, log=print):
+    """D93: the predictive score of practice copies and its gradient to the generative parameters, PyTorch (from its joint) against JAX"""
+    torch_model.eval()
+    model, n = weights.from_torch(torch_model), copies['valid'].shape[0]
+    noise = _noise(torch_model, n, K, seed)
+    torch.manual_seed(seed)
+    out = torch_model.joint(copies, K, dreg=True)
+    w = torch.softmax(out['log_weight'], 0)[..., None]
+    log_dia = torch.log(out['dia'].clamp(min=1e-3))
+    mean = (w * log_dia).sum(0)
+    squared = (log_dia - mean[None]) ** 2
+    variance = (w * squared).sum(0) + (w ** 2).sum(0) * squared.mean(0) + copies['hidden_dia_variance'] + torch.exp(2 * torch_model.log_sd_dia.detach())
+    size = -0.5 * ((copies['hidden_log_dia'] - mean) ** 2 / variance + torch.log(variance) + math.log(2 * math.pi)) * copies['hidden_dia_mask']
+    p_exists = (w * out['exists']).sum(0).clamp(1e-4, 1 - 1e-4)
+    existence = (copies['hidden_existence'] * torch.log(p_exists) + (1 - copies['hidden_existence']) * torch.log1p(-p_exists)) * copies['hidden_existence_mask']
+    score = (size + existence).sum(-1)
+    generative, _ = _split_parameters(torch_model)
+    theirs = dict(zip([n_ for n_, _ in generative], torch.autograd.grad(score.mean(), [p for _, p in generative], allow_unused=True)))
+    on_device, tables = train.to_device(copies), train.record_tables(torch_model)
+    graph, parameters, rest = nnx.split(model, nnx.Param, ...)
+    ours_score = train.predictive_score(model, on_device, noise, tables)
+    gradient = jax.grad(lambda p: train.predictive_score(nnx.merge(graph, p, rest), on_device, noise, tables).mean())(parameters)
+    ours = weights.torch_layout(nnx.merge(graph, gradient, rest), torch_model)
+    # a gradient agrees when its relative difference is small, or its absolute difference is below the float32 floor of this sum (1e-5 of
+    # the largest gradient entry): parameters whose contributions cancel have gradients near 0 and no stable relative error
+    largest = max(float(g.abs().max()) for g in theirs.values() if g is not None)
+    worst, worst_name = 0.0, None
+    for name, g in theirs.items():
+        if name not in ours or g is None: continue
+        difference = min(_relative(ours[name], g.numpy()), float(np.abs(np.asarray(ours[name], np.float64) - g.numpy()).max()) / (1e-5 * largest) * 5e-3)
+        if difference > worst: worst, worst_name = difference, name
+    result = dict(score=_relative(ours_score, score.detach()), grad=worst, grad_worst=worst_name, mean_score=float(np.asarray(ours_score).mean()),
+                  hidden_sizes=int(copies['hidden_dia_mask'].sum()), hidden_existence=int(copies['hidden_existence_mask'].sum()))
+    result['pass'] = bool(result['score'] < 2e-4 and result['grad'] < 5e-3)
+    log(json.dumps(result))
+    return result
+
+
+def main(data):
+    """every configuration on a real batch: trees of a few TRAIN plots with linked site trees, heights and anchors attached as a run does"""
+    rows = pd.read_parquet(f'{data}/seq.parquet', filters=[('split', '==', 'train')])
+    site, heights = pd.read_parquet(f'{data}/site_refs.parquet'), pd.read_parquet(f'{data}/ht_refs.parquet')
+    plots = site.merge(rows[VISIT + ['plot_key']].drop_duplicates(VISIT), on=VISIT).plot_key.drop_duplicates().sample(40, random_state=0)
+    full = rows[rows.plot_key.isin(set(plots))].merge(heights, on=VISIT, how='left')
+    sample = full.merge(site[VISIT + ['a_obs']].rename(columns={'a_obs': 'anc_agedia'}), on=VISIT, how='left')
+    sample = sample.merge(sample[TREE_KEY].drop_duplicates().sample(n=300, random_state=0), on=TREE_KEY)
+    records.set_record_table(full)
+    ok = True
+
+    def built(frame=None, constants=CONSTANTS):
+        """the batch and the vocabulary under frame rules, with the calibrated constants applied through the vocabulary"""
+        _, vocabulary, _ = build_tensors(sample, frame=frame)
+        vocabulary.update(constants)
+        return build_tensors(sample, vocabulary)[0], vocabulary
+
+    def run(label, vocabulary, batch, **options):
+        nonlocal ok
+        torch.manual_seed(0)
+        print(label + ':', end=' ')
+        ok &= check(perturbed(make_model(vocabulary, **{'age': True, 'q': 'flow', 'height': 't', **options})), batch)['pass']
+    batch, vocabulary = built(constants=dict(age_coupling=COUPLING, miss_eps=0.05))
+    print(f'batch: {batch["valid"].shape[0]} trees, {int(batch["has_anchor"].sum())} anchors, {int((batch["age_prior_shift"] != 0).sum())} coupled, '
+          f'{int((batch["height_method"] == 1).sum())} visual heights, {int((batch["miss_keep"] < 1).sum())} crew-miss slots')
+    for age, q, height in ((True, 'gauss', 'gauss'), (True, 'flow', 'gauss'), (True, 'gauss', 't'), (True, 'flow', 't'), (False, 'gauss', 't'), (False, 'flow', 'gauss')):
+        run(f'age {age}, q {q}, height {height}', vocabulary, batch, age=age, q=q, height=height)
+    # branches this batch lacks: moved trees (no cause hazard) and the benchmark-only interval mode
+    forced = {name: t.clone() for name, t in batch.items()}
+    forced['moved'][:20] = 1
+    unrecorded = ((forced['recorded'] == 0) & (forced['sampled'] > 0) & (forced['valid'] > 0)).nonzero()[:30]
+    forced['absence'][unrecorded[:, 0], unrecorded[:, 1]] = ABSENCE['interval']
+    forced['log_lower_limit'][unrecorded[:, 0], unrecorded[:, 1]] = 0.0
+    for q in ('gauss', 'flow'): run(f'forced branches (20 moved, 30 interval slots), q {q}', vocabulary, forced, q=q)
+    batch85, vocabulary85 = built()
+    for q in ('gauss', 'flow'):
+        run(f'D85 ({int(batch85["miss_eligible"].sum())} eligible slots, tail widths {sorted(set(batch85["age_lower_tail"].tolist()))}), q {q}', vocabulary85, batch85, q=q)
+    if 'd90_cut' in rows.columns:                    # the frame rules and the growth forms, when the frame has their columns
+        P = dict(d90=True, pool=True, nohand=True)
+        for frame in (dict(d90=True, nbfate=True), P, dict(d90=True, nbfate=True, pool=True), dict(P, plotpool=True)):
+            b, v = built(frame)
+            run(f'frame {sorted(frame)} ({b["covariates"].shape[-1]} covariates)', v, b)
+        b, v = built(dict(d90=True, nbfate=True, pool=True))
+        for form in ('cr', 'cfc', 'crx', 'cfcx', 'cft', 'cftx'): run(f'growth {form} (pool + nbfate)', v, b, growth=form)
+        b, v = built(dict(P, evt=True))
+        for form in ('crp', 'cfp', 'cre', 'cfe'): run(f'growth {form} (event flag on {float(b["event_flag"].sum() / b["valid"].sum()):.2f} of slots)', v, b, growth=form)
+        trigger_batch, trigger_vocabulary = built(dict(P, trig=True))
+        for form in ('crd', 'cfd'): run(f'growth {form} (the disturbance latent)', trigger_vocabulary, trigger_batch, growth=form)
+        b, v = built(dict(P, trig=True, ceil=True))
+        for form in CEILING_FORMS: run(f'growth {form} (one ceiling per tree)', v, b, growth=form)
+        b, v = built(dict(P, hier=True))
+        for form in TREE_PRIOR_FORMS: run(f'growth {form} (a prior over trees)', v, b, growth=form)
+        if 'ev_d_yr' in rows.columns:
+            b, v = built(dict(P, evyr=True))
+            for form in ('crx', 'cfcx', 'cftx'): run(f'growth {form} + event years ({b["covariates"].shape[-1]} covariates)', v, b, growth=form)
+        for label, (b, v), form in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd'), ('with the plot level', built(dict(P, plotpool=True)), 'flex')):
+            copies = practice_tensors(full, v, log=lambda *x: None)
+            torch.manual_seed(0)
+            print(f'predictive score {label}, {copies["valid"].shape[0]} practice copies:', end=' ')
+            ok &= check_predictive(perturbed(make_model(v, age=True, q='flow', height='t', growth=form)), copies)['pass']
+    print('equivalence', 'PASS' if ok else 'FAIL')
+    return ok
+
+
+if __name__ == '__main__':
+    sys.exit(0 if main(sys.argv[1]) else 1)
