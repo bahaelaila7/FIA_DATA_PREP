@@ -94,7 +94,9 @@ def bound(model, batch, K, device, batch_size=512):
 
 def package_model(trained):
     """the trainer's PyTorch model (legacy names) as the package's, on the same device"""
+    random_state = torch.get_rng_state()                  # building a model draws initial values: the curve's draws must not depend on it
     model = model_from_config(trained.vocab, trained.cfg)
+    torch.set_rng_state(random_state)
     model.load_state_dict(legacy.translate_state(trained.state_dict(), trained.cfg.get('growth', 'flex')))
     return model.to(next(trained.parameters()).device).eval()
 
