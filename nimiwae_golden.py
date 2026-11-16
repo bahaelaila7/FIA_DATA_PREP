@@ -40,6 +40,7 @@ CP = dict(delta={str(c): -0.17 for c in (1, 2, 3)} | {'4': -0.10, '5': -0.07}, w
 CONST = dict(age_coupling=CP, miss_eps=0.05, miss_rho=0.4, age_tail=dict(N=0.9, P=0.7))    # non-trivial calibrated constants, as the equivalence test
 SKIP = ('run.log', 'done.json', 'q.json', 'model_e60.pt')         # not results (logs, timings) or inputs written by this script
 TIME_KEYS = ('seconds', 'time', 'elapsed')
+COMMAND = 'nimiwae70_cv.py'                                       # --legacy: the command of before D99 (nimiwae70_cv_legacy.py)
 
 
 def cut_data(src, dst, n_train=240, n_val=80):
@@ -73,8 +74,10 @@ def _perturb(m, seed=1):
     return m
 
 
-def make_models(data, out, names=None):
-    """every run's and variant's model: the arrays -> OUT/models/NAME.npz, and (runs) the model as a checkpoint -> OUT/runs/NAME/f0_age1"""
+def make_models(data, out, names=None, package=False):
+    """every run's and variant's model: the arrays -> OUT/models/NAME.npz, and (runs) the model as a checkpoint -> OUT/runs/NAME/f0_age1.
+    package: the same parameters (the old model's, through the rename table) in the package's model on the package's tensors; its arrays
+    are saved under the old names. Its initial values are not compared (D99 am. 4): the `init/` arrays are the old model's."""
     import torch, pandas as pd
     sys.path.insert(0, HERE)
     import nimiwae56 as M, nimiwae70 as A
@@ -94,16 +97,29 @@ def make_models(data, out, names=None):
         torch.manual_seed(0); m = A.make_model(v, growth=growth, **{'age': True, 'q': 'flow', 'height': 't', **kw})
         arr = {f'init/{n}': t.detach().numpy().copy() for n, t in m.state_dict().items()}
         _perturb(m); m.eval()
+        old_name = {n: n for n in m.state_dict()}
+        if package:                                               # the same parameters in the package's model, on the package's tensors
+            from nimiwae import tensors, records, legacy, model as package_model, posterior
+            records.set_record_table(full)
+            new = package_model.make_model(v, growth=growth, **{'age': True, 'q': 'flow', 'height': 't', **kw}); new.eval()
+            new.load_state_dict(legacy.translate_state(m.state_dict(), growth))
+            old_name = {legacy.parameter_name(n, growth): n for n in m.state_dict()}
+            assert new.config == m.cfg, 'the package records another configuration'
+            m, B = new, tensors.build_tensors(b, dict(v))[0]
         torch.manual_seed(0); o = m.joint(B, 4, dreg=True)
+        if package: o = {old: o[new_key] for old, new_key in legacy.JOINT_KEYS.items() if new_key in o}
         arr.update({f'joint/{n}': t.detach().numpy() for n, t in o.items() if torch.is_tensor(t)})
         loss = -(torch.logsumexp(o['lw'], 0) - math.log(4)).mean() - (torch.softmax(o['lw'], 0).detach() ** 2 * o['lw_dreg']).sum(0).mean()
         loss.backward()
-        arr.update({f'grad/{n}': p.grad.numpy() for n, p in m.named_parameters() if p.grad is not None})
-        if m.cfg['age']:
+        arr.update({f'grad/{old_name[n]}': p.grad.numpy() for n, p in m.named_parameters() if p.grad is not None})
+        if kw.get('age', True):
             torch.manual_seed(2)
-            with torch.no_grad(), A.AgeGrid(m, M.sub(B, slice(0, 64)), K=4, G=5) as ag: arr['grid/lw'] = ag.log_weights().numpy()
+            if package:
+                with torch.no_grad(), posterior.AgeGrid(m, tensors.subset(B, slice(0, 64)), K=4, G=5) as ag: arr['grid/lw'] = ag.log_weights().numpy()
+            else:
+                with torch.no_grad(), A.AgeGrid(m, M.sub(B, slice(0, 64)), K=4, G=5) as ag: arr['grid/lw'] = ag.log_weights().numpy()
         np.savez(f'{out}/models/{name}.npz', **arr)
-        if name in RUNS:
+        if name in RUNS and not package:                          # the checkpoints are the reference's (old names), for every take
             d = f'{out}/runs/{name}/f0_age1'; os.makedirs(d, exist_ok=True)
             torch.save(dict(vocab=v, cfg=m.cfg, state=m.state_dict()), f'{d}/model_e60.pt')
             q = dict(q='flow', flow=m.cfg['flow'], d74=True, backend='jax', d76=True, d85=True, frame=dict(frame))
@@ -115,7 +131,7 @@ def make_models(data, out, names=None):
 def _cli(args, log):
     """one command-line call, one thread; -> (exit code, number of tracebacks)"""
     env = dict(os.environ, OMP_NUM_THREADS='1', MKL_NUM_THREADS='1', XLA_PYTHON_CLIENT_PREALLOCATE='false')
-    with open(log, 'w') as f: rc = subprocess.run([sys.executable, '-I', f'{HERE}/nimiwae70_cv.py'] + args, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
+    with open(log, 'w') as f: rc = subprocess.run([sys.executable, '-I', f'{HERE}/{COMMAND}'] + args, stdout=f, stderr=subprocess.STDOUT, env=env).returncode
     return rc, open(log).read().count('Traceback')
 
 
@@ -157,11 +173,11 @@ def make_compare(out):
         assert rc == 0 and tb == 0, f'{c[0]} failed: {out}/log/{c[0][2:]}.log'
 
 
-def make_train(data, out, jobs, backend):
+def make_train(data, out, jobs, backend, names=None):
     """one short epoch of every form through the command line (checkpoint scoring included)"""
     os.makedirs(f'{out}/log', exist_ok=True); tasks, seen = [], set()
     for name, (growth, frame) in RUNS.items():
-        if (growth, tuple(sorted(frame))) in seen: continue
+        if (growth, tuple(sorted(frame))) in seen or (names and name not in names): continue
         seen.add((growth, tuple(sorted(frame))))
         fl = [x for r in sorted(frame) if r not in ('ceil', 'hier') for x in (f'--{r}', '1')]      # ceil / hier follow the form
         args = ['--data', data, '--out', f'{out}/train_{backend}/{name}', '--fold', '0', '--age', '1', '--q', 'flow', '--d74', '1', '--d76', '1', '--trees', '150',
@@ -214,9 +230,10 @@ def _delta(a, b):
     return abs(a - b), abs(a - b) / (abs(a) + 1e-12)
 
 
-def diff(ref, new, tol=0.0, tol_jax=1e-3, log=print):
+def diff(ref, new, tol=0.0, tol_jax=1e-3, tol_grad=None, log=print):
     """every result file of REF against the same file of NEW -> number of files that differ by more than the tolerance (relative; 0 = bit
-    for bit). Files under train_jax are held to tol_jax. A file missing in NEW, or with other keys, differs."""
+    for bit). Files under train_jax are held to tol_jax; with tol_grad the gradients (`grad/` arrays) are held to it instead of tol
+    (D99 am. 4). A file missing in NEW, or with other keys, differs."""
     bad, n = 0, 0
     for root, _, files in sorted(os.walk(ref)):
         for f in sorted(files):
@@ -227,8 +244,9 @@ def diff(ref, new, tol=0.0, tol_jax=1e-3, log=print):
             a, b = _load(f'{root}/{f}'), _load(f'{new}/{rel}')
             if a.keys() != b.keys():
                 bad += 1; log(f'KEYS     {rel}: only in the reference {sorted(a.keys() - b.keys())[:5]}, only in the new {sorted(b.keys() - a.keys())[:5]}'); continue
-            worst = max(((*_delta(a[k], b[k]), k) for k in a), key=lambda x: x[1], default=(0.0, 0.0, None))
-            if worst[1] > t: bad += 1; log(f'DIFFERS  {rel}: {worst[2]} by {worst[0]:.3g} (relative {worst[1]:.3g})')
+            limit = lambda k: tol_grad if tol_grad is not None and k.startswith('grad/') else t
+            worst = max(((*_delta(a[k], b[k]), k) for k in a), key=lambda x: x[1] - limit(x[2]), default=(0.0, 0.0, None))
+            if worst[2] is not None and worst[1] > limit(worst[2]): bad += 1; log(f'DIFFERS  {rel}: {worst[2]} by {worst[0]:.3g} (relative {worst[1]:.3g})')
     log(f'{n} files compared, {bad} differ' + ('' if bad else ': identical' if tol == 0 else f': within {tol:g}')); return bad
 
 
@@ -259,13 +277,16 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('cmd', choices=('data', 'make', 'diff', 'selftest')); ap.add_argument('a', nargs='?'); ap.add_argument('b', nargs='?')
     ap.add_argument('--only', default='models,score,compare,train'); ap.add_argument('--jobs', type=int, default=6); ap.add_argument('--g1', nargs='*', default=[])
     ap.add_argument('--names', default=''); ap.add_argument('--tol', type=float, default=0.0); ap.add_argument('--tol-jax', type=float, default=1e-3)
+    ap.add_argument('--legacy', action='store_true', help='make: through the command of before D99'); ap.add_argument('--tol-grad', type=float, default=None); ap.add_argument('--package', action='store_true', help='make models: the package\'s model with the reference\'s parameters')
     a = ap.parse_args()
     if a.cmd == 'selftest': sys.exit(0 if selftest() else 1)
     if a.cmd == 'data': cut_data(a.a, a.b); sys.exit(0)
-    if a.cmd == 'diff': sys.exit(1 if diff(a.a, a.b, a.tol, a.tol_jax) else 0)
+    if a.cmd == 'diff': sys.exit(1 if diff(a.a, a.b, a.tol, a.tol_jax, a.tol_grad) else 0)
     only = a.only.split(',')
-    if 'models' in only: make_models(a.a, a.b, set(a.names.split(',')) if a.names else None)
+    if a.legacy: COMMAND = 'nimiwae70_cv_legacy.py'
+    chosen = set(a.names.split(',')) if a.names else None
+    if 'models' in only: make_models(a.a, a.b, set(a.names.split(',')) if a.names else None, a.package)
     if 'score' in only: assert a.g1, '--g1 FILE ...: age rows of finished runs (g1_e*.parquet) for the comparisons to pair'; make_score(a.a, a.b, a.jobs, a.g1)
     if 'compare' in only: make_compare(a.b)
-    if 'train' in only: make_train(a.a, a.b, a.jobs, 'torch')
-    if 'jax' in only: make_train(a.a, a.b, a.jobs, 'jax')
+    if 'train' in only: make_train(a.a, a.b, a.jobs, 'torch', chosen)
+    if 'jax' in only: make_train(a.a, a.b, a.jobs, 'jax', chosen)

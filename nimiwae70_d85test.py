@@ -11,7 +11,7 @@ on the fold's held plots); completion (E1, E2, E3, size) on --completion-frac of
 import sys, os, json, argparse, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, pandas as pd, torch
-import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv as C, nimiwae70_score as S, nimiwae70_gatepull as GP
+import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv_legacy as C, nimiwae70_score as S, nimiwae70_gatepull as GP
 
 PALMS = (906, 907, 908, 909, 911, 912, 913, 914, 915)      # R4 palm SPCDs (REF_SPECIES): reported apart, never excluded
 VARIANTS = ('base', 'tail', 'rho', 'both')

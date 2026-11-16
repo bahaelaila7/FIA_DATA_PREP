@@ -46,3 +46,4 @@ for name in sorted(only):
 check('baselines', same(S.baselines(data, range(2), 5), NA.baselines(data, range(2))))
 check('reliability', same(S.reliability(np.linspace(0, 1, 2000), (np.arange(2000) % 3 == 0).astype(float)), NS.reliability(np.linspace(0, 1, 2000), (np.arange(2000) % 3 == 0).astype(float))))
 print('PORT CHECK scoring:', 'identical' if not bad else f'{bad} differences')
+sys.exit(1 if bad else 0)

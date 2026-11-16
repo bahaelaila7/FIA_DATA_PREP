@@ -1,5 +1,6 @@
-"""old model against nimiwae.model on the reference's models: the saved (perturbed) parameters loaded through the rename table, the same
-seed, then every output of joint and the gradients must be identical"""
+"""old model against nimiwae.model on the reference's models: the same (perturbed) parameters through the rename table and the same seed;
+every output of joint must be identical, the gradients within float32 round-off (1e-5 relative; D99 am. 4)
+  python -I tests/nimiwae_port_model.py DATA REPO [run names]"""
 import sys, math; sys.path.insert(0, sys.argv[2])
 import numpy as np, pandas as pd, torch
 import nimiwae56 as M, nimiwae70 as A, nimiwae_golden as G
@@ -33,6 +34,8 @@ for name, (growth, frame, kw) in todo.items():
     gdiff = [n_ for n_, p in mn.named_parameters() if (p.grad is None) != (go[n_] is None) or (p.grad is not None and not same(p.grad, go[n_]))]
     gworst = max([rel(go[n_], p.grad) for n_, p in mn.named_parameters() if p.grad is not None and go[n_] is not None] + [0.0])
     cfg = mn.config == mo.cfg
-    if diff or gdiff or not cfg: bad += 1
-    print(('DIFFERS ' if diff or gdiff or not cfg else 'same    ') + f'{name} ({growth}): outputs {diff}, gradients: {len(gdiff)} differ, worst relative {gworst:.1e}' + ('' if cfg else ' config'), flush=True)
-print('PORT CHECK model:', 'identical' if not bad else f'{bad} models differ')
+    wrong = bool(diff) or gworst > 1e-5 or not cfg            # outputs bit for bit; gradients within float32 round-off (D99 am. 4)
+    bad += wrong
+    print(('DIFFERS ' if wrong else 'same    ') + f'{name} ({growth}): outputs {diff}, gradients: {len(gdiff)} differ, worst relative {gworst:.1e}' + ('' if cfg else ' config'), flush=True)
+print('PORT CHECK model:', 'outputs identical, gradients within 1e-5' if not bad else f'{bad} models differ')
+sys.exit(1 if bad else 0)

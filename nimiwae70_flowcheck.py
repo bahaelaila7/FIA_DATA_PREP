@@ -7,7 +7,7 @@ are a lower bound for a Gaussian trained alone."""
 import sys, os, argparse, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, pandas as pd, torch
-import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv as C, nimiwae70_score as S
+import nimiwae56 as M, nimiwae70 as A, nimiwae70_cv_legacy as C, nimiwae70_score as S
 
 
 @torch.no_grad()

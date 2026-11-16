@@ -448,7 +448,7 @@ def baselines(data, folds, nf):
     scored on the fold's held plots (the trees the CV's G1 scores). Lookups: training mean, training median, species median, species x DIA class median
     (falls back to the species median, then the training median); also the direct prior (exp af_mu at the scored record) and the current curated
     ages, as scored by age_scores. -> {set: {fold: {name: MAE, 'n': trees}}} for the am. 17 set (G1) and the D70 set (G1_d70)."""
-    import nimiwae70_cv as C
+    import nimiwae70_cv_legacy as C
     k = M.K_ + ['invyr']
     fr = pd.read_parquet(f'{data}/seq.parquet', columns=k + ['plot_key', 'slot_kind', 'spcd', 'dia', 'af_mu'], filters=[('split', '==', 'train')])
     keys = sorted(fr.plot_key.unique()); fr = fr[fr.slot_kind == 'real'].drop(columns='slot_kind')
