@@ -137,8 +137,23 @@ def make_score(data, out, jobs, g1):
 
 
 def make_compare(out):
+    """every comparison, on copies of the run folders whose instance rows are cut to the instances every run scored: the models are
+    untrained, so some give a tree no size at all, and a comparison refuses arms that score under 99.5 % of the reference's instances"""
+    import pandas as pd
+    key = ['statecd', 'unitcd', 'countycd', 'plot', 'subp', 'tree', 'invyr', 'bench', 'plot_key']
+    for rows, runs in (('rows91', list(RUNS)), ('rows93', list(RUN93))):
+        tables = {n: pd.read_parquet(f'{out}/runs/{n}/f0_age1/{rows}_e60.parquet') for n in runs}
+        common = None
+        for t in tables.values():
+            k = t[key].drop_duplicates(); common = k if common is None else common.merge(k, on=key)
+        for n, t in tables.items():
+            d = f'{out}/compare/{n}/f0_age1'; os.makedirs(d, exist_ok=True)
+            t.merge(common, on=key).to_parquet(f'{d}/{rows}_e60.parquet')
+            for f in os.listdir(f'{out}/runs/{n}/f0_age1'):
+                if f.endswith('.json') or f.startswith(('g1_', 'design93_')): shutil.copy2(f'{out}/runs/{n}/f0_age1/{f}', f'{d}/{f}')
+        print(f'{rows}: {len(common):,} instances scored by all {len(runs)} runs', flush=True)
     for c in COMPARES:
-        rc, tb = _cli(['--out', f'{out}/runs'] + c, f'{out}/log/{c[0][2:]}.log'); print(f'{c[0]}: exit {rc}, tracebacks {tb}', flush=True)
+        rc, tb = _cli(['--out', f'{out}/compare'] + c, f'{out}/log/{c[0][2:]}.log'); print(f'{c[0]}: exit {rc}, tracebacks {tb}', flush=True)
         assert rc == 0 and tb == 0, f'{c[0]} failed: {out}/log/{c[0][2:]}.log'
 
 
