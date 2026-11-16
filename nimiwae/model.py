@@ -131,7 +131,8 @@ class TreeModel(nn.Module):
         width, layers = architecture['d'], architecture['layers']
         self.age, self.q_family, self.height, self.censor, self.growth_name, self.width = age, q, height, censor, growth, width
         self.subplot_level = rules.subplot_level
-        n_covariates = len(COVARIATES) + (len(NEIGHBOUR_FATE_COLUMNS) if rules.neighbour_fates else 0) + (N_EVENT_YEAR_CHANNELS if rules.event_years else 0)
+        self.event_years, self.event_year_channel = rules.event_years, len(COVARIATES) + (len(NEIGHBOUR_FATE_COLUMNS) if rules.neighbour_fates else 0)   # where the D92 channels start
+        n_covariates = self.event_year_channel + (N_EVENT_YEAR_CHANNELS if rules.event_years else 0)
         # encoder
         self.encoder_statics = Statics(sizes, width, record_summaries=True, age_prior=age)
         self.reconcile_embedding, self.crown_class_embedding = nn.Embedding(10, 4), nn.Embedding(6, 3)
