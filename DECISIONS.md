@@ -2105,6 +2105,31 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D100 — Less waiting on JAX compilation (user, 2026-11-17: "make use of all of these so that the wait time is reduced next time"; recorded before any code)
+**Why.** Every start of a JAX run compiles: the PyTorch = JAX check (one program per configuration, about 40) and the training step, which is compiled twice per run because the last batch of an epoch is shorter. Nothing is kept between processes, so a resume or a second arm of the same form pays again. Measured on the CPU stub before this decision: about 20 to 25 s per training process (epoch 0 against epoch 1). No GPU figure exists.
+
+**Decision.** For the next bundle; the D98 bundle (md5 b0427740...) is not touched and D98 is finished with it.
+1. **Compiled programs are kept on disk.** JAX's persistent cache, in `out/.jax_cache` for a bundle (`JAX_COMPILATION_CACHE_DIR` names another folder) and in the user's cache folder otherwise. It serves a resume, a repeat of an arm, and the start-up check of every later bundle start. Its key covers the program, the shapes, the JAX version and the device, so it cannot serve a stale program; arms of different forms and CPU against GPU share nothing.
+2. **The training step is compiled once per run.** The last batch of an epoch is brought to the batch size with copies of its first tree and that tree's noise; a weight per tree (1 in a full batch, 0 for a copy) takes the copies out of the loss and of both gradients. The noise is drawn outside the step at the real number of trees, with the same key and shape as before, so every tree gets the draw it had.
+3. **The log says what the first step cost** (compiling, or loading from the cache), so the GPU figure exists after the next run.
+
+**Not done, with the reason.** The loops over a lineage's 8 slots stay Python loops. `jax.lax.scan` would make the program smaller, but a loop of 8 becomes 8 trips through a loop construct on the GPU in place of one fused program: it risks a slower step for 60 epochs to save seconds once, and it cannot be measured here. The option stays open once item 3 has given a GPU compile time.
+
+| Option for the last batch | Verdict |
+|---|---|
+| Fill it and weigh the copies out; same draws | **chosen**: one program, the numbers of every step unchanged up to round-off in the last step of an epoch |
+| Drop it | rejected: up to a batch of trees unused per epoch, another step count |
+| Leave two programs and rely on the cache | rejected: the first run of every arm still compiles twice |
+
+**Bars (before code; none is loosened afterwards).**
+- B1. Full batches only (384 trees, batch 64, one epoch, `cft` and `hir`, and `cft` with the D93 term): the trainer of commit d85bcc9 and the new one, in one process, give identical trained tensors and losses.
+- B2. With a short last batch (400 trees, batch 64): the same number of steps, relative loss difference below 1e-5, largest relative weight difference below 1e-3 (attention key biases: absolute, below 1e-3): the tolerance of D99 am. 7's trainer comparison.
+- B3. A stopped and resumed training equals a straight one inside one process (`tests/nimiwae_resume.py`), with a short last batch among its setups.
+- B4. PyTorch = JAX on every configuration, as before.
+- B5. One program for the step in a run with a short last batch (two before); a second process on the same cache does not compile it.
+- Readings, not bars: seconds of the first step cold and from the cache, the start-up check cold and from the cache, the cache's size on disk, and whether two processes (cold, cached) give identical tensors (two processes were not bit-reproducible before: D91 am. 6).
+- If B1 fails, the change to the step is not adopted as it is: the user decides.
+
 ## D99 — The NIMIWAE code restructured, nothing removed (user, 2026-11-15: "I would first ask you to simplify the code base"; asked how far: "Restructure, remove nothing"; recorded before any code)
 - **Why.** The code grew decision by decision: 21 growth forms as `growth in (...)` branches spread over the model, its JAX port, the readings, the comparisons and the bundle; four near-identical comparison functions; a 580-line bundle script with one copied block per decision; lines of several hundred characters.
 - **Options (asked):** (a) remove what the decisions closed; (b) **restructure and remove nothing** (chosen by the user); (c) both; (d) only the D98 changes.
