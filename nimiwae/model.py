@@ -207,9 +207,9 @@ class TreeModel(nn.Module):
         states = self.encoder(torch.cat([self.encoder_statics(batch)[:, None], h], 1), src_key_padding_mask=padding(batch, with_token=True))
         self.tree_state, self.slot_states = states[:, 0], states[:, 1:]
         mean, log_var = self.encoder_head(self.tree_state).chunk(2, -1)
-        if self.prior_frame:                  # D101: the proposal lives in the prior's coordinates; the prior is held fixed inside it
+        if self.prior_frame:                  # D101: the proposal lives in the prior's coordinates (am. 2: z = mean + sd x u keeps its gradient to the prior's parameters)
             prior_mean, prior_log_var = self.prior(batch)
-            self.frame = prior_mean.detach(), torch.exp(0.5 * prior_log_var).detach()
+            self.frame = prior_mean, torch.exp(0.5 * prior_log_var)
         return mean, self.limit(log_var, -8, 4)
 
     def prior(self, batch):
@@ -223,7 +223,8 @@ class TreeModel(nn.Module):
 
     def sample_latent(self, mean, log_var, K):
         """K draws from q and their log density: z [K, trees, LATENT_DIM], [K, trees]. With the prior's frame (D101) the Gaussian and the
-        flow draw a standardised latent u and z = prior mean + prior sd x u, so the flow's box is in prior sds around the prior's mean."""
+        flow draw a standardised latent u and z = prior mean + prior sd x u, so the flow's box is in prior sds around the prior's mean.
+        The frame keeps its gradient (am. 2), as in the JAX model that trains."""
         e = mean + torch.exp(0.5 * log_var) * torch.randn(K, *mean.shape, device=mean.device)
         u, log_q = e, gaussian_log_density(e, mean, log_var)
         if self.q_family == 'flow':
