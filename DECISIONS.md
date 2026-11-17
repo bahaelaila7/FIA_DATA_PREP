@@ -2130,6 +2130,29 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - Readings, not bars: seconds of the first step cold and from the cache, the start-up check cold and from the cache, the cache's size on disk, and whether two processes (cold, cached) give identical tensors (two processes were not bit-reproducible before: D91 am. 6).
 - If B1 fails, the change to the step is not adopted as it is: the user decides.
 
+**D100 am. 1 (2026-11-17; B1 failed on the first build; the design of item 2 changed, no bar changed).**
+- **What failed.** With the noise drawn outside the step and handed in, `cft` kept every tensor but `hir` with full batches did not: the epoch's loss identical, 155 of 180 trained tensors different in the last digits (largest relative difference 3.9e-05).
+- **Cause, measured** (one process, `hir`, 384 trees, each variant against the trainer of d85bcc9): the weight per tree alone, 180 of 180 tensors identical; the noise handed in at every step, 27 of 180; the noise drawn in the step as before and replaced by an input only where a flag says so, 180 of 180. Handing the noise in changes how the step's arithmetic is compiled, and with it the last digits. The weight is exact (a full batch multiplies by 1).
+- **Item 2 as built.** The step draws its noise from the key as before. Only in a short batch a draw handed in takes its place: the draw made for the real trees alone, with the same key and shape as before, and the first tree's draw in the copies' places. A full batch therefore runs the arithmetic of before; every tree still gets the draw it had.
+- **Kept in the cache: every program, the small ones too** (JAX's default keeps only programs that took a second to compile). The start-up check runs its gradients operation by operation, about 4,000 small programs (70 s of a 284 s profiled run on a filled cache); keeping them took the check from 245 s to 131 s on its cache (stub frame, one measurement), with the same numbers.
+- **Tried and not kept: the check's gradients as one compiled program per configuration.** On the real frame 560 s cold and 247 s on its cache (350 s and 208 s before), a cache of 128 MB (28 MB), and numbers that differ between two processes. Reverted.
+
+**D100 results (2026-11-17; CPU, this machine; no GPU figure yet: the log line of item 3 gives it at the next run).**
+| Bar | Result |
+|---|---|
+| B1 full batches, identical | PASS: `cft` 175 of 175 tensors, `hir` 180 of 180, `cft` with the D93 term 175 of 175; the epoch records identical |
+| B2 a short last batch | PASS: 7 steps in each; loss identical to the printed digits; largest relative weight difference 5.2e-07 / 9.7e-07 / 5.6e-07; key biases at most 4.4e-05; the real trees of the filled step against the same trees alone at most 3.9e-08 (a copy reaches no other tree) |
+| B3 resumed = straight, one process, short last batch | PASS: `cft` 175 of 175, `hir` 180 of 180 |
+| B4 PyTorch = JAX | PASS on the real frame: 39 of 39 configurations, the same numbers cold and on the cache |
+| B5 one program for the step | PASS: two before, one now; none compiled on the cache |
+
+- **Seconds, the step's programs (compile, or load from the cache):** `cft` 15.6 before, 9.9 now, 2.8 on the cache; `hir` 23.1, 9.6, 3.6. **A whole short training process** (400 trees, one epoch): `cft` 29.8, 21.4, 14.3; `hir` 37.9, 22.8, 16.2, and 9.4 once the small programs are kept too.
+- **Through the command** (`hir`, the 900-plot stub, one epoch, two processes on one cache folder): both finish; the first step 12.2 s compiling, 7.3 s from the cache; one arm adds 3 to 5 MB to the cache.
+- **The start-up check** (about 40 configurations): real frame 350 s cold, 208 s on its cache (before the small programs were kept; the 131 s above is the stub frame). Its remaining time is PyTorch, reading the frame and Python tracing, which no cache removes.
+- **Two processes still differ in the last digits now and then, as before D100** (D91 am. 6). Six short trainings each: the trainer of before gave two different sets of tensors (4 and 2) and two losses; the new one two sets cold (3 and 3) and on the cache (5 and 1), one loss. Cold and cached runs fall in the same two sets, so the cache does not change the numbers. Through the command the two new runs logged an epoch loss of 147.96 and 146.51; the old code logged 146.51 twice.
+- **Found, not changed:** on the stub frame the start-up check fails one configuration (the D93 score's gradient with the disturbance latent: `log_sd_dia` 1.55e-2 against the bar 5e-3), in the code of before D100 with the same number. It passes on the real frame, where the bundle runs it. A bundle's JAX training therefore cannot be started on the stub frame through `run.sh`; the command itself runs there.
+- **Files.** `nimiwae/jax/train.py` (`filled`, the step, the log line), `nimiwae/jax/__init__.py` (the cache), `package_gpu.sh` (the cache folder in `out/`); `tests/nimiwae_d100_step.py` (B1, B2), `tests/nimiwae_resume.py` (B3, now with a short last batch), `tests/nimiwae_compile_time.py` (B4, B5 and the readings). No bundle is built from this: the next bundle carries it. The D98 bundle is untouched.
+
 ## D99 — The NIMIWAE code restructured, nothing removed (user, 2026-11-15: "I would first ask you to simplify the code base"; asked how far: "Restructure, remove nothing"; recorded before any code)
 - **Why.** The code grew decision by decision: 21 growth forms as `growth in (...)` branches spread over the model, its JAX port, the readings, the comparisons and the bundle; four near-identical comparison functions; a 580-line bundle script with one copied block per decision; lines of several hundred characters.
 - **Options (asked):** (a) remove what the decisions closed; (b) **restructure and remove nothing** (chosen by the user); (c) both; (d) only the D98 changes.

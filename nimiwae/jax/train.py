@@ -6,8 +6,6 @@ The step is one forward pass and two backward passes through one vjp:
 Optimizer: gradient clipping at norm 5, then Schedule-Free AdamW (Defazio et al. 2024); checkpoints and scores use its averaged weights.
 The data, the calibrated constants and the model's initial values are made in PyTorch (tensors.py, calibration.py, model.py) and copied."""
 import json, math, os, pickle, time
-# JAX would reserve 75 % of the GPU at start, and the PyTorch scoring in the same process then runs out (D91); it now takes memory as it needs it
-os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
 import numpy as np, torch
 import jax, jax.numpy as jnp, optax
 from flax import nnx
@@ -72,17 +70,32 @@ def predictive_score(model, practice, noise, tables=None):
     return (size + existence).sum(-1)
 
 
-@nnx.jit(static_argnames=('K',))
-def train_step(model, optimizer, frame, trees, key, K, tables=None, practice=None, practice_trees=None, practice_weight=0.0):
-    """one step on the trees `trees` of the device-resident frame; updates model and optimizer in place -> (loss, log weights, the mean
-    predictive score). practice (D93): its score times practice_weight is added for the generative parameters."""
-    batch = jax.tree.map(lambda a: a[trees], frame)
-    noise = jax.random.normal(key, (K, trees.shape[0], model.noise_dim))
+draw_noise = jax.jit(jax.random.normal, static_argnums=1)       # (key, shape)
+
+
+def filled(trees, size):
+    """a batch brought to `size` trees, so every step of a run has one shape and is compiled once (D100): the missing places take copies
+    of the batch's first tree -> (trees, share). share is each tree's weight in the batch mean: 1 in a full batch, size / (the real
+    number) in a short one, 0 for a copy."""
+    real = len(trees)
+    share = np.zeros(size, np.float32); share[:real] = size / real
+    return jnp.asarray(np.concatenate([trees, np.repeat(trees[:1], size - real)]), jnp.int32), jnp.asarray(share)
+
+
+@nnx.jit
+def train_step(model, optimizer, frame, trees, share, key, short, short_noise, tables=None, practice=None, practice_trees=None, practice_weight=0.0):
+    """one step on the trees `trees` of the device-resident frame, each with its weight in the batch mean (see filled); updates model and
+    optimizer in place -> (loss, log weights, the mean predictive score). The noise (K, trees, noise_dim) is drawn here from `key`; in a
+    short batch (`short`) `short_noise` takes its place: the draw made for the real trees alone, as before D100, with the copies' places
+    filled. (Handing the noise in at every step would change the compiled arithmetic and with it the last digits: D100 am. 1.)
+    practice (D93): its score times practice_weight is added for the generative parameters."""
+    batch, K = jax.tree.map(lambda a: a[trees], frame), short_noise.shape[0]
+    noise = jnp.where(short, short_noise, jax.random.normal(key, short_noise.shape))
     graph, parameters, rest = nnx.split(model, nnx.Param, ...)
     (log_weight, log_weight_dreg), vjp = jax.vjp(lambda p: nnx.merge(graph, p, rest).joint(batch, noise, tables)[:2], parameters)
     n, w = log_weight.shape[1], jax.nn.softmax(log_weight, 0)
-    (bound_gradient,) = vjp((-w / n, jnp.zeros_like(log_weight_dreg)))
-    (dreg_gradient,) = vjp((jnp.zeros_like(log_weight), -jax.lax.stop_gradient(w) ** 2 / n))
+    (bound_gradient,) = vjp((-w / n * share, jnp.zeros_like(log_weight_dreg)))
+    (dreg_gradient,) = vjp((jnp.zeros_like(log_weight), -jax.lax.stop_gradient(w) ** 2 / n * share))
     score = jnp.zeros(())
     if practice is not None:
         copies = jax.tree.map(lambda a: a[practice_trees], practice)
@@ -90,7 +103,7 @@ def train_step(model, optimizer, frame, trees, key, K, tables=None, practice=Non
         score, score_gradient = jax.value_and_grad(lambda p: predictive_score(nnx.merge(graph, p, rest), copies, practice_noise, tables).mean())(parameters)
         bound_gradient = jax.tree_util.tree_map_with_path(lambda path, g, s: g if is_proposal(path) else g - practice_weight * s, bound_gradient, score_gradient)   # raise the score
     optimizer.update(model, route(bound_gradient, dreg_gradient))
-    return -(jax.nn.logsumexp(log_weight, 0) - math.log(K)).mean(), log_weight, score
+    return -((jax.nn.logsumexp(log_weight, 0) - math.log(K)) * share).mean(), log_weight, score
 
 
 def averaged_parameters(model, optimizer):
@@ -187,15 +200,24 @@ def train(rows, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3
         first_epoch, key, history = load_state(state_path, setup, model, optimizer, rng)
         log(f'resumed after epoch {first_epoch} of {epochs} from {state_path}')
     trained = lambda: weights.to_torch(model, torch_model, averaged_parameters(model, optimizer))
+    first_step, size = None, min(bs, n)                    # every step has `size` trees
+    no_noise = jnp.zeros((k, size, model.noise_dim))
     for epoch in range(first_epoch, epochs):
         started, total, steps, score_total = time.time(), jnp.zeros(()), 0, jnp.zeros(())
         for trees in np.array_split(rng.permutation(n), range(bs, n, bs)):
             key, step_key = jax.random.split(key)
             extra = dict(practice=practice, practice_trees=jnp.asarray(rng.integers(0, practice['valid'].shape[0], PRACTICE_BATCH), jnp.int32), practice_weight=practice_weight) if pred else {}
-            loss, log_weight, score = train_step(model, optimizer, frame_on_device, jnp.asarray(trees, jnp.int32), step_key, K=k, tables=tables, **extra)
+            real = len(trees)
+            if real < size:                                                                  # a short batch keeps the draw it had before D100: made for its real trees, the copies take the first tree's
+                drawn = draw_noise(step_key, (k, real, model.noise_dim))
+                short_noise = jnp.concatenate([drawn, jnp.repeat(drawn[:, :1], size - real, 1)], 1)
+            loss, log_weight, score = train_step(model, optimizer, frame_on_device, *filled(trees, size), step_key, jnp.asarray(real < size), short_noise if real < size else no_noise, tables=tables, **extra)
+            if first_step is None:                                                           # once per process: what compiling (or loading the compiled step) cost
+                loss.block_until_ready(); first_step = time.time() - started
+                log(f'first step {first_step:.1f}s (the step is compiled once per run, or loaded from {jax.config.jax_compilation_cache_dir})')
             total, score_total, steps = total + loss, score_total + score, steps + 1          # stays on the device: no sync per step
         record = dict(epoch=epoch, loss=float(total) / steps, **({'pred': float(score_total) / steps} if pred else {}),
-                      ess_last_batch=float(jnp.median(1 / (jax.nn.softmax(log_weight, 0) ** 2).sum(0))), sd_disc=float(jnp.exp(model.log_sd_dia.value)),
+                      ess_last_batch=float(jnp.median(1 / (jax.nn.softmax(log_weight[:, :real], 0) ** 2).sum(0))), sd_disc=float(jnp.exp(model.log_sd_dia.value)),
                       seconds=round(time.time() - started, 1), steps=steps)
         history.append(record)
         log(json.dumps(record) + f' {time.time() - started:.0f}s')
