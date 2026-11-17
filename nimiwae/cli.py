@@ -4,7 +4,7 @@
                   trains (nimiwae/jax/train.py), tracks the bound on held-aside plots, scores every checkpoint; the same command resumes
     rescoring     --data DATA --rescore91 OUT/RUN     instance rows of every benchmark on all held plots, 3 scoring seeds, and the readings
                   --data DATA --rescore93 OUT/RUN     the same on the held and the VAL plots, with the design check (the D93 ruler)
-    comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98
+    comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98 | --compare101 --ref101 RUN
     --selftest
 
 What was decided before D91 (the comparisons of D74 - D90, their rescorings, --summary) and training with the PyTorch trainer are handed,
@@ -51,10 +51,11 @@ def parser():
     flag('--plotpool', help='frame rule: the plot\'s other subplots (needs --pool)'); flag('--evyr', help='frame rule: the recorded event years (needs the d92 frame)')
     flag('--evt', help='frame rule: the event flag (the forms cre / cfe)'); flag('--trig', help='frame rule: the recorded event features (the forms with the disturbance latent)')
     flag('--pred', help='D93: the predictive term on practice copies of microplot lineages')
+    flag('--d101', help='D101: the proposal in the prior\'s coordinates, and variance limits that pass a gradient')
     # rescoring and comparisons
     p.add_argument('--rescore91'); p.add_argument('--rescore93'); p.add_argument('--compare-epoch', type=int, default=None); p.add_argument('--handle-trees', type=int, default=20000)
-    for decision in (91, 92, 93, 95, 96, 97, 98): p.add_argument(f'--compare{decision}', action='store_true')
-    for option in ('--ref92', '--ref93', '--ref95', '--ref96-cr', '--ref96-cf', '--ref97-cr', '--ref97-cf', '--ref98', '--arms', '--cmp-name'): p.add_argument(option)
+    for decision in (91, 92, 93, 95, 96, 97, 98, 101): p.add_argument(f'--compare{decision}', action='store_true')
+    for option in ('--ref92', '--ref93', '--ref95', '--ref96-cr', '--ref96-cf', '--ref97-cr', '--ref97-cf', '--ref98', '--ref101', '--arms', '--cmp-name'): p.add_argument(option)
     p.add_argument('--selftest', action='store_true')
     return p
 
@@ -74,6 +75,7 @@ def run_record(a):
     if a.growth != 'flex': record['growth'] = a.growth
     if a.k != 32: record['k'] = a.k
     if a.pred: record['pred'] = True
+    if a.d101: record['d101'] = True
     assert a.growth not in EVENT_FLAG_FORMS or a.evt, '--growth cre / cfe needs --evt 1 (the event flag): without it no regime would ever change'
     assert not a.evt or a.growth in EVENT_FLAG_FORMS, '--evt 1 is read only by --growth cre / cfe'
     assert (a.growth in DISTURBED_FORMS) == bool(a.trig), f'--growth {" / ".join(DISTURBED_FORMS)} need --trig 1 (the event features the trigger\'s prior reads), and --trig 1 is read by nothing else'
@@ -182,7 +184,7 @@ def run(a):
     try:
         trainer.train(fit, epochs=max(checkpoints), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=log, age=bool(a.age), device=a.device,
                       on_epoch=after_epoch, q=record['q'], flow=record['flow'], d74=bool(a.d74), state_path=state_path, d76=bool(a.d76), d85=bool(a.d85),
-                      frame=frame or None, growth=a.growth, pred=bool(a.pred), stop=stop)
+                      frame=frame or None, growth=a.growth, pred=bool(a.pred), d101=bool(a.d101), stop=stop)
     except Stopped as stopped:
         print(f'stopped on request after epoch {stopped.args[0]}: rerun the same command to resume', flush=True); sys.exit(STOPPED)
     json.dump(dict(seconds=time.time() - started), open(f'{folder}/done.json', 'w'))
@@ -292,6 +294,7 @@ def main(arguments=None):
     a = parser().parse_args(arguments)
     epoch = a.compare_epoch or 60
     if a.selftest: selftest()
+    elif a.compare101: compare.compare101(a.out, a.ref101, epoch)
     elif a.compare98: compare.compare98(a.out, a.ref98, epoch)
     elif a.compare97: compare.compare97(a.out, a.ref97_cr, a.ref97_cf, epoch)
     elif a.compare96: compare.compare96(a.out, a.ref96_cr, a.ref96_cf, epoch)

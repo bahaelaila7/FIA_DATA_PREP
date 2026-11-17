@@ -84,9 +84,16 @@ class SubplotLevel(nnx.Module):
         return self.output(self.transformer(self.input(jnp.concatenate(parts, -1)), batch['valid'] > 0.5))
 
 
+def soft_limit(x, low, high):
+    """x squeezed into (low, high) smoothly (D101; model.soft_limit): equal to x at 0 with slope 1 there, a gradient everywhere"""
+    share = -low / (high - low)
+    return low + (high - low) * jax.nn.sigmoid(x / ((high - low) * share * (1 - share)) + math.log(share / (1 - share)))
+
+
 class TreeModel(nnx.Module):
-    def __init__(self, sizes, n_covariates, age, q, flow_config, height, growth, subplot_level, plot_level, width=64, *, rngs):
+    def __init__(self, sizes, n_covariates, age, q, flow_config, height, growth, subplot_level, plot_level, width=64, prior_frame=False, soft_limits=False, *, rngs):
         self.age, self.q_family, self.height, self.width = age, q, height, width
+        self.prior_frame, self.soft_limits = prior_frame, soft_limits                                # D101
         self.encoder_statics = Statics(sizes, width, True, age, rngs=rngs)
         self.reconcile_embedding, self.crown_class_embedding = nnx.Embed(10, 4, rngs=rngs), nnx.Embed(6, 3, rngs=rngs)
         self.encoder_input = linear(n_covariates + N_ENCODER_CHANNELS + 4 + 3 + N_ENCODER_DAMAGE, width, rngs)
@@ -127,28 +134,40 @@ class TreeModel(nnx.Module):
         keep = jnp.concatenate([jnp.ones((n, 1), bool), batch['valid'] > 0.5], 1)        # the tree token is never padded
         states = self.encoder(jnp.concatenate([self.encoder_statics(batch)[:, None], h], 1), keep)
         mean, log_var = jnp.split(self.encoder_head(states[:, 0]), 2, -1)
-        return mean, jnp.clip(log_var, -8, 4), states[:, 0], states[:, 1:]
+        return mean, self.limit(log_var, -8, 4), states[:, 0], states[:, 1:]
+
+    def limit(self, x, low, high):
+        return soft_limit(x, low, high) if self.soft_limits else jnp.clip(x, low, high)
 
     def prior(self, token):
         mean, log_var = jnp.split(self.prior_head(token), 2, -1)
-        log_var = jnp.clip(log_var, -6, 3)
+        log_var = self.limit(log_var, -6, 3)
         if not self.age: return mean, log_var
         keep = jnp.ones(LATENT_DIM).at[0].set(0.0)
         return mean * keep, log_var * keep
 
-    def sample_latent(self, mean, log_var, tree_state, noise):
+    def sample_latent(self, mean, log_var, tree_state, noise, frame=None):
+        """frame (D101): the prior's mean and sd, held fixed; the Gaussian and the flow then draw a standardised latent u and
+        z = mean + sd x u"""
         e = mean + jnp.exp(0.5 * log_var) * noise
-        if self.flow is None: return e, gaussian_log_density(e, mean, log_var)
-        rest, log_det = self.flow(e[..., self.n_gaussian:], tree_state)
-        return jnp.concatenate([e[..., :self.n_gaussian], rest], -1), gaussian_log_density(e, mean, log_var) - log_det
+        u, log_q = e, gaussian_log_density(e, mean, log_var)
+        if self.flow is not None:
+            rest, log_det = self.flow(e[..., self.n_gaussian:], tree_state)
+            u, log_q = jnp.concatenate([e[..., :self.n_gaussian], rest], -1), log_q - log_det
+        if frame is None: return u, log_q
+        centre, scale = frame
+        return centre + scale * u, log_q - jnp.log(scale).sum(-1)
 
-    def log_q_fixed(self, z, mean, log_var, tree_state):
+    def log_q_fixed(self, z, mean, log_var, tree_state, frame=None):
         """log q(z | x) with every parameter of q held fixed; z keeps its path"""
-        stop = jax.lax.stop_gradient
+        stop, change = jax.lax.stop_gradient, 0.0
         mean, log_var, tree_state = stop(mean), stop(log_var), stop(tree_state)
-        if self.flow is None: return gaussian_log_density(z, mean, log_var)
+        if frame is not None:
+            centre, scale = frame
+            z, change = (z - centre) / scale, -jnp.log(scale).sum(-1)
+        if self.flow is None: return gaussian_log_density(z, mean, log_var) + change
         rest, log_det = frozen(self.flow)(z[..., self.n_gaussian:], tree_state, inverse=True)
-        return gaussian_log_density(jnp.concatenate([z[..., :self.n_gaussian], rest], -1), mean, log_var) + log_det
+        return gaussian_log_density(jnp.concatenate([z[..., :self.n_gaussian], rest], -1), mean, log_var) + log_det + change
 
     def decoder_latent_part(self, z):
         return z.at[..., 0].set(0.0) if self.age else z
@@ -158,11 +177,11 @@ class TreeModel(nnx.Module):
         x = jnp.concatenate([jnp.broadcast_to(slot_states[None], (K,) + slot_states.shape), jnp.broadcast_to(self.decoder_latent_part(z)[:, :, None], (K, n, MAX_SLOTS, LATENT_DIM)),
                              jnp.broadcast_to(batch['event_features'][None], (K,) + batch['event_features'].shape)], -1)
         out = (net or self.growth.disturbance.posterior)(x)
-        return out[..., 0], jnp.clip(out[..., 1], -8, 2)
+        return out[..., 0], self.limit(out[..., 1], -8, 2)
 
     def effect_posterior(self, tree_state, net=None):
         out = (net or self.growth.effect_posterior)(tree_state)
-        return out[..., :self.n_effects], jnp.clip(out[..., self.n_effects:], -8, 2)
+        return out[..., :self.n_effects], self.limit(out[..., self.n_effects:], -8, 2)
 
     # ---- the decoder
 
@@ -223,7 +242,8 @@ class TreeModel(nnx.Module):
         q_mean, q_log_var, tree_state, slot_states = self.encode(batch, tables)
         token = self.prior_statics(batch)
         p_mean, p_log_var = self.prior(token)
-        z, log_q_z = self.sample_latent(q_mean, q_log_var, tree_state, noise[..., :LATENT_DIM])
+        frame = (jax.lax.stop_gradient(p_mean), jax.lax.stop_gradient(jnp.exp(0.5 * p_log_var))) if self.prior_frame else None      # D101: the prior, held fixed inside the proposal
+        z, log_q_z = self.sample_latent(q_mean, q_log_var, tree_state, noise[..., :LATENT_DIM], frame)
 
         disturbance, severity, log_p_disturbance, log_q_disturbance, log_q_disturbance_fixed = self.growth.disturbance, None, 0.0, 0.0, 0.0
         if disturbance is not None:
@@ -309,6 +329,6 @@ class TreeModel(nnx.Module):
             log_p_anchors = ((-0.5 * residual ** 2 - math.log(ANCHOR_SD) - LOG_SQRT_2PI) * batch['has_anchor'][None]).sum(-1)
         model_side = log_p_x + log_p_records + gaussian_log_density(z, p_mean, p_log_var)
         log_weight = model_side - log_q_z + log_p_anchors + log_p_disturbance - log_q_disturbance + log_p_effects - log_q_effects
-        log_weight_dreg = (model_side - self.log_q_fixed(z, q_mean, q_log_var, tree_state) + log_p_anchors + log_p_disturbance - log_q_disturbance_fixed
+        log_weight_dreg = (model_side - self.log_q_fixed(z, q_mean, q_log_var, tree_state, frame) + log_p_anchors + log_p_disturbance - log_q_disturbance_fixed
                            + log_p_effects - log_q_effects_fixed)
         return (log_weight, log_weight_dreg, z, log_dia, log_exists) if aux else (log_weight, log_weight_dreg, z)

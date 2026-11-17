@@ -319,3 +319,36 @@ def compare98(out, control=None, epoch=60):
         result['winner'] = 'd98_hic' if result['hic_against_hir_size']['ratio_p95'] < 0 else 'd98_hir'
     result['adopt'], result['undecided'] = result['winner'], [arm for arm, r in result['arms'].items() if r['harmed_bars'] == ['size']]
     runs.write(result, 'd98_compare.json')
+
+
+def compare101(out, base=None, epoch=60):
+    """D101: the runs with the proposal in the prior's coordinates and smooth variance limits. G2: d101_cft (the control rebuilt) against the
+    base (d92_cft): no harm. G3: d101_hir and d101_hic against d101_cft, with D98's bars and D98's rule for the winner. `clean` (G1) is
+    what nimiwae98_turn.py read from every checkpoint (out/d101_turn.json). `adopt`: the winner; else d101_cft if it is without harm; else
+    the base."""
+    runs, base, control = Runs(out, epoch), base or 'd92_cft', 'd101_cft'
+    assert runs.has(base), f'the base {base} is not rescored (rows91_e{epoch}.parquet)'
+    assert runs.has(control), f'{control} is not rescored: the arms are read against it, and it against {base}'
+    turn = f'{out}/d101_turn.json'
+    result = dict(epoch=epoch, bars=BARS, base=base, control=control, clean=json.load(open(turn))['clean'] if os.path.exists(turn) else None, arms={})
+    x, m, harmed, against = _controlled_arm(runs, control, base, ())
+    result['control_against_base'] = dict(no_harm=not harmed, harmed_bars=harmed, measures=m, size_error=m['size']['arm'], size_cost=m['size']['ratio'],
+                                          size_by_distance=runs.size_by_distance(control, x, 'base'), instances_both=int(len(x)))
+    for arm in ('d101_hir', 'd101_hic'):
+        if not runs.has(arm): continue
+        x, m, harmed, against = _controlled_arm(runs, arm, control, (base, 'd98_hir', 'd98_hic'))
+        prior = runs.readings(arm).get('prior')
+        assert prior is not None, f'{arm}: its rescoring lacks the prior readings (rescore it with this code)'
+        result['arms'][arm] = dict(no_harm=not harmed, passes=not harmed, harmed_bars=harmed, status='pass' if not harmed else 'size bar only' if harmed == ['size'] else 'accuracy bars not met',
+                                   measures=m, against=against, size_error=m['size']['arm'], size_cost=m['size']['ratio'], size_by_distance=runs.size_by_distance(arm, x, 'control'), prior=prior,
+                                   instances_both=int(len(x)), instances_control=int(len(runs.rows(control))))
+    passing = [arm for arm, r in result['arms'].items() if r['passes']]
+    result['passing'], result['winner'] = passing, passing[0] if passing else None
+    if len(passing) == 2:
+        result['hic_against_hir_size'] = runs.size('d101_hir', 'd101_hic')
+        result['winner'] = 'd101_hic' if result['hic_against_hir_size']['ratio_p95'] < 0 else 'd101_hir'
+    result['undecided'] = [arm for arm, r in result['arms'].items() if r['harmed_bars'] == ['size']]
+    result['adopt'] = result['winner'] or (control if not result['control_against_base']['harmed_bars'] else base)
+    if result['control_against_base']['harmed_bars']: result['control_harmed'] = 'd101_cft misses a no-harm bar against the base: the user decides before the arms are read (G2)'
+    runs.write(result, 'd101_compare.json')
+

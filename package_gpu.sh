@@ -2,7 +2,7 @@
 # Bundle what a GPU machine needs for the D70 cross-validation; it needs no database. Usage: bash package_gpu.sh DATA_DIR OUT.tar
 set -euo pipefail
 DATA=$1; OUT=$2; W=$(mktemp -d); mkdir -p "$W/nimiwae70/data"
-cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_cv_legacy.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py nimiwae_golden.py "$W/nimiwae70/"
+cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_cv_legacy.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py nimiwae98_turn.py nimiwae_golden.py "$W/nimiwae70/"
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
 mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
 cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"
@@ -73,7 +73,11 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  rate with a capped tree effect (hir), and the same as a cell (hic). D98_ARMS picks.
 #   POST=d98       no training: the control and the arms rescored (with the prior readings), then out/d98_compare.json: `winner` is the form
 #                  D94 goes on with (none if no arm meets the bars; `undecided` lists an arm that misses the size bar only: the user's call).
-#   PROBE=d94      DECISIONS D94 on fold 0, JAX: D98's winner, else D97's, else D96's, else D95's (else what D92 adopted, else d91_pool; D94_BASE=<run folder> overrides) trained again with three
+#   PROBE=d101     DECISIONS D101 on fold 0, JAX, 60 epochs, on the rules of d92_cft (D101_BASE overrides): the proposal in the prior's coordinates
+#                  and variance limits that pass a gradient, for the control rebuilt (cft) and D98's two forms (hir, hic). D101_ARMS picks.
+#   POST=d101      no training: the base and the arms rescored, every checkpoint read by nimiwae98_turn.py (out/d101_turn.json: is each run
+#                  a clean reading?), then out/d101_compare.json: d101_cft against the base, the arms against d101_cft; `adopt` goes on.
+#   PROBE=d94      DECISIONS D94 on fold 0, JAX: D101's adopted run, else D98's winner, else D97's, else D96's, else D95's (else what D92 adopted, else d91_pool; D94_BASE=<run folder> overrides) trained again with three
 #                  times the draws, two ways: k96 (K = 96, 60 epochs) and e180 (K = 32, 180 epochs, checkpoints 60 / 120 / 180). D94_ARMS picks.
 #   POST=d94       no training: the base run and both arms on the D93 ruler, then out/d94_compare.json (which setting D93 uses) and
 #                  out/d94_noise.json (e180 at epoch 60 against the base: the same setup trained twice).
@@ -111,7 +115,7 @@ set -uo pipefail
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-jax}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
 CK=${CKPTS:-12,24,36,48,60}                                                        # scored checkpoints of new probes (D91 on); earlier probes keep their own lists
-case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91|d92|d93|d94|d95|d96|d97|d98) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
+case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91|d92|d93|d94|d95|d96|d97|d98|d101) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
 [ -n "$POST$LAYER$XCHECK$DUMP$TEST$G1R$GRR${RULER:-}" ] && BK=torch                          # no training in these modes: scoring is PyTorch, JAX is not needed
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
@@ -199,7 +203,8 @@ if [ -n "${RULER:-}" ]; then                                             # D93: 
 fi
 adopted92() { python -I -c "
 import json, os
-w = json.load(open('out/d98_compare.json')).get('winner') if os.path.exists('out/d98_compare.json') else None      # D98's winner goes on, else D97's, else D96's, else D95's (then D94, then D93)
+w = json.load(open('out/d101_compare.json')).get('adopt') if os.path.exists('out/d101_compare.json') else None     # D101's adopted run goes on, else D98's winner, D97's, D96's, D95's (then D94, then D93)
+w = w or (json.load(open('out/d98_compare.json')).get('winner') if os.path.exists('out/d98_compare.json') else None)
 w = w or (json.load(open('out/d97_compare.json')).get('winner') if os.path.exists('out/d97_compare.json') else None)
 w = w or (json.load(open('out/d96_compare.json')).get('winner') if os.path.exists('out/d96_compare.json') else None)
 w = w or (json.load(open('out/d95_compare.json')).get('winner') if os.path.exists('out/d95_compare.json') else None)
@@ -209,7 +214,37 @@ flags_of() { python -I -c "
 import json
 q = json.load(open('out/$1/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool'), 'the base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
-print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else ''))"; }
+print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else '') + (' --d101 1' if q.get('d101') else ''))"; }
+if [ "$PROBE" = d101 ] || [ "$POST" = d101 ]; then                       # D101: the proposal in the prior's coordinates, smooth variance limits; on the base's frame rules
+  BASE101=${D101_BASE:-d92_cft}
+  [ -f "out/$BASE101/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE101/f0_age1/model_e60.pt (the D101 base; D101_BASE=<run folder> to name another)"; exit 1; }
+  FR101=$(python -I -c "
+import json
+q = json.load(open('out/$BASE101/f0_age1/q.json')); fr = q.get('frame', {})
+assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool') and not any(fr.get(k) for k in ('evt', 'trig', 'ceil', 'hier')) and not q.get('d101'), 'the D101 base must be a JAX flow run with D74, D76 and the subplot level, of before D101: ' + json.dumps(q)
+print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool') if fr.get(k)))") || { echo "cannot read the base run's setup (out/$BASE101/f0_age1/q.json)"; exit 1; }
+  ARMS101=${D101_ARMS:-cft hir hic}
+  for x in $ARMS101; do case "$x" in cft|hir|hic) ;; *) echo "unknown D101 arm $x (cft, hir, hic)"; exit 1;; esac; done
+fi
+if [ "$PROBE" = d101 ]; then
+  python -I -c "import sys, pyarrow.parquet as pq; n = pq.read_schema('data/seq.parquet').names; sys.exit(0 if 'd90_cut' in n and 'nf_n_s' in n else 1)" || { echo "this bundle's data is not the d90 / d92 frame (the event features need the neighbour fates)"; exit 1; }
+  echo "D101 on fold 0 (JAX): arms $ARMS101 with --d101 1 on the frame rules of $BASE101 ($FR101), 60 epochs; one at a time"
+  for x in $ARMS101; do echo "$x --growth $x $FR101"; done > out/.d101_arms
+  cat out/.d101_arms | xargs -P 1 -L 1 bash -c 'python -I nimiwae70_cv.py --data data --out out/d101_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --d101 1 --trees 0 --ckpts '"$CK"' --backend jax --device '"$D"' --threads '"$N"' "$@"' || { echo "an arm stopped or FAILED: see out/d101_*/f0_age1/run.log; rerun PROBE=d101 (finished epochs are kept)"; exit 1; }
+  echo "done training: now POST=d101 bash run.sh $D"
+  exit 0
+fi
+if [ "$POST" = d101 ]; then
+  RUNS101=""; NAMES101=""; for x in $ARMS101; do [ -f "out/d101_$x/f0_age1/model_e60.pt" ] && RUNS101="$RUNS101 out/d101_$x" && NAMES101="$NAMES101 d101_$x"; done   # the arms trained so far
+  [ -n "$RUNS101" ] || { echo "no D101 arm is finished (out/d101_*/f0_age1/model_e60.pt)"; exit 1; }
+  for r in out/$BASE101 $RUNS101; do                                     # one at a time; runs already rescored are kept
+    python -I nimiwae70_cv.py --data data --fold 0 --rescore91 "$r" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d101 (finished runs are kept)"; exit 1; }
+  done
+  python -I nimiwae98_turn.py data out --runs $BASE101 $NAMES101 --plots 40 --big 512 --samples held-aside --threads "$N" --clean $NAMES101 --json out/d101_turn.json || { echo "the checkpoint readings FAILED (nimiwae98_turn.py)"; exit 1; }
+  python -I nimiwae70_cv.py --out out --compare101 --ref101 "$BASE101" | tail -250 || { echo "the D101 comparison FAILED"; exit 1; }
+  echo "done: copy out/d101_* (the arm folders, out/d101_turn.json and out/d101_compare.json) back"
+  exit 0
+fi
 if [ "$PROBE" = d98 ] || [ "$POST" = d98 ]; then                         # D98: a prior over trees, on the base's frame rules
   BASE98=${D98_BASE:-d92_cft}
   [ -f "out/$BASE98/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE98/f0_age1/model_e60.pt (the D98 base and control; D98_BASE=<run folder> to name another)"; exit 1; }
