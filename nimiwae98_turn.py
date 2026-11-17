@@ -10,11 +10,17 @@ Per run and checkpoint, on the held-aside and on the fit sample:
   the measurement sd     exp(log_sd_dia), in log diameter
   the prior (hir, hic)   the spreads of the tree effects as shares of their caps and the share of trees at the cap; the fade
   q(tree effects)        the mean sd q gives each effect, against the sd the weighted draws have (K BIG): q too wide or too narrow
+  inside the data part   the diameter measurements against the rest; the share of draws the records all but rule out (data below -100) and
+                         why: the tree absent, or not yet at breast height, at a slot with a record
+  q(z) against the draws the weights keep: per dimension of z (the age latent apart) and for the log diameter at the first slot, the
+                         weighted sd over the drawn sd (below 1: q is wider than what the records allow) and the shift of the mean
+  the scale of z         per dimension: the prior's mean and sd, the proposal's, the share at the hard limits of the log variances, the
+                         share of draws outside the flow's box, and which dimensions carry the first diameter (--only-scale: this alone)
   the ridge              under the weights, the correlation of the rate effect with the log diameter at the first slot (q draws them
                          independently): a strong one is a posterior the proposal cannot follow
 and from run.log: the loss, the effective number of draws and the measurement sd by epoch.
 
-  python -I nimiwae98_turn.py DATA OUT [--runs d92_cft d98_hir d98_hic] [--epochs 12,24,36,48,60] [--plots 40] [--big 512] [--fold 0] [--json FILE]
+  python -I nimiwae98_turn.py DATA OUT [--runs d92_cft d98_hir d98_hic] [--epochs 12,24,36,48,60] [--plots 40] [--big 512] [--fold 0] [--samples held-aside,fit] [--only-scale] [--json FILE]
   python -I nimiwae98_turn.py --selftest"""
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # python -I leaves the script's folder out
@@ -22,7 +28,7 @@ import numpy as np, pandas as pd, torch
 from nimiwae import records, scoring
 from nimiwae.cli import _held
 from nimiwae.constants import TREE_RATE_SPREAD, RESPONSE_SPREAD, HEIGHT_SPREAD
-from nimiwae.model import gaussian_log_density
+from nimiwae.model import dia_log_sd, gaussian_log_density, normal_log_density
 from nimiwae.tensors import build_tensors, subset
 
 LOG_SQRT_2PI = 0.5 * np.log(2 * np.pi)
@@ -57,6 +63,21 @@ def parts(model, batch, K, size):
                 keep('weighted_sd', torch.sqrt((w[..., None] * (u - weighted_mean) ** 2).sum(0)))
                 keep('ridge', weighted_correlation(u[..., 0], torch.log(joint['dia'][..., 0].clamp(min=1e-3)), w))
             data_part = log_weight - z_part - effect_part
+            # inside the data part: the diameter measurements; and the draws the records all but rule out
+            log_dia = torch.log(joint['dia'].clamp(min=1e-3))
+            dia_sd = 0.5 * torch.log(torch.exp(2 * dia_log_sd(piece['log_dia'])) + torch.exp(2 * model.log_sd_dia))
+            dia_part = (normal_log_density(piece['log_dia'][None], log_dia, dia_sd[None]) * piece['has_dia'][None]).sum(-1)
+            recorded = piece['recorded'][None] > 0
+            lost = data_part < -100
+            keep('lost', lost.float().mean(0))
+            keep('lost_absent', (lost & ((joint['exists'] < 0.5) & recorded).any(-1)).float().mean(0))        # of them: the tree does not exist at a slot with a record
+            keep('lost_unborn', (lost & (~joint['born'] & recorded).any(-1)).float().mean(0))               # ... because it is not yet at breast height there
+            for name, part in (('dia', dia_part), ('rest', data_part - dia_part)): keep(name, part.mean(0)); keep(name + '_weighted', (w * part).sum(0))
+            # the proposal against the weighted draws: the latent's dimensions and the diameter at the first slot
+            spread = lambda x: (x.std(0), torch.sqrt((w[..., None] * (x - (w[..., None] * x).sum(0)) ** 2).sum(0)), ((w[..., None] * x).sum(0) - x.mean(0)) / x.std(0).clamp(min=1e-9))
+            for name, x in (('z', z), ('start', log_dia[..., :1])):
+                drawn, weighted, shift = spread(x)
+                keep(name + '_drawn_sd', drawn); keep(name + '_weighted_sd', weighted); keep(name + '_shift', shift.abs())
             keep('bound', torch.logsumexp(log_weight, 0) - np.log(K)); keep('ess', 1 / (w ** 2).sum(0))
             for name, part in (('data', data_part), ('z', z_part), ('effects', effect_part)):
                 keep(name, part.mean(0)); keep(name + '_weighted', (w * part).sum(0))
@@ -69,15 +90,52 @@ def prior_scales(model, batch):
     return dict(rate_spread=p['effect_spread'] / TREE_RATE_SPREAD, response_spread=p['response_spread'] / RESPONSE_SPREAD, height_spread=p['height_spread'] / HEIGHT_SPREAD, fade=p['fade'])
 
 
-def read_checkpoint(folder, epoch, samples, big, size):
+def latent_scale(model, batch, draws=256, trees=400):
+    """the scale of z per dimension -> dict of lists [LATENT_DIM]: the prior's sd and |mean| (medians over trees), the proposal's base sd and
+    |mean|, the share of entries at the hard limits of the two log variances (where no gradient passes), the share of base draws outside the
+    flow's box (there the flow is the identity), and how much of the drawn spread of the log diameter at the first slot each dimension
+    carries (the squared correlation over the draws, median over trees)"""
+    with torch.no_grad():
+        q_mean, q_log_var = model.encode(batch); p_mean, p_log_var = model.prior(batch)
+        box = float(model.flow.layers[0].B) if model.q_family == 'flow' else float('inf')
+        base = q_mean[None] + torch.exp(0.5 * q_log_var)[None] * torch.randn(64, *q_mean.shape)
+        outside = (base.abs() > box).float().mean((0, 1)); outside[:model.n_gaussian if model.q_family == 'flow' else 0] = 0.0
+        piece = subset(batch, slice(0, trees))
+        joint = model.joint(piece, draws)
+        z, start = joint['z'], torch.log(joint['dia'][..., 0].clamp(min=1e-3))
+        dz, ds = z - z.mean(0), (start - start.mean(0))[..., None]
+        carried = ((dz * ds).mean(0) ** 2 / ((dz ** 2).mean(0) * (ds ** 2).mean(0)).clamp(min=1e-18)).median(0).values
+    median = lambda x: x.median(0).values.tolist()
+    return dict(prior_sd=median(torch.exp(0.5 * p_log_var)), prior_mean=median(p_mean.abs()), q_sd=median(torch.exp(0.5 * q_log_var)), q_mean=median(q_mean.abs()),
+                prior_at_limit=(p_log_var >= 2.999).float().mean(0).tolist(), q_at_limit=(q_log_var >= 3.999).float().mean(0).tolist(), outside_box=outside.tolist(),
+                start_carried=carried.tolist(), box=box)
+
+
+def show_scale(run, epoch, scale):
+    order = sorted(range(len(scale['prior_mean'])), key=lambda d: -scale['prior_mean'][d])[:4]
+    print(f'{run:8s} e{epoch:<3d} z, the four dimensions with the largest prior means (box +-{scale["box"]:g}): ' + '; '.join(
+        f'dim {d}: |prior mean| {scale["prior_mean"][d]:.1f}, |q mean| {scale["q_mean"][d]:.1f}, prior sd {scale["prior_sd"][d]:.2f} (at its limit {100 * scale["prior_at_limit"][d]:.0f} %), q sd {scale["q_sd"][d]:.2f} '
+        f'(at its limit {100 * scale["q_at_limit"][d]:.0f} %), outside the box {100 * scale["outside_box"][d]:.0f} %, carries {100 * scale["start_carried"][d]:.0f} % of the first diameter\'s drawn spread' for d in order)
+        + f' | all dimensions: outside the box {100 * float(np.mean(scale["outside_box"][1:])):.0f} %', flush=True)
+
+
+def read_checkpoint(folder, epoch, samples, big, size, only_scale=False):
     model, _ = scoring.load_model(folder, f'model_e{epoch}.pt')
     result = dict(epoch=epoch, sd_dia=float(torch.exp(model.log_sd_dia.detach())), samples={})
+    torch.manual_seed(0)
+    result['scale'] = latent_scale(model, next(iter(samples.values())))
+    if only_scale: return result
     for name, batch in samples.items():
         torch.manual_seed(0)
         small, large = parts(model, batch, 32, 256), parts(model, batch, big, max(8, size * 32 // big))
         r = dict(trees=int(batch['valid'].shape[0]), bound_32=float(small['bound'].mean()), bound_big=float(large['bound'].mean()),
                  ess_32=float(small['ess'].median()), ess_big_share=float(large['ess'].median()) / big)
-        for part in ('data', 'z', 'effects'): r[part], r[part + '_weighted'] = float(small[part].mean()), float(large[part + '_weighted'].mean())
+        for part in ('data', 'z', 'effects', 'dia', 'rest'): r[part], r[part + '_weighted'] = float(small[part].mean()), float(large[part + '_weighted'].mean())
+        enough = large['ess'] >= 8
+        r.update(lost=float(small['lost'].mean()), lost_absent=float(small['lost_absent'].mean()), lost_unborn=float(small['lost_unborn'].mean()),
+                 start_drawn_sd=float(large['start_drawn_sd'].median()), start_weighted_sd=float(large['start_weighted_sd'][enough].median()) if enough.any() else None,
+                 z_narrowing=(large['z_weighted_sd'][enough] / large['z_drawn_sd'][enough].clamp(min=1e-9)).median(0).values.tolist() if enough.any() else None,
+                 z_shift=large['z_shift'][enough].median(0).values.tolist() if enough.any() else None, z_drawn_sd=large['z_drawn_sd'].median(0).values.tolist())
         if model.n_effects:
             informed = large['ess'] >= 8                                    # the weighted moments need a few effective draws
             r.update(q_sd=large['q_sd'].mean(0).tolist(), informed_share=float(informed.float().mean()), sd_of_q_means=large['q_mean'].std(0).tolist())
@@ -111,6 +169,12 @@ def show(run, result):
                 f'ESS {r["ess_32"]:4.1f} of 32, {100 * r["ess_big_share"]:4.1f} % at K big | data {r["data"]:+8.2f} ({r["data_weighted"]:+8.2f} weighted)  z {r["z"]:+7.2f} ({r["z_weighted"]:+7.2f})  '
                 f'effects {r["effects"]:+6.2f} ({r["effects_weighted"]:+6.2f}) | sd_dia {result["sd_dia"]:.4f}')
         print(line, flush=True)
+        narrowing, shift = r['z_narrowing'] or [float('nan')] * 2, r['z_shift'] or [float('nan')] * 2
+        print(f'{"":24s} in the data part: diameters {r["dia"]:+8.2f} ({r["dia_weighted"]:+6.2f} weighted), the rest {r["rest"]:+8.2f} ({r["rest_weighted"]:+6.2f}) | draws the records all but rule out (data below -100): '
+              f'{100 * r["lost"]:.1f} %, with the tree absent at a recorded slot {100 * r["lost_absent"]:.1f} %, not yet at breast height there {100 * r["lost_unborn"]:.1f} % | log diameter at the first slot: sd drawn '
+              f'{r["start_drawn_sd"]:.3f}, weighted {r["start_weighted_sd"] if r["start_weighted_sd"] is None else round(r["start_weighted_sd"], 3)} | z: weighted sd / drawn sd, age latent {narrowing[0]:.2f}, the others '
+              f'{np.mean(narrowing[1:]):.2f} (smallest {np.min(narrowing[1:]):.2f}); shift in drawn sds, age latent {shift[0]:.2f}, the others {np.mean(shift[1:]):.2f} (largest {np.max(shift[1:]):.2f}); '
+              f'drawn sd, age latent {r["z_drawn_sd"][0]:.2f}, the others {np.mean(r["z_drawn_sd"][1:]):.2f}', flush=True)
         if 'q_sd' in r:
             prior = r['prior']
             if 'weighted_sd' in r:                                          # on the trees with 8 effective draws at K big
@@ -153,6 +217,7 @@ def main():
         print(f'{run} run.log, every 6 epochs and the last: loss ' + ' '.join(f'{h["epoch"] + 1}:{h["loss"]:+.2f}' for h in every) + ' | ESS ' + ' '.join(f'{h["ess_last_batch"]:.1f}' for h in every)
               + ' | sd_dia ' + ' '.join(f'{h["sd_disc"]:.4f}' for h in every), flush=True)
     rows = curve_samples(data, fold, n_plots, None)
+    if '--samples' in arguments: rows = {name: sample for name, sample in rows.items() if name in option('--samples', '').split(',')}
     results = {}
     for run in runs:
         first, _ = scoring.load_model(folder(run), f'model_e{epochs[0]}.pt')
@@ -161,9 +226,9 @@ def main():
         results[run] = []
         for epoch in epochs:
             if not os.path.exists(f'{folder(run)}/model_e{epoch}.pt'): print(f'{run}: no model_e{epoch}.pt'); continue
-            result = read_checkpoint(folder(run), epoch, samples, big, 256)
+            result = read_checkpoint(folder(run), epoch, samples, big, 256, only_scale='--only-scale' in arguments)
             if epoch in curve: result['curve'] = curve[epoch]; print(f'{run} e{epoch}: the run\'s own curve (its larger samples): held-aside {curve[epoch]["monitor_bound"]:+.3f}, fit {curve[epoch]["fit_bound"]:+.3f}', flush=True)
-            results[run].append(result); show(run, result)
+            results[run].append(result); show_scale(run, epoch, result['scale']); show(run, result)
     if '--json' in arguments: json.dump(results, open(option('--json', None), 'w'), indent=1)
 
 
