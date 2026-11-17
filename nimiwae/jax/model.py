@@ -147,8 +147,9 @@ class TreeModel(nnx.Module):
         return mean * keep, log_var * keep
 
     def sample_latent(self, mean, log_var, tree_state, noise, frame=None):
-        """frame (D101): the prior's mean and sd, held fixed; the Gaussian and the flow then draw a standardised latent u and
-        z = mean + sd x u"""
+        """frame (D101): the prior's mean and sd; the Gaussian and the flow then draw a standardised latent u and z = mean + sd x u.
+        The frame keeps its gradient (am. 2): log p(z) - log q(z) is then free of the prior's parameters, which are trained through what
+        z does in the model. Held fixed, the prior chased itself and training blew up."""
         e = mean + jnp.exp(0.5 * log_var) * noise
         u, log_q = e, gaussian_log_density(e, mean, log_var)
         if self.flow is not None:
@@ -242,7 +243,7 @@ class TreeModel(nnx.Module):
         q_mean, q_log_var, tree_state, slot_states = self.encode(batch, tables)
         token = self.prior_statics(batch)
         p_mean, p_log_var = self.prior(token)
-        frame = (jax.lax.stop_gradient(p_mean), jax.lax.stop_gradient(jnp.exp(0.5 * p_log_var))) if self.prior_frame else None      # D101: the prior, held fixed inside the proposal
+        frame = (p_mean, jnp.exp(0.5 * p_log_var)) if self.prior_frame else None      # D101 am. 2: z = mean + sd x u with its gradient: the prior's parameters are trained through what z does in the model
         z, log_q_z = self.sample_latent(q_mean, q_log_var, tree_state, noise[..., :LATENT_DIM], frame)
 
         disturbance, severity, log_p_disturbance, log_q_disturbance, log_q_disturbance_fixed = self.growth.disturbance, None, 0.0, 0.0, 0.0
