@@ -2168,6 +2168,8 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Runs:** `out/d101b_cft`, `d101b_hir`, `d101b_hic` (the failed first run was `out/d101_cft`; a new name so that its saved state cannot be resumed). The control first: `D101_ARMS=cft PROBE=d101`, read on the watcher against `d92_cft` over its first epochs (the shipped form went wrong at epochs 4 to 8), then the two forms.
 - **PyTorch** stays as the scorer; nothing waits on its training side any more.
 
+**D101 bundle, corrected (2026-11-17):** `FIA/nimiwae_r8/nimiwae70_gpu_d101b.tar`, md5 25757d1b394db6d18a1b35db57fe49d0, commit d4dc889; its 55 code files equal the commit; not yet run on the GPU. The bundle of before (md5 91b084e9...) carried the fault and is removed here. Checked before packing: a short training of the committed code runs; the dry `PROBE=d101` issues the three commands into `out/d101b_<arm>` (`D101_ARMS=cft`: the control alone). The `POST=d101` path with the new names has not been run end to end (it was, with the old names, on the stub).
+
 ## D100 — Less waiting on JAX compilation (user, 2026-11-17: "make use of all of these so that the wait time is reduced next time"; recorded before any code)
 **Why.** Every start of a JAX run compiles: the PyTorch = JAX check (one program per configuration, about 40) and the training step, which is compiled twice per run because the last batch of an epoch is shorter. Nothing is kept between processes, so a resume or a second arm of the same form pays again. Measured on the CPU stub before this decision: about 20 to 25 s per training process (epoch 0 against epoch 1). No GPU figure exists.
 
