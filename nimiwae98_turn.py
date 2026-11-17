@@ -1,0 +1,170 @@
+"""D98 am. 3: why the bound of `hir` / `hic` turns after epoch 24 to 30. One fixed sample of trees (the first PLOTS plots of the run's own
+held-aside and fit curve samples), every saved checkpoint of each run, PyTorch on the CPU; nothing is trained.
+
+Per run and checkpoint, on the held-aside and on the fit sample:
+  bound K 32 / K BIG     the bound as the run takes it, and with many more draws. More draws close the gap the proposal leaves: a bound that
+                         falls at K 32 and holds at K BIG is the proposal falling behind; one that falls at both is the model itself.
+  ESS                    the median effective number of draws (K 32), and its share of K at K BIG
+  the three parts        log weight = data (records given the latents) + z (log p(z) - log q(z)) + tree effects (log p(u) - log q(u)):
+                         each part's mean over the draws, and its mean under the importance weights (K BIG): which part pays
+  the measurement sd     exp(log_sd_dia), in log diameter
+  the prior (hir, hic)   the spreads of the tree effects as shares of their caps and the share of trees at the cap; the fade
+  q(tree effects)        the mean sd q gives each effect, against the sd the weighted draws have (K BIG): q too wide or too narrow
+  the ridge              under the weights, the correlation of the rate effect with the log diameter at the first slot (q draws them
+                         independently): a strong one is a posterior the proposal cannot follow
+and from run.log: the loss, the effective number of draws and the measurement sd by epoch.
+
+  python -I nimiwae98_turn.py DATA OUT [--runs d92_cft d98_hir d98_hic] [--epochs 12,24,36,48,60] [--plots 40] [--big 512] [--fold 0] [--json FILE]
+  python -I nimiwae98_turn.py --selftest"""
+import json, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # python -I leaves the script's folder out
+import numpy as np, pandas as pd, torch
+from nimiwae import records, scoring
+from nimiwae.cli import _held
+from nimiwae.constants import TREE_RATE_SPREAD, RESPONSE_SPREAD, HEIGHT_SPREAD
+from nimiwae.model import gaussian_log_density
+from nimiwae.tensors import build_tensors, subset
+
+LOG_SQRT_2PI = 0.5 * np.log(2 * np.pi)
+EFFECTS = ('rate', 'response strength', 'height offset')
+
+
+def weighted_correlation(a, b, w):
+    """per column: the correlation of a and b [draws, trees] under the weights w (each column sums to 1)"""
+    mean = lambda x: (w * x).sum(0)
+    da, db = a - mean(a), b - mean(b)
+    return mean(da * db) / torch.sqrt(mean(da ** 2) * mean(db ** 2)).clamp(min=1e-12)
+
+
+def parts(model, batch, K, size):
+    """K draws per tree, in pieces of `size` trees -> dict of [trees] tensors (and [trees, effects] for the tree effects)"""
+    out = {}
+    def keep(name, value): out.setdefault(name, []).append(value)
+    for first in range(0, batch['valid'].shape[0], size):
+        piece = subset(batch, slice(first, first + size))
+        with torch.no_grad():
+            joint = model.joint(piece, K)
+            log_weight, z = joint['log_weight'], joint['z']
+            q_mean, q_log_var = model.encode(piece)
+            z_part = gaussian_log_density(z, *model.prior(piece)) - model.log_q(z, q_mean, q_log_var)
+            effect_part = torch.zeros_like(log_weight)
+            w = torch.softmax(log_weight, 0)
+            if model.n_effects:
+                u, (mean_u, log_var_u) = joint['effects'], model.effect_posterior()
+                effect_part = (-0.5 * u ** 2 - LOG_SQRT_2PI).sum(-1) - gaussian_log_density(u, mean_u[None], log_var_u[None])
+                weighted_mean = (w[..., None] * u).sum(0)
+                keep('q_sd', torch.exp(0.5 * log_var_u)); keep('q_mean', mean_u)
+                keep('weighted_sd', torch.sqrt((w[..., None] * (u - weighted_mean) ** 2).sum(0)))
+                keep('ridge', weighted_correlation(u[..., 0], torch.log(joint['dia'][..., 0].clamp(min=1e-3)), w))
+            data_part = log_weight - z_part - effect_part
+            keep('bound', torch.logsumexp(log_weight, 0) - np.log(K)); keep('ess', 1 / (w ** 2).sum(0))
+            for name, part in (('data', data_part), ('z', z_part), ('effects', effect_part)):
+                keep(name, part.mean(0)); keep(name + '_weighted', (w * part).sum(0))
+    return {name: torch.cat(values) for name, values in out.items()}
+
+
+def prior_scales(model, batch):
+    """hir / hic: the caps-bounded spreads of the population -> dict of [trees] tensors"""
+    with torch.no_grad(): p = model.growth.population(model.prior_statics(batch), batch)
+    return dict(rate_spread=p['effect_spread'] / TREE_RATE_SPREAD, response_spread=p['response_spread'] / RESPONSE_SPREAD, height_spread=p['height_spread'] / HEIGHT_SPREAD, fade=p['fade'])
+
+
+def read_checkpoint(folder, epoch, samples, big, size):
+    model, _ = scoring.load_model(folder, f'model_e{epoch}.pt')
+    result = dict(epoch=epoch, sd_dia=float(torch.exp(model.log_sd_dia.detach())), samples={})
+    for name, batch in samples.items():
+        torch.manual_seed(0)
+        small, large = parts(model, batch, 32, 256), parts(model, batch, big, max(8, size * 32 // big))
+        r = dict(trees=int(batch['valid'].shape[0]), bound_32=float(small['bound'].mean()), bound_big=float(large['bound'].mean()),
+                 ess_32=float(small['ess'].median()), ess_big_share=float(large['ess'].median()) / big)
+        for part in ('data', 'z', 'effects'): r[part], r[part + '_weighted'] = float(small[part].mean()), float(large[part + '_weighted'].mean())
+        if model.n_effects:
+            informed = large['ess'] >= 8                                    # the weighted moments need a few effective draws
+            r.update(q_sd=large['q_sd'].mean(0).tolist(), informed_share=float(informed.float().mean()), sd_of_q_means=large['q_mean'].std(0).tolist())
+            if informed.any():
+                r.update(weighted_sd=large['weighted_sd'][informed].mean(0).tolist(), q_sd_informed=large['q_sd'][informed].mean(0).tolist(),
+                         ridge_median=float(large['ridge'][informed].median()), ridge_strong=float((large['ridge'][informed].abs() > 0.5).float().mean()))
+            scales = prior_scales(model, batch)
+            r['prior'] = {key: dict(mean=float(v.mean()), at_cap=float((v > 0.99).float().mean())) if key != 'fade' else dict(median=float(v.median())) for key, v in scales.items()}
+        result['samples'][name] = r
+    return result
+
+
+def curve_samples(data, fold, n_plots, vocabulary_of, seed=0, curve_plots=500):
+    """the first n_plots plots of the run's held-aside and fit curve samples (cli.run draws them with this generator, in this order) -> rows"""
+    rows, (_, monitor_plots, fit_plots) = _held(data, fold)
+    records.set_record_table(rows)
+    rng = np.random.default_rng(seed)
+    monitor, fit = rng.permutation(monitor_plots)[:curve_plots][:n_plots], rng.permutation(fit_plots)[:curve_plots][:n_plots]
+    return {'held-aside': rows[rows.plot_key.isin(set(monitor))], 'fit': rows[rows.plot_key.isin(set(fit))]}
+
+
+def log_series(folder):
+    """the epoch lines of run.log -> list of dicts"""
+    lines = [line for line in open(f'{folder}/run.log', errors='replace') if line.startswith('{"epoch"') and '"loss"' in line]
+    return [json.loads(line[:line.rindex('}') + 1]) for line in lines]
+
+
+def show(run, result):
+    for name, r in result['samples'].items():
+        line = (f'{run:8s} e{result["epoch"]:<3d} {name:10s} {r["trees"]:5d} trees | bound K32 {r["bound_32"]:+7.3f}  K big {r["bound_big"]:+7.3f}  gap {r["bound_big"] - r["bound_32"]:5.2f} | '
+                f'ESS {r["ess_32"]:4.1f} of 32, {100 * r["ess_big_share"]:4.1f} % at K big | data {r["data"]:+8.2f} ({r["data_weighted"]:+8.2f} weighted)  z {r["z"]:+7.2f} ({r["z_weighted"]:+7.2f})  '
+                f'effects {r["effects"]:+6.2f} ({r["effects_weighted"]:+6.2f}) | sd_dia {result["sd_dia"]:.4f}')
+        print(line, flush=True)
+        if 'q_sd' in r:
+            prior = r['prior']
+            if 'weighted_sd' in r:                                          # on the trees with 8 effective draws at K big
+                pairs = ', '.join(f'{label} {q:.2f} / {w:.2f}' for label, q, w in zip(EFFECTS, r['q_sd_informed'], r['weighted_sd']))
+                posterior = f'q sd / weighted sd on the {100 * r["informed_share"]:.0f} % of trees with 8 effective draws: {pairs}; the ridge: median {r["ridge_median"]:+.2f}, beyond 0.5 in {100 * r["ridge_strong"]:.0f} %'
+            else: posterior = 'q sd: ' + ', '.join(f'{label} {q:.2f}' for label, q in zip(EFFECTS, r['q_sd'])) + '; no tree with 8 effective draws'
+            print(f'{"":24s} {posterior} | '
+                  f'spreads as shares of their caps (at the cap): rate {prior["rate_spread"]["mean"]:.2f} ({100 * prior["rate_spread"]["at_cap"]:.0f} %), '
+                  f'response {prior["response_spread"]["mean"]:.2f} ({100 * prior["response_spread"]["at_cap"]:.0f} %), height {prior["height_spread"]["mean"]:.2f} ({100 * prior["height_spread"]["at_cap"]:.0f} %); '
+                  f'fade {prior["fade"]["median"]:.3f} / yr', flush=True)
+
+
+def selftest():
+    """the weighted correlation: equal weights on a known case, and all the weight on ten draws"""
+    torch.manual_seed(0)
+    a = torch.randn(4000, 3); b = 0.8 * a + 0.6 * torch.randn(4000, 3); w = torch.full((4000, 3), 1 / 4000)
+    c = weighted_correlation(a, b, w)
+    assert (c - 0.8).abs().max() < 0.05, c
+    w2 = torch.zeros(4000, 3); w2[:10] = 0.1                                # all the weight on ten draws: their own correlation
+    expected = torch.stack([torch.corrcoef(torch.stack([a[:10, j], b[:10, j]]))[0, 1] for j in range(3)])
+    assert (weighted_correlation(a, b, w2) - expected).abs().max() < 1e-5
+    print('selftest: weighted correlation PASS')
+
+
+def main():
+    arguments = sys.argv[1:]
+    if '--selftest' in arguments: return selftest()
+    option = lambda name, default: arguments[arguments.index(name) + 1] if name in arguments else default
+    data, out = arguments[0], arguments[1]
+    runs = ['d92_cft', 'd98_hir', 'd98_hic']
+    if '--runs' in arguments:                                              # the names up to the next option
+        rest = arguments[arguments.index('--runs') + 1:]
+        runs = rest[:next((i for i, r in enumerate(rest) if r.startswith('--')), len(rest))]
+    epochs, n_plots, big, fold = [int(e) for e in option('--epochs', '12,24,36,48,60').split(',')], int(option('--plots', 40)), int(option('--big', 512)), int(option('--fold', 0))
+    torch.set_num_threads(int(option('--threads', 8)))
+    folder = lambda run: f'{out}/{run}/f{fold}_age1'
+    for run in runs:                                                        # what the run logged, by epoch
+        series = log_series(folder(run))
+        every = [h for h in series if (h['epoch'] + 1) % 6 == 0 or h is series[-1]]
+        print(f'{run} run.log, every 6 epochs and the last: loss ' + ' '.join(f'{h["epoch"] + 1}:{h["loss"]:+.2f}' for h in every) + ' | ESS ' + ' '.join(f'{h["ess_last_batch"]:.1f}' for h in every)
+              + ' | sd_dia ' + ' '.join(f'{h["sd_disc"]:.4f}' for h in every), flush=True)
+    rows = curve_samples(data, fold, n_plots, None)
+    results = {}
+    for run in runs:
+        first, _ = scoring.load_model(folder(run), f'model_e{epochs[0]}.pt')
+        samples = {name: build_tensors(sample, first.vocabulary)[0] for name, sample in rows.items()}       # one vocabulary per run: every checkpoint shares it
+        curve = {point['epoch']: point for point in json.load(open(f'{folder(run)}/curve.json'))} if os.path.exists(f'{folder(run)}/curve.json') else {}
+        results[run] = []
+        for epoch in epochs:
+            if not os.path.exists(f'{folder(run)}/model_e{epoch}.pt'): print(f'{run}: no model_e{epoch}.pt'); continue
+            result = read_checkpoint(folder(run), epoch, samples, big, 256)
+            if epoch in curve: result['curve'] = curve[epoch]; print(f'{run} e{epoch}: the run\'s own curve (its larger samples): held-aside {curve[epoch]["monitor_bound"]:+.3f}, fit {curve[epoch]["fit_bound"]:+.3f}', flush=True)
+            results[run].append(result); show(run, result)
+    if '--json' in arguments: json.dump(results, open(option('--json', None), 'w'), indent=1)
+
+
+if __name__ == '__main__': main()
