@@ -117,6 +117,8 @@ case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; 
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
 [ "$Q" = flow ] && O=${O}flow
 case "$BK" in torch) ;; jax) O=${O}_jax; export XLA_PYTHON_CLIENT_PREALLOCATE=false
+  mkdir -p out; export JAX_COMPILATION_CACHE_DIR=${JAX_COMPILATION_CACHE_DIR:-$PWD/out/.jax_cache}   # D100: compiled programs are kept between starts (the check below, a resume, an arm run again),
+  export JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS=${JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS:-0}       # the small ones too
   python -I tests/nimiwae_equivalence.py data . | tail -1 || exit 1;;   # the JAX model must match PyTorch on this machine first (D99: the package's)
   *) echo "BACKEND must be torch or jax, not $BK"; exit 1;; esac
 python -I nimiwae70_verify.py data | tail -1 || exit 1
