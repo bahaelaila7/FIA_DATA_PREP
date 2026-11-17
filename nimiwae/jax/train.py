@@ -142,11 +142,11 @@ def load_state(path, setup, model, optimizer, rng):
 
 
 def train(rows, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', on_epoch=None, q='gauss', flow=None,
-          d74=False, state_path=None, d76=False, sapling=False, d85=False, frame=None, stop=None, growth='flex', pred=False):
+          d74=False, state_path=None, d76=False, sapling=False, d85=False, frame=None, stop=None, growth='flex', pred=False, d101=False):
     """Fit one model on the fit plots' rows -> (the PyTorch model with the averaged weights, the history). on_epoch(epoch, model, record) is
     called after every epoch with that model on `device`. state_path: the full training state is saved there after every completed epoch
     (and its on_epoch), and an existing file resumes after its epoch if the setup matches. stop(): asked after every epoch; when true the
-    state is saved and Stopped is raised."""
+    state is saved and Stopped is raised. d101: the proposal in the prior's coordinates and smooth variance limits (D101)."""
     assert set(rows.split.unique()) <= {'train'}, 'validation and test plots never enter fitting'
     torch.manual_seed(seed); torch.set_num_threads(threads)
     rng = np.random.default_rng(seed)
@@ -185,7 +185,7 @@ def train(rows, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3
     assert growth not in CEILING_FORMS or rules.reference_sizes, 'the forms with a ceiling need the species\' reference sizes (the frame rule ceil)'
     assert growth not in EVENT_FLAG_FORMS or rules.event_flag, 'the growth forms cre / cfe need the event flag (the frame rule evt)'
     # the model starts in PyTorch (its initial values) and is copied into Flax
-    torch_model = make_model(vocabulary, age=age, q=q, flow=flow, height='t' if d74 else 'gauss', growth=growth)
+    torch_model = make_model(vocabulary, age=age, q=q, flow=flow, height='t' if d74 else 'gauss', growth=growth, prior_frame=d101, soft_limits=d101)
     model, steps_per_epoch = weights.from_torch(torch_model), (n + bs - 1) // bs
     torch_model.to(device)
     optimizer = make_optimizer(model, lr, warmup=max(1, int(0.05 * epochs * steps_per_epoch)))       # optax: 0 warmup steps would hold the learning rate at 0

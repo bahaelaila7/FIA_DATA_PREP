@@ -8,7 +8,8 @@ It only reads what the runs already write (nimiwae70_cv.py): per arm folder out/
 epoch: loss, seconds, ...), curve.json (fit and held-out monitor bounds), scores.json (checkpoint scores) and done.json. So it can be
 started or stopped at any time, also for runs already in progress, and never touches a run. The page refreshes itself every 30 s.
 Rescoring (POST=d91 / d92: nimiwae70_cv.py --rescore91) writes rows91_e<epoch>.parquet per run when that run is finished (all held plots, three
-scoring seeds); the page shows their means per run as they appear, and the comparison (out/d9*_compare.json) when it is written."""
+scoring seeds); the page shows their means per run as they appear, and the comparison (out/d*_compare.json) when it is written. data.json also
+carries the per-checkpoint readings out/d*_turn.json (nimiwae98_turn.py)."""
 import sys, os, json, glob, time, argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -73,7 +74,7 @@ def read_arm(d, epochs):
 def collect(out, epochs):
     arms = [read_arm(os.path.dirname(p), epochs) for p in sorted(glob.glob(f'{out}/*/f*_age*/run.log'))]
     extra, full = {}, {}
-    for p in sorted(glob.glob(f'{out}/d9*_compare.json')):                 # a comparison's outcome in short (shown on the page) and in full (data.json: 'compare')
+    for p in sorted(glob.glob(f'{out}/d*_compare.json')):                  # a comparison's outcome in short (shown on the page) and in full (data.json: 'compare')
         try: c = json.load(open(p))
         except (OSError, ValueError): continue                             # being written
         full[os.path.basename(p)] = c
@@ -81,7 +82,11 @@ def collect(out, epochs):
             extra[os.path.basename(p)] = dict(adopt=c.get('adopt'), **{k: c[k] for k in ('undecided', 'inconclusive_bars') if c.get(k)},
                                               arms={k: v.get('status', 'pass' if v.get('passes') else 'fail') for k, v in c['arms'].items()})
         else: extra[os.path.basename(p)] = c.get('adopt', c.get('verdict'))
-    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra, compare=full)
+    turn = {}
+    for p in sorted(glob.glob(f'{out}/d*_turn.json')):                     # the per-checkpoint readings of nimiwae98_turn.py (D101), in full (data.json: 'turn')
+        try: turn[os.path.basename(p)] = json.load(open(p))
+        except (OSError, ValueError): continue
+    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra, compare=full, turn=turn)
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

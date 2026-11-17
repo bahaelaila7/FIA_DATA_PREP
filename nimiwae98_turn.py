@@ -18,9 +18,10 @@ Per run and checkpoint, on the held-aside and on the fit sample:
                          share of draws outside the flow's box, and which dimensions carry the first diameter (--only-scale: this alone)
   the ridge              under the weights, the correlation of the rate effect with the log diameter at the first slot (q draws them
                          independently): a strong one is a posterior the proposal cannot follow
-and from run.log: the loss, the effective number of draws and the measurement sd by epoch.
+and from run.log: the loss, the effective number of draws and the measurement sd by epoch. --clean RUN ...: D101's bar G1 for those runs
+(is the run a clean reading?), written with the readings: the JSON is {runs: ..., clean: ...}.
 
-  python -I nimiwae98_turn.py DATA OUT [--runs d92_cft d98_hir d98_hic] [--epochs 12,24,36,48,60] [--plots 40] [--big 512] [--fold 0] [--samples held-aside,fit] [--only-scale] [--json FILE]
+  python -I nimiwae98_turn.py DATA OUT [--runs d92_cft d98_hir d98_hic] [--epochs 12,24,36,48,60] [--plots 40] [--big 512] [--fold 0] [--samples held-aside,fit] [--only-scale] [--clean RUN ...] [--json FILE]
   python -I nimiwae98_turn.py --selftest"""
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # python -I leaves the script's folder out
@@ -187,6 +188,22 @@ def show(run, result):
                   f'fade {prior["fade"]["median"]:.3f} / yr', flush=True)
 
 
+def clean_reading(results, series):
+    """D101 bar G1 for one run -> dict: is it a clean reading? flowed draws outside the box at most 5 % at every checkpoint; the gap between
+    the bound with many draws and with 32 at epoch 60 at most its value at epoch 24 + 0.10; the training loss at epoch 60 at most that
+    at epoch 30. Epochs the run does not have make it unreadable (clean: None)."""
+    by_epoch, loss = {r['epoch']: r for r in results}, {h['epoch'] + 1: h['loss'] for h in series}
+    if not results: return dict(clean=None, misses=['no checkpoint is saved'])
+    outside = max(float(np.mean(r['scale']['outside_box'][1:])) for r in results)
+    gap = lambda e: (lambda s: s['bound_big'] - s['bound_32'])(next(iter(by_epoch[e]['samples'].values())))
+    reading = dict(outside_box_largest=outside)
+    if not {24, 60} <= set(by_epoch) or not {30, 60} <= set(loss) or not by_epoch[60]['samples']: return dict(reading, clean=None, misses=['epochs 24, 30 and 60 are needed'])
+    reading.update(gap_e24=gap(24), gap_e60=gap(60), loss_e30=loss[30], loss_e60=loss[60])
+    misses = [name for name, missed in (('draws outside the box above 5 %', outside > 0.05), ('the gap grew by more than 0.10 from epoch 24 to 60', reading['gap_e60'] > reading['gap_e24'] + 0.10),
+                                        ('the training loss rose from epoch 30 to 60', loss[60] > loss[30])) if missed]
+    return dict(reading, clean=not misses, misses=misses)
+
+
 def selftest():
     """the weighted correlation: equal weights on a known case, and all the weight on ten draws"""
     torch.manual_seed(0)
@@ -197,6 +214,13 @@ def selftest():
     expected = torch.stack([torch.corrcoef(torch.stack([a[:10, j], b[:10, j]]))[0, 1] for j in range(3)])
     assert (weighted_correlation(a, b, w2) - expected).abs().max() < 1e-5
     print('selftest: weighted correlation PASS')
+    made = lambda outside, gap24, gap60: [dict(epoch=e, scale=dict(outside_box=[0.0] + [outside] * 15), samples={'held-aside': dict(bound_32=0.0, bound_big=g)}) for e, g in ((24, gap24), (60, gap60))]
+    falling, rising = [dict(epoch=e - 1, loss=-e / 60) for e in range(1, 61)], [dict(epoch=e - 1, loss=abs(e - 30) / 60) for e in range(1, 61)]
+    assert clean_reading(made(0.01, 0.15, 0.20), falling)['clean'] is True
+    assert clean_reading(made(0.20, 0.15, 0.20), falling)['misses'] == ['draws outside the box above 5 %']
+    assert clean_reading(made(0.01, 0.15, 0.40), rising)['misses'] == ['the gap grew by more than 0.10 from epoch 24 to 60', 'the training loss rose from epoch 30 to 60']
+    assert clean_reading(made(0.01, 0.15, 0.20)[:1], falling)['clean'] is None
+    print('selftest: the clean-reading rule (D101 G1) PASS')
 
 
 def main():
@@ -220,16 +244,23 @@ def main():
     if '--samples' in arguments: rows = {name: sample for name, sample in rows.items() if name in option('--samples', '').split(',')}
     results = {}
     for run in runs:
-        first, _ = scoring.load_model(folder(run), f'model_e{epochs[0]}.pt')
+        saved = [epoch for epoch in epochs if os.path.exists(f'{folder(run)}/model_e{epoch}.pt')]
+        results[run] = []
+        if not saved: print(f'{run}: none of the checkpoints {epochs} is saved'); continue
+        first, _ = scoring.load_model(folder(run), f'model_e{saved[0]}.pt')
         samples = {name: build_tensors(sample, first.vocabulary)[0] for name, sample in rows.items()}       # one vocabulary per run: every checkpoint shares it
         curve = {point['epoch']: point for point in json.load(open(f'{folder(run)}/curve.json'))} if os.path.exists(f'{folder(run)}/curve.json') else {}
-        results[run] = []
-        for epoch in epochs:
-            if not os.path.exists(f'{folder(run)}/model_e{epoch}.pt'): print(f'{run}: no model_e{epoch}.pt'); continue
+        for epoch in saved:
             result = read_checkpoint(folder(run), epoch, samples, big, 256, only_scale='--only-scale' in arguments)
             if epoch in curve: result['curve'] = curve[epoch]; print(f'{run} e{epoch}: the run\'s own curve (its larger samples): held-aside {curve[epoch]["monitor_bound"]:+.3f}, fit {curve[epoch]["fit_bound"]:+.3f}', flush=True)
             results[run].append(result); show_scale(run, epoch, result['scale']); show(run, result)
-    if '--json' in arguments: json.dump(results, open(option('--json', None), 'w'), indent=1)
+    clean = {}
+    if '--clean' in arguments:                                             # D101 G1, for the runs named
+        rest = arguments[arguments.index('--clean') + 1:]
+        for run in rest[:next((i for i, r in enumerate(rest) if r.startswith('--')), len(rest))]:
+            clean[run] = clean_reading(results[run], log_series(folder(run)))
+            print(f'{run}: {"a clean reading" if clean[run]["clean"] else "NOT a clean reading" if clean[run]["clean"] is False else "not readable"} (D101 G1): ' + json.dumps(clean[run]), flush=True)
+    if '--json' in arguments: json.dump(dict(runs=results, clean=clean), open(option('--json', None), 'w'), indent=1)
 
 
 if __name__ == '__main__': main()

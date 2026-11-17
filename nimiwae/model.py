@@ -39,6 +39,17 @@ def gaussian_log_density(x, mean, log_var):
     return (-0.5 * (x - mean) ** 2 / torch.exp(log_var) - 0.5 * log_var - LOG_SQRT_2PI).sum(-1)
 
 
+def soft_limit(x, low, high):
+    """x squeezed into (low, high) smoothly (D101): equal to x at 0 with slope 1 there, and with a gradient everywhere. A hard clamp
+    passes none at its limits, so a value that reached one stayed there (D98 am. 3)."""
+    share = -low / (high - low)
+    return low + (high - low) * torch.sigmoid(x / ((high - low) * share * (1 - share)) + math.log(share / (1 - share)))
+
+
+def hard_limit(x, low, high):
+    return x.clamp(low, high)
+
+
 def dia_log_sd(log_dia):
     """FIA's measurement tolerance of a diameter, on the log scale"""
     return 0.5 * torch.log(0.02 ** 2 + (0.06 / torch.exp(log_dia)) ** 2)
@@ -124,8 +135,9 @@ class Decoded(NamedTuple):
 
 
 class TreeModel(nn.Module):
-    def __init__(self, sizes, rules, age=True, q='gauss', flow_config=None, height='gauss', architecture=None, censor='known', growth='flex'):
+    def __init__(self, sizes, rules, age=True, q='gauss', flow_config=None, height='gauss', architecture=None, censor='known', growth='flex', prior_frame=False, soft_limits=False):
         super().__init__()
+        self.prior_frame, self.soft_limits, self.limit = prior_frame, soft_limits, soft_limit if soft_limits else hard_limit    # D101
         assert q in ('gauss', 'flow') and height in ('gauss', 't') and censor in ('known', 'mar')
         architecture = {**ARCHITECTURE_DEFAULT, **(architecture or {})}                                # D82
         width, layers = architecture['d'], architecture['layers']
@@ -195,32 +207,43 @@ class TreeModel(nn.Module):
         states = self.encoder(torch.cat([self.encoder_statics(batch)[:, None], h], 1), src_key_padding_mask=padding(batch, with_token=True))
         self.tree_state, self.slot_states = states[:, 0], states[:, 1:]
         mean, log_var = self.encoder_head(self.tree_state).chunk(2, -1)
-        return mean, log_var.clamp(-8, 4)
+        if self.prior_frame:                  # D101: the proposal lives in the prior's coordinates; the prior is held fixed inside it
+            prior_mean, prior_log_var = self.prior(batch)
+            self.frame = prior_mean.detach(), torch.exp(0.5 * prior_log_var).detach()
+        return mean, self.limit(log_var, -8, 4)
 
     def prior(self, batch):
         """-> mean, log variance [trees, LATENT_DIM] of p(z | statics); the age latent is N(0, 1) exactly"""
         mean, log_var = self.prior_head(self.prior_statics(batch)).chunk(2, -1)
-        log_var = log_var.clamp(-6, 3)
+        log_var = self.limit(log_var, -6, 3)
         if not self.age: return mean, log_var
         keep = torch.ones_like(mean)
         keep[..., 0] = 0.0
         return mean * keep, log_var * keep
 
     def sample_latent(self, mean, log_var, K):
-        """K draws from q and their log density: z [K, trees, LATENT_DIM], [K, trees]"""
+        """K draws from q and their log density: z [K, trees, LATENT_DIM], [K, trees]. With the prior's frame (D101) the Gaussian and the
+        flow draw a standardised latent u and z = prior mean + prior sd x u, so the flow's box is in prior sds around the prior's mean."""
         e = mean + torch.exp(0.5 * log_var) * torch.randn(K, *mean.shape, device=mean.device)
-        if self.q_family != 'flow': return e, gaussian_log_density(e, mean, log_var)
-        rest, log_det = self.flow(e[..., self.n_gaussian:], self.tree_state)
-        return torch.cat([e[..., :self.n_gaussian], rest], -1), gaussian_log_density(e, mean, log_var) - log_det
+        u, log_q = e, gaussian_log_density(e, mean, log_var)
+        if self.q_family == 'flow':
+            rest, log_det = self.flow(e[..., self.n_gaussian:], self.tree_state)
+            u, log_q = torch.cat([e[..., :self.n_gaussian], rest], -1), log_q - log_det
+        if not self.prior_frame: return u, log_q
+        centre, scale = self.frame
+        return centre + scale * u, log_q - torch.log(scale).sum(-1)
 
     def log_q(self, z, mean, log_var, detach=False):
         """log q(z | x) [K, trees]. detach: q's parameters held fixed while z keeps its path (the DReG density)"""
-        context = self.tree_state
+        context, change = self.tree_state, 0.0
+        if self.prior_frame:                  # back to the standardised latent
+            centre, scale = self.frame
+            z, change = (z - centre) / scale, -torch.log(scale).sum(-1)
         if detach: mean, log_var, context = mean.detach(), log_var.detach(), context.detach()
-        if self.q_family != 'flow': return gaussian_log_density(z, mean, log_var)
+        if self.q_family != 'flow': return gaussian_log_density(z, mean, log_var) + change
         if detach: rest, log_det = functional_call(self.flow, {k: v.detach() for k, v in self.flow.named_parameters()}, (z[..., self.n_gaussian:], context), dict(inverse=True))
         else: rest, log_det = self.flow(z[..., self.n_gaussian:], context, inverse=True)
-        return gaussian_log_density(torch.cat([z[..., :self.n_gaussian], rest], -1), mean, log_var) + log_det
+        return gaussian_log_density(torch.cat([z[..., :self.n_gaussian], rest], -1), mean, log_var) + log_det + change
 
     def decoder_latent_part(self, z):
         """z as the decoder (and the disturbance posterior) may read it: without the age latent"""
@@ -235,13 +258,13 @@ class TreeModel(nn.Module):
         x = torch.cat([(states.detach() if detach else states)[None].expand(K, -1, -1, -1), self.decoder_latent_part(z)[:, :, None].expand(-1, -1, MAX_SLOTS, -1),
                        batch['event_features'][None].expand(K, -1, -1, -1)], -1)
         out = functional_call(net, {k: v.detach() for k, v in net.named_parameters()}, (x,)) if detach else net(x)
-        return out[..., 0], out[..., 1].clamp(-8, 2)
+        return out[..., 0], self.limit(out[..., 1], -8, 2)
 
     def effect_posterior(self, detach=False):
         """D97 / D98: q(tree effects | x): mean, log variance [trees, n_effects]"""
         net, state = self.growth.effect_posterior, self.tree_state
         out = functional_call(net, {k: v.detach() for k, v in net.named_parameters()}, (state.detach(),)) if detach else net(state)
-        return out[..., :self.n_effects], out[..., self.n_effects:].clamp(-8, 2)
+        return out[..., :self.n_effects], self.limit(out[..., self.n_effects:], -8, 2)
 
     # ---- the decoder
 
@@ -439,16 +462,19 @@ def architecture_off_default(architecture):
     return None if full == ARCHITECTURE_DEFAULT else full
 
 
-def make_model(vocabulary, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', growth='flex'):
+def make_model(vocabulary, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', growth='flex', prior_frame=False, soft_limits=False):
     """a model for a vocabulary; the vocabulary's frame rules decide its optional inputs. model.config is what a checkpoint saves."""
-    model = TreeModel(vocabulary_sizes(vocabulary), frame_rules(vocabulary), age=age, q=q, flow_config=flow, height=height, architecture=arch, censor=censor, growth=growth)
+    model = TreeModel(vocabulary_sizes(vocabulary), frame_rules(vocabulary), age=age, q=q, flow_config=flow, height=height, architecture=arch, censor=censor, growth=growth,
+                      prior_frame=prior_frame, soft_limits=soft_limits)
     model.vocabulary = vocabulary
     model.config = dict(censor=censor, growth=growth, noise=False, prior_ctx=False, age=age, q=q, height=height,
-                        **({'flow': {**FLOW_DEFAULT, **(flow or {})}} if q == 'flow' else {}), **({'arch': architecture_off_default(arch)} if architecture_off_default(arch) else {}))
+                        **({'flow': {**FLOW_DEFAULT, **(flow or {})}} if q == 'flow' else {}), **({'arch': architecture_off_default(arch)} if architecture_off_default(arch) else {}),
+                        **({'prior_frame': True} if prior_frame else {}), **({'soft_limits': True} if soft_limits else {}))      # D101: recorded only when on
     return model
 
 
 def model_from_config(vocabulary, config):
     """rebuild a saved model's architecture; checkpoints from before D73 have no 'q' and are Gaussian"""
     return make_model(vocabulary, age=config['age'], q=config.get('q', 'gauss'), flow=config.get('flow'), height=config.get('height', 'gauss'),
-                      arch=config.get('arch'), censor=config.get('censor', 'known'), growth=config.get('growth', 'flex'))
+                      arch=config.get('arch'), censor=config.get('censor', 'known'), growth=config.get('growth', 'flex'),
+                      prior_frame=config.get('prior_frame', False), soft_limits=config.get('soft_limits', False))

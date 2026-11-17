@@ -59,7 +59,8 @@ def from_torch(torch_model, rngs=None):
         flow_config = dict(layers=len(layers), hidden=layers[0].net[0].out_features, bins=layers[0].K, bound=layers[0].B)
     subplot = torch_model.subplot_level
     model = TreeModel(tuple(statics[i].num_embeddings - 1 for i in (0, 1, 2, 3, 6)), torch_model.decoder_covariates.in_features, torch_model.age, torch_model.q_family, flow_config,
-                      torch_model.height, torch_model.growth_name, subplot, bool(subplot and torch_model.encoder_subplot.plot_level), rngs=rngs or nnx.Rngs(0))
+                      torch_model.height, torch_model.growth_name, subplot, bool(subplot and torch_model.encoder_subplot.plot_level),
+                      prior_frame=torch_model.prior_frame, soft_limits=torch_model.soft_limits, rngs=rngs or nnx.Rngs(0))
     if flow_config:                           # the coupling masks are structure: they must agree with PyTorch's
         for ours, theirs in zip(model.flow.layers, torch_model.flow.layers):
             assert ours.ib == tuple(int(i) for i in torch.nonzero(theirs.mask).flatten()), 'coupling masks differ'

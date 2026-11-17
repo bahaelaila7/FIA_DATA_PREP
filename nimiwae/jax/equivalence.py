@@ -184,14 +184,20 @@ def main(data):
         for form in CEILING_FORMS: run(f'growth {form} (one ceiling per tree)', v, b, growth=form)
         b, v = built(dict(P, hier=True))
         for form in TREE_PRIOR_FORMS: run(f'growth {form} (a prior over trees)', v, b, growth=form)
+        D101 = dict(prior_frame=True, soft_limits=True)                 # the proposal in the prior's coordinates, smooth variance limits
+        for form in TREE_PRIOR_FORMS: run(f'D101, growth {form}', v, b, growth=form, **D101)
+        b, v = built(P)
+        for q in ('gauss', 'flow'): run(f'D101, growth cft, q {q}', v, b, growth='cft', q=q, **D101)
+        run('D101, growth cfd (the disturbance latent)', trigger_vocabulary, trigger_batch, growth='cfd', **D101)
         if 'ev_d_yr' in rows.columns:
             b, v = built(dict(P, evyr=True))
             for form in ('crx', 'cfcx', 'cftx'): run(f'growth {form} + event years ({b["covariates"].shape[-1]} covariates)', v, b, growth=form)
-        for label, (b, v), form in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd'), ('with the plot level', built(dict(P, plotpool=True)), 'flex')):
+        for label, (b, v), form, options in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd', {}), ('with the plot level', built(dict(P, plotpool=True)), 'flex', {}),
+                                             ('with D101 (cft)', built(P), 'cft', D101)):
             copies = practice_tensors(full, v, log=lambda *x: None)
             torch.manual_seed(0)
             print(f'predictive score {label}, {copies["valid"].shape[0]} practice copies:', end=' ')
-            ok &= check_predictive(perturbed(make_model(v, age=True, q='flow', height='t', growth=form)), copies)['pass']
+            ok &= check_predictive(perturbed(make_model(v, age=True, q='flow', height='t', growth=form, **options)), copies)['pass']
     print('equivalence', 'PASS' if ok else 'FAIL')
     return ok
 
