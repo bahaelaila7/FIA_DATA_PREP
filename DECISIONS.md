@@ -2105,6 +2105,36 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D101 — The proposal in the prior's coordinates; variance limits that pass a gradient (user, 2026-11-17, on D98 am. 3 and the question whether the remedies add assumptions: "yep go with the first two then"; recorded before any code)
+**Why.** D98 am. 3: in the two dimensions of z that carry the first diameter the prior's log variance sat at its hard limit (no gradient), the prior's mean grew to hundreds, the proposal followed it out of the flow's box of +-5, and there the flow is the identity: the proposal for the first diameter was a plain Gaussian that widened. D98's arms were read through that. The control shows a slow start of the same.
+
+**Decision (two changes, one switch `--d101 1`; a model without it is the model of before, and every saved model loads and scores as before).**
+1. **The proposal is built in the prior's coordinates.** It draws a standardised latent u (the encoder's Gaussian, then the flow on [-5, 5]) and sets z = prior mean + prior sd x u, with the prior's mean and sd held fixed inside the proposal; log q(z) = the density of u less the sum of the log prior sds. The age latent is untouched (its prior is N(0, 1) exactly). So the flow's box is 5 prior sds around the prior's mean whatever the latent's scale does.
+   - It changes the proposal only. The model's statements about trees, its likelihood and its prior are those of before; the bound and the weighted estimates hold for any proposal with full support, and this one has it.
+   - Held fixed means: no gradient reaches the prior through the proposal. The prior is trained by the model's side of the bound alone, as before.
+   - What it rests on: a tree's posterior within 5 prior sds of its prior mean. Measured on D98's checkpoints the two means differ by about 0.2 prior sds in the runaway dimensions. Where it fails, the flow is the identity there, as today.
+2. **Every log variance is squeezed into its range smoothly**: low + (high - low) x sigmoid(raw / ((high - low) p (1 - p)) + logit p), p = -low / (high - low): equal to raw at 0 with slope 1, and with a gradient everywhere. The ranges are those of before: the prior (-6, 3), the proposal (-8, 4), the tree effects' and the disturbance latent's proposals (-8, 2).
+
+**Not claimed.** What pushes the prior's mean outward once its variance is stuck is not established (D98 am. 3). Change 1 keeps the proposal aligned whatever the scale does; it does not stop the scale from drifting. Change 2 removes the dead gradient; it is not shown to stop the drift. Both are read on the GPU with the bars below.
+
+| Option | Verdict |
+|---|---|
+| The flow in the prior's coordinates + smooth limits | **chosen** (user): the same model, another proposal and another way to hold a parameter in its range |
+| A fixed scale for the prior over z | rejected: removes the statement that the spread around what the conditions predict can differ by condition; another model, and every earlier comparison is against the learned prior |
+| A wider box | rejected: the mean reached 994; no box follows that |
+
+**Bars before code (none is loosened afterwards).**
+- B1. Without the switch nothing changes: the package against the code of before D99 on the 35 models (`tests/nimiwae_port_model.py`), the posterior and the scoring (`tests/nimiwae_port_posterior.py`, `tests/nimiwae_port_scoring.py`) pass as before, and D98's checkpoints give the numbers of D98 am. 3 (`nimiwae98_turn.py --only-scale`, one checkpoint per run, identical).
+- B2. PyTorch = JAX with the switch on (flow and Gaussian proposal with `cft`; `hir`; `hic`; the predictive term), within the bars of before; and every configuration of before still passes.
+- B3. The proposal's density is right (`tests/nimiwae_d101.py`): log q of the draws as returned equals log q recomputed from z (flow and Gaussian, 1e-4); for the Gaussian family it equals the closed form N(prior mean + prior sd x m, (prior sd x s)^2); the importance-weighted estimate of a known normalising constant is 1 within 3 standard errors. With the prior's mean moved by 500 in one dimension, the share of standardised draws outside the box does not change (before: all of that dimension's draws leave it). The smooth limit: equal to raw at 0, slope 1 there, inside its range for raw from -1e4 to 1e4, and a gradient above 0 where the hard limit gives 0.
+- B4. A stopped and resumed training with the switch equals a straight one in one process; a short run through the command with the switch writes its files and `nimiwae98_turn.py` reads its checkpoints.
+
+**GPU runs (fold 0, JAX, 60 epochs, the rules of `d92_cft`, K 32), all with the switch:** `d101_cft` (the control rebuilt), `d101_hir`, `d101_hic`. `PROBE=d101` (`D101_ARMS`, default `cft hir hic`), `POST=d101` (rescoring, the comparison `out/d101_compare.json`, and `nimiwae98_turn.py` on every checkpoint into `out/d101_turn.json`).
+- G1 (the change does what it should; per run, read from `d101_turn.json`): flowed draws outside the box at most 5 % at every checkpoint; the gap between the bound with 512 and with 32 draws at epoch 60 at most its value at epoch 24 + 0.10; the training loss at epoch 60 at most that at epoch 30. A run that misses G1 is not a clean reading and is reported as such.
+- G2 (the change does not cost the control): `d101_cft` against `d92_cft` on the D91 ruler: no harm (95th percentile of the difference at most +0.002 Brier on E1, E2, E3, +1 % size, +0.05 yr G1). If it is harmed, the user decides before anything is read from the arms.
+- G3 (D98's question again, on equal terms): `d101_hir` and `d101_hic` against `d101_cft`, D98's bars and D98's rule for the winner (an arm without harm goes on; both: `hir` unless `hic` is clearly lower on size; an arm that misses only the size bar is the user's decision with its cost).
+- D94's base: D101's winner; else `d101_cft` if it passes G2 and is not worse than `d92_cft`; else `d92_cft`.
+
 ## D100 — Less waiting on JAX compilation (user, 2026-11-17: "make use of all of these so that the wait time is reduced next time"; recorded before any code)
 **Why.** Every start of a JAX run compiles: the PyTorch = JAX check (one program per configuration, about 40) and the training step, which is compiled twice per run because the last batch of an epoch is shorter. Nothing is kept between processes, so a resume or a second arm of the same form pays again. Measured on the CPU stub before this decision: about 20 to 25 s per training process (epoch 0 against epoch 1). No GPU figure exists.
 
