@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # Bundle what a GPU machine needs for the D70 cross-validation; it needs no database. Usage: bash package_gpu.sh DATA_DIR OUT.tar
+# CODE_ONLY=1: the data stay out (under 1 MB instead of about 250 MB): for a machine that already holds this frame from a full bundle;
+# unpacked over that folder, run.sh checks that data/seq.parquet is the frame the bundle was made for (data.md5) and stops if it is not.
 set -euo pipefail
 DATA=$1; OUT=$2; W=$(mktemp -d); mkdir -p "$W/nimiwae70/data"
 cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_cv_legacy.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py nimiwae98_turn.py nimiwae_golden.py "$W/nimiwae70/"
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
 mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py tests/nimiwae_d103.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
-cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"
+md5sum "$DATA/seq.parquet" | cut -d' ' -f1 > "$W/nimiwae70/data.md5"            # the frame this bundle's code, lines and checks are made for
+if [ "${CODE_ONLY:-0}" = 1 ]; then rmdir "$W/nimiwae70/data"                    # nothing of data/ in the tar: unpacking leaves the machine's own in place
+else cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"; fi
 [ -n "${LINES102:-}" ] && cp "$LINES102" "$W/nimiwae70/d102_lines.parquet"   # D102: the reference lines of the forecasting test, made in the open on this frame (--lines102)
 cat > "$W/nimiwae70/requirements.txt" <<R
 torch
@@ -125,6 +129,10 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 # Any run: python -I nimiwae70_cv.py --out DIR --summary --data data prints G1 against the lookup baselines (D77)
 # Runs P at a time (P=5), CPU threads shared out, runs spread over GPUs. Finished runs are skipped, so it can be restarted. Copy the out dir back.
 set -uo pipefail
+if [ -f data.md5 ]; then                                                  # the frame under this code is the one it was packed for (a code-only bundle brings none)
+  [ -f data/seq.parquet ] || { echo "no data here (data/seq.parquet): this bundle carries code only; unpack it over the folder of a full bundle of the same frame"; exit 1; }
+  [ "$(md5sum data/seq.parquet | cut -d' ' -f1)" = "$(cat data.md5)" ] || { echo "data/seq.parquet is not the frame this bundle was packed for (data.md5): unpack it over the right folder, or use a full bundle"; exit 1; }
+fi
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-jax}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
 CK=${CKPTS:-12,24,36,48,60}                                                        # scored checkpoints of new probes (D91 on); earlier probes keep their own lists
