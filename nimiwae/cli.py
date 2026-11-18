@@ -11,7 +11,7 @@ What was decided before D91 (the comparisons of D74 - D90, their rescorings, --s
 unchanged, to the command of that time (LEGACY_COMMAND)."""
 import argparse, json, os, signal, sys, time
 import numpy as np, pandas as pd, torch
-from . import compare, readings, records, scoring
+from . import compare, forecast, readings, records, scoring
 from .age_scoring import age_scores
 from .constants import TREE_KEY
 from .folds import N_FOLDS, split_plots
@@ -54,7 +54,8 @@ def parser():
     flag('--d101', help='D101: the proposal in the prior\'s coordinates, and variance limits that pass a gradient')
     # rescoring and comparisons
     p.add_argument('--rescore91'); p.add_argument('--rescore93'); p.add_argument('--compare-epoch', type=int, default=None); p.add_argument('--handle-trees', type=int, default=20000)
-    for decision in (91, 92, 93, 95, 96, 97, 98, 101): p.add_argument(f'--compare{decision}', action='store_true')
+    for decision in (91, 92, 93, 95, 96, 97, 98, 101, 102): p.add_argument(f'--compare{decision}', action='store_true')
+    p.add_argument('--rescore102'); p.add_argument('--lines102', action='store_true'); p.add_argument('--lines', help='D102: the reference lines made by --lines102')
     for option in ('--ref92', '--ref93', '--ref95', '--ref96-cr', '--ref96-cf', '--ref97-cr', '--ref97-cf', '--ref98', '--ref101', '--arms', '--cmp-name'): p.add_argument(option)
     p.add_argument('--selftest', action='store_true')
     return p
@@ -244,6 +245,43 @@ def rescore91(a):
     print(json.dumps(result, indent=1, default=float))
 
 
+def rescore102(a):
+    """D102: the run's checkpoint on the forecasting test, ALL held plots, 3 scoring seeds, the last record hidden (hide 1) and the last two
+    (hide 2) -> RUN/f0_age1/rows102_e{epoch}.parquet. Rows newer than the checkpoint are kept."""
+    folder, epoch = f'{a.rescore102}/f{a.fold}_age1', a.compare_epoch or 60
+    rows_path = f'{folder}/rows102_e{epoch}.parquet'
+    if not _older(rows_path, f'{folder}/model_e{epoch}.pt'): print('already done', rows_path); return
+    rows, (held_plots, _, _) = _held(a.data, a.fold)
+    held = rows[rows.plot_key.isin(set(held_plots))]
+    del rows
+    _, _, model = _checkpoint(a.rescore102, a)
+    if frame_rules(model.vocabulary).subplot_level: records.set_record_table(held)
+    out = []
+    for hide in (1, 2):
+        for seed in (0, 1, 2):
+            out.append(forecast.forecast_rows(model, held, seed=seed, hide=hide))
+            print(f'[rescore102 {a.rescore102}] hide {hide}, seed {seed}: F {out[-1].loss.mean():.4f} on {len(out[-1]):,} forecasts', flush=True)
+    _write_atomically(pd.concat(out).to_parquet, rows_path)
+
+
+def lines102(a):
+    """D102: the reference lines B0 .. B3 on the fold's held plots, fitted on its fit plots, for hide 1 and 2 -> OUT/d102_lines.parquet.
+    No model; reads only the columns the lines use."""
+    import pyarrow.parquet as pq
+    keep = set(TREE_KEY + ['invyr', 'plot_key', 'split', 'slot_kind', 'measdate', 'dia', 'ht', 'cr', 'cclcd', 'canopy_pct', 'epa_l3'] + forecast.CONDITIONS + forecast.VISIT)
+    wanted = [c for c in pq.read_schema(f'{a.data}/seq.parquet').names if c in keep or c.startswith(('trt_s', 'dst_s'))]
+    rows = pd.read_parquet(f'{a.data}/seq.parquet', columns=wanted, filters=[('split', '==', 'train')])
+    held_plots, _, fit_plots = split_plots(sorted(rows.plot_key.unique()), a.fold)
+    out = []
+    for hide in (1, 2):
+        fit, held = (forecast.instances(forecast.forecast_benchmark(rows[rows.plot_key.isin(set(plots))], hide)) for plots in (fit_plots, held_plots))
+        out.append(forecast.reference_lines(fit, held, hide))
+        print(f'hide {hide}: {len(held):,} forecasts on {held.plot_key.nunique():,} held plots (fitted on {len(fit):,}); mean |log DIA error| '
+              + ', '.join(f'{name.upper()} {out[-1][f"loss_{name}"].mean():.4f}' for name in forecast.LINES) + f'; years ahead median {held.years_ahead.median():.1f}', flush=True)
+    os.makedirs(a.out, exist_ok=True)
+    _write_atomically(pd.concat(out).to_parquet, f'{a.out}/d102_lines.parquet')
+
+
 def rescore93(a):
     """the D93 ruler: the run's checkpoint on the fold's held plots AND the VAL plots, 3 scoring seeds -> rows93_e{epoch}.parquet (with
     `val`), design93_e{epoch}.parquet (the pre-debut slots of subplot-level trees) and ruler93_e{epoch}.json (the design check, the held-out
@@ -294,6 +332,9 @@ def main(arguments=None):
     a = parser().parse_args(arguments)
     epoch = a.compare_epoch or 60
     if a.selftest: selftest()
+    elif a.rescore102: rescore102(a)
+    elif a.lines102: lines102(a)
+    elif a.compare102: forecast.compare(a.out, a.lines, [run for run in (a.arms or '').split(',') if run], epoch)
     elif a.compare101: compare.compare101(a.out, a.ref101, epoch)
     elif a.compare98: compare.compare98(a.out, a.ref98, epoch)
     elif a.compare97: compare.compare97(a.out, a.ref97_cr, a.ref97_cf, epoch)
