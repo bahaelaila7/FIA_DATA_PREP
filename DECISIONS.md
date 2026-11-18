@@ -2135,6 +2135,25 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - C2, the reference lines on a made-up frame with known growth: B0 and B1 exact; a tree growing at its own constant rate is forecast exactly by B1.
 - C3, the instances the server scores are those the reference lines were made on: the same keys, or the comparison stops.
 
+**D102 built (2026-11-18; no model has been read on the test yet).**
+- **Checks** (`tests/nimiwae_forecast.py`, stub frame and stub models):
+  - C1 PASS: with every hidden record's own values replaced (diameter, height, crown ratio and class, damage, actual height, tree class), all 995 forecasts are identical for `d92_cft` and for `d98_hir` (largest difference 0); with the last visible diameter changed by 20 % they move by 0.13 and 0.15 in log.
+  - C2 PASS: on a made-up frame with known growth, B0 exact (4e-16) and B1 exact up to leap days (1.2e-04); the instances' own columns as made.
+  - C3 PASS: the comparison reads a run whose instances are those of the lines and stops for one that lacks an instance or a scoring seed of one. (Found by the check: a run with a seed missing for some instances would have been read; it is now refused.)
+- **The reference lines on the real frame** (`--lines102`: fold 0, fitted on 308,953 forecasts of the fit plots, read on the held plots; `nimiwae_r8/out_d102/d102_lines.parquet`, md5 66fe1dbd...), mean |log DIA error|:
+
+| | one visit ahead (87,151 forecasts, 3,897 plots, median 5.9 yr) | two visits ahead (50,588, 3,065 plots, 11.8 yr) |
+|---|---|---|
+| B0 no growth | 0.0899 | 0.1616 |
+| B1 the tree's own rate | 0.0501 | 0.0856 |
+| B2 the conditions, without the tree's history | 0.0447 | 0.0738 |
+| B3 the conditions and the tree's history | 0.0376 | 0.0616 |
+
+  - A tree's own history is worth 16 % in the open (B3 against B2), at both horizons. By the last visible diameter (one visit ahead, B0 / B1 / B2 / B3): below 5 in 0.118 / 0.098 / 0.080 / 0.072; 5 to 9 in 0.089 / 0.048 / 0.043 / 0.036; 9 in and more 0.080 / 0.035 / 0.034 / 0.027. By visible records: two 0.113 / 0.068 / 0.053 / 0.047; three 0.081 / 0.043 / 0.043 / 0.035; four and more 0.063 / 0.029 / 0.032 / 0.025.
+  - So T1 asks for F below 0.0447 and T2 for F at most 0.0395.
+- **The bundle's mode on the stub** (a bundle on the stub frame carrying stub lines; stand-ins for the epoch-60 models): `POST=d102` passes its gates, rescores three runs (two hides, three seeds each), skips a run that is not there, finds the server's instances equal to the lines' (2,844 and 1,698), writes `d102_compare.json`, and the watcher serves it. Two epochs on 900 plots: mechanics only.
+- **Bundle:** `FIA/nimiwae_r8/nimiwae70_gpu_d102.tar`, md5 972de4f4c351bb43ac018a6599d1e77a, commit 4b1fdde; its 57 code files equal the commit and it carries the lines made here. To run: `POST=d102 bash run.sh cuda` in the folder that holds `out/` (no training; `D102_RUNS` picks the runs).
+
 ## D101 — The proposal in the prior's coordinates; variance limits that pass a gradient (user, 2026-11-17, on D98 am. 3 and the question whether the remedies add assumptions: "yep go with the first two then"; recorded before any code)
 **Why.** D98 am. 3: in the two dimensions of z that carry the first diameter the prior's log variance sat at its hard limit (no gradient), the prior's mean grew to hundreds, the proposal followed it out of the flow's box of +-5, and there the flow is the identity: the proposal for the first diameter was a plain Gaussian that widened. D98's arms were read through that. The control shows a slow start of the same.
 
