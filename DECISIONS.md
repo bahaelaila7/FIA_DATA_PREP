@@ -2177,6 +2177,27 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **A reading, cause not established:** in `d101b_cft` four of the 15 flowed dimensions have a prior sd below 0.1 at epoch 60 (0.07, 0.09, 0.06, 0.09; none at epoch 12; none in `d92_cft`): the model has all but switched them off. Whether that is where the 3.8 % goes is not shown.
 - **As registered, G2's failure is the user's decision before the arms are read.** The user started `PROBE=d101 && POST=d101` (the two forms `hir`, `hic` with the switch, then the comparison). What that run can and cannot say: the arms against `d101b_cft` answer D98's question on equal terms; nothing with the switch becomes the base unless it also holds against `d92_cft`, which the comparison reports per arm (`against`). The file's `adopt` follows the winner among the arms and does not look at G2: it is not to be used for D94's base without that check.
 
+**D101 measured, the two forms (2026-11-18; `PROBE=d101 && POST=d101` with the corrected bundle; fold 0, epoch 60, all held plots, 3 scoring seeds, paired plot bootstrap; read through the watcher; `nimiwae_r8/out_d101/d101_compare.json`, `d101_turn.json`). No winner. The switch is not adopted. `d92_cft` stays; D94's base is unchanged.**
+- **G1: all three runs are clean readings.** Flowed draws outside the box 0.0 % at every checkpoint; the gap between the bound with 512 and with 32 draws at epochs 24 / 60: `d101b_cft` 0.12 / 0.12, `d101b_hir` 0.15 / 0.17, `d101b_hic` 0.17 / 0.17; every loss still falling at 60. The largest prior mean of any dimension stays at or below 1.0.
+- **The training failure of D98 is gone.** `hir` / `hic` with the switch: training loss -0.32 / -0.34 at epoch 60, falling throughout (D98: lowest at epoch 23 / 29, +0.37 / +0.09 at 60); held-aside bound +0.40 / +0.43, rising throughout (D98: -0.11 / -1.16); effective draws 8.2 / 8.0 of 32 at epoch 60 on the fixed sample (D98: 3.7 / 3.9); the measurement sd of the diameter falls from 0.0515 / 0.0500 at epoch 12 to 0.0476 / 0.0451 (D98: it rose to 0.063 / 0.055).
+- **G3: both forms miss E1, E2 and size, as in D98.** Arm - `d101b_cft`, with the 5th to 95th percentile:
+
+| | `d101b_hir` | `d101b_hic` | bar |
+|---|---|---|---|
+| size error (control 0.1321) | 0.2064, +56 % (+52 to +61) | 0.2021, +53 % (+49 to +58) | +1 % |
+| E1 Brier (0.0461) | +0.0159 (+0.0134 to +0.0184) | +0.0157 (+0.0132 to +0.0181) | +0.002 |
+| E2 Brier (0.0818) | +0.0029 (+0.0026 to +0.0032) | +0.0027 (+0.0024 to +0.0030) | +0.002 |
+| E3 Brier (0.0232) | -0.0002 (-0.0005 to 0.0000) | -0.0001 (-0.0003 to +0.0002) | +0.002 |
+| G1 yr (8.426) | +0.004 (+0.001 to +0.009) | +0.001 (-0.001 to +0.004) | +0.05 |
+
+  - Against `d92_cft`: size +62 % / +59 %, E1 +0.0168 / +0.0166. Against D98's own runs of the same form: size -0.6 % (`hir`), +3.0 % (`hic`); E1 -0.002 / +0.003.
+  - Size by years back to the first visible record (control -> `hir` / `hic`): below 6 yr 0.089 -> 0.160 / 0.158; 6 to 11 yr 0.123 -> 0.201 / 0.196; 11 to 16 yr 0.190 -> 0.273 / 0.266; beyond 0.247 -> 0.289 / 0.286.
+  - The bound on the fixed sample at epoch 60: `hir` +0.62 (32 draws) / +0.78 (512), `hic` +0.62 / +0.79, the control +2.33 / +2.44.
+- **What D101 settles about D98.** D98's verdict stands, now on a clean reading. The collapse of the proposal (D98 am. 3) was real and is cured by the switch, but it was not what cost the size: with a healthy proposal the two forms end where D98's runs were at epoch 12, before their bound turned (0.208 / 0.206 then; 0.206 / 0.202 now). The loss sits in the forms as built.
+- **What it leaves open.** In the open the same form predicted an earlier diameter better than a tree's own later rate (0.0712 against 0.0798 at 5.2 years back, D98); in the model it is at 0.160 below 6 years against the control's 0.089. Why the form does in the model about half as well as in the open is not established. Unchanged at every checkpoint: the rate effect and the first diameter tied under the weights (correlation -0.54) while the proposal draws them independently; the proposal's sd for the rate effect 0.75 against 0.65 under the weights; the response-strength spread at its cap for 99.8 % / 99.6 % of trees.
+- **The switch (G2).** It keeps the proposal aligned and trains stably, and it costs the control 3.8 % on size (+2.4 to +5.3). Which of its two parts costs it is not measured. As registered: not adopted. `--d101` stays in the code, off by default.
+- **`adopt` in the file is `d92_cft`** (no arm passes, the control is harmed).
+
 ## D100 — Less waiting on JAX compilation (user, 2026-11-17: "make use of all of these so that the wait time is reduced next time"; recorded before any code)
 **Why.** Every start of a JAX run compiles: the PyTorch = JAX check (one program per configuration, about 40) and the training step, which is compiled twice per run because the last batch of an epoch is shorter. Nothing is kept between processes, so a resume or a second arm of the same form pays again. Measured on the CPU stub before this decision: about 20 to 25 s per training process (epoch 0 against epoch 1). No GPU figure exists.
 
