@@ -71,8 +71,9 @@ def forecast_rows(model, held, seed=0, hide=1):
     torch.manual_seed(seed)
     rows, _ = predictions(model, forecast_benchmark(held, hide))
     scored = instances(rows)[INSTANCE].merge(rows[TREE_KEY + ['invyr', 'dia', 'nim_lD']], on=TREE_KEY + ['invyr'], validate='one_to_one')
-    assert scored.nim_lD.notna().all(), 'a hidden record without a forecast'
-    return scored[INSTANCE].assign(hide=hide, seed=seed, loss=(scored.nim_lD - np.log(scored.dia)).abs().to_numpy())
+    # a forecast that is not a number (a model whose draws overflow: d98_hic) keeps its row with a missing loss: the run is then reported
+    # as not scoreable by compare and the other runs are read
+    return scored[INSTANCE].assign(hide=hide, seed=seed, loss=(scored.nim_lD - np.log(scored.dia)).abs().where(np.isfinite(scored.nim_lD)).to_numpy())
 
 
 def _features(table, history):
@@ -116,6 +117,10 @@ def compare(out, lines_path, runs, epoch=60, reference='d92_cft'):
         if not os.path.exists(path): continue
         rows = pd.read_parquet(path)
         assert (rows.groupby(INSTANCE + ['hide']).seed.nunique() == rows.seed.nunique()).all(), f'{run}: an instance lacks a scoring seed'
+        if rows.loss.isna().any():                                # no F for a model that gives a forecast that is not a number
+            result['runs'][run] = dict(not_scoreable=f'{int(rows.loss.isna().sum()):,} of {len(rows):,} forecasts are not numbers (seeds {sorted(rows[rows.loss.isna()].seed.unique().tolist())})')
+            print(f'{run:12s} not scoreable: ' + result['runs'][run]['not_scoreable'], flush=True)
+            continue
         rows = rows.groupby(INSTANCE + ['hide'], as_index=False).loss.mean()                               # the mean over the scoring seeds
         pairs = rows.merge(lines, on=INSTANCE + ['hide'], how='outer', indicator=True)
         assert (pairs._merge == 'both').all(), f'{run}: its instances are not those of the reference lines ({(pairs._merge != "both").sum()} differ): made on another frame or fold'

@@ -260,7 +260,8 @@ def rescore102(a):
     for hide in (1, 2):
         for seed in (0, 1, 2):
             out.append(forecast.forecast_rows(model, held, seed=seed, hide=hide))
-            print(f'[rescore102 {a.rescore102}] hide {hide}, seed {seed}: F {out[-1].loss.mean():.4f} on {len(out[-1]):,} forecasts', flush=True)
+            missing = int(out[-1].loss.isna().sum())
+            print(f'[rescore102 {a.rescore102}] hide {hide}, seed {seed}: F {out[-1].loss.mean():.4f} on {len(out[-1]):,} forecasts' + (f'; {missing:,} are NOT NUMBERS: the run is not scoreable' if missing else ''), flush=True)
     _write_atomically(pd.concat(out).to_parquet, rows_path)
 
 
