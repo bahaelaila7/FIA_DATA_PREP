@@ -2105,6 +2105,52 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D103 — A growth level per tree, on a path that starts every interval at the last reading (user, 2026-11-18, on the proposal after D102 measured, "a rate that belongs to the tree, and each interval free to depart from it a little; the path passes through the measurements; write that up as the next decision, with the forecast test as its bar, before building anything?": "yes, register it and build it"; the form was measured in the open before this entry, and the bars are written before any model code)
+
+**Why.** D102 measured: the free forms (`cr`, `cft`) forecast as the conditions alone do, and the forms with one rate per tree (`hir`, `hic`) forecast worse than the tree's own last rate, because every reading is taken as noise around one curve from the first slot.
+
+**Measured first, outside the model** (`nimiwae103_open.py`, with a selftest; the lesson of D97 and D98). Real frame `d92`, fold 0, the D102 instances one visit ahead (87,151 forecasts; B1 0.0501, B2 0.0447, B3 0.0376). The population is a boosted regression on what B2 knows, fitted on the 1,212,343 intervals of the fit plots; the tree's part is fitted by marginal likelihood on every fourth tree of them (131,214); the forecast is the posterior median, as the model's is. F (mean |log DIA error|), against B2, against B3 with the 5th to 95th percentile:
+
+| the tree's part | F | against B2 | against B3 |
+|---|---|---|---|
+| none (the population alone) | 0.0456 | +2.2 % | +21.3 % |
+| a level for life, Gaussian error | 0.0438 | -2.0 % | +16.4 % |
+| a level for life, shrunk linearly on the log rate | 0.0415 | -7.1 % | +10.3 % |
+| **a level for life, Student-t error** | **0.0410** | -8.3 % | +8.9 % (+8.2 to +9.6) |
+| the same, the level read from the nearest interval alone | 0.0407 | -8.9 % | +8.2 % |
+| **a level, and a share of the departure before** | **0.0405** | -9.4 % | +7.6 % (+6.9 to +8.2) |
+| a level, a share for trees below and one for trees above | 0.0404 | -9.6 % | +7.3 % |
+| a share of the departure before, no level | 0.0406 | -9.0 % | +8.0 % |
+| a level, the reading error filtered (a Kalman filter along the records) | 0.0434 | -2.9 % | +15.3 % |
+
+What it says:
+1. **An interval starts at the last reading.** Filtering the reading error (the forecast starts from the diameter all readings give) is worse in F (0.0434 against 0.0410) and in likelihood (-1.190 against -1.108 per tree). One curve from the first slot (D98) is the far end of that filter. The noise is in the growth, not in the tape.
+2. **The error has heavy tails** (2.4 degrees of freedom; 0.14 in and 18 % of the expected growth). A Gaussian error lets single intervals swing the tree's level and gives most of the gain away.
+3. **What persists is recent.** The level read from the nearest interval alone forecasts as well as from all of them; the median tree keeps 50 to 100 % of its previous departure when it was slow and 55 to 60 % when it was fast, where a Gaussian shrinkage keeps 37 %.
+4. **The scalar form closes half of the way** from B2 to B3 and stops 7 to 9 % above B3, with a level, with a share, or with both. With one visible interval it is at 0.0498 to 0.0501 where B3 is at 0.0465 on the same information, so what is missing is how persistence depends on the conditions, which four numbers cannot say.
+
+**The form (`trm`: a tree's rate through the measurements).**
+- **The path.** The interval that ends at slot t starts from the visible diameter at slot t - 1 where there is one, else from the path. It grows by years x rate. The first slot is a free size (the decoder's, as in `hir`).
+- **The rate** (in / yr): log rate = population + level + share x (the departure before - level).
+  - *population*: a network of the conditions (the prior's statics, the stand's canopy), the tree's state at the interval's start (the diameter it starts from; the most recent visible crown class and crown ratio before it) and the visit (its covariates and recorded events). Nothing of the decoder's per-visit state: z cannot adjust an interval.
+  - *level* = spread x a, a ~ N(0, 1) one latent per tree for life, spread from the conditions (capped at 1.5).
+  - *the departure before* u: the log of (the measured rate of the previous interval, floored at 0.02 in / yr, over its population rate), where both of its readings are visible. *share* in (0, 1) from a network of the conditions, the start state and u. No measured interval before: no share term.
+- **A reading** of the diameter is Student-t around the path, in inches: scale^2 = noise^2 + (departure x the inches grown)^2, noise and departure from the conditions, the degrees of freedom one learned number above 2. The form's own error replaces the model's Gaussian error on log DIA (FIA's tolerance and the learned discrepancy) for this form only.
+- **Height** follows the diameter along the species' curve with a tree offset (a second latent), as in D98.
+- It nests the scalar forms above (share 0: the level alone).
+
+**Options considered.**
+- *A departure latent per interval* (a state-space model with sampled departures): the posterior of a departure is as sharp as a reading, the proposal has to find it for every interval, and D96's interval latent collapsed. Starting at the reading sums the departures out exactly when readings are exact, and item 1 says they are, near enough.
+- *The reading error filtered inside the form*: measured, worse (item 1).
+- *The tree's earlier rates as plain inputs and no level*: forecasts as well in the open (0.0406), but a slot before the first visible record has no rate before it, so a back-cast (the sapling sizes, the age) would know nothing of the tree. The level is inferred from every interval and serves both directions.
+- *Chosen*: the level with the share around it.
+
+**Bars (D102's, unchanged; written before the run).**
+- **T1** carries the tree forward: the 95th percentile of the paired F - B2 below 0. **T2** forecasts as the open reference: F at most 5 % above B3 (95th percentile).
+- **Expected, from the open measurement:** T1 met by 8 to 10 %. T2 is met only if the conditions add at least 2 to 4 % to what the scalar form does; a T2 that is not met at +7 % is the open result reproduced, not a failure of the build.
+- **Adopted as the base in place of `d92_cft`** if T1 is met, F is below `d92_cr`'s (95th percentile of the paired difference below 0), the run is a clean reading (D101 G1) and E1, E2, E3 and G1 are within the D91 bars against `d92_cft`. Size is reported, not a bar (D102).
+- **Before the GPU:** PyTorch = JAX on `trm`; the forecasts do not change when the hidden record's own values are replaced (D102 C1); the path after a visible reading is that reading plus the growth, exactly; resumed = straight. The first epochs are read on the watcher (D101).
+
 ## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
 **Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
 
