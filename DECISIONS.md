@@ -2105,6 +2105,36 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
+**Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
+
+**The test F (forecast).** A tree's last measured record is hidden, with everything the tree has from that visit on: its sizes, crown, damage, and its end. The model is told only that the tree is alive at that visit. What it must give is the diameter there, from the tree's earlier records.
+- **Instances:** every lineage on the fold's held plots with at least 3 measured records (so at least 2 stay visible). Fold 0, all held plots, 3 scoring seeds, as the D91 ruler.
+- **What stays known:** the visit itself, as in NIMIWAE's use (a visit that happened, a tree whose record is missing): the years elapsed, the climate anomalies, the events recorded for the subplot, the other trees' records on the subplot and their growth over the interval. None of these is made from the hidden record (the neighbours' increments are leave-one-out; the subplot level excludes a tree's own record).
+- **F = mean |log DIA error| at the hidden record.** F2: the same with the last two records hidden, scored at the last (lineages with at least 4 records): a longer horizon, a reading.
+- **Not built:** a blind variant in which the hidden visit's own information (neighbours, events) is withheld too. It needs a change to what the tensors read; it is added if F does not separate the models.
+
+**Reference lines, made in the open on the same instances (no model; fitted on the fold's fit plots, read on its held plots).**
+- B0: no growth (the last visible diameter).
+- B1: the tree's own rate: its annual increment over its last visible interval, carried over the years ahead (never below 0).
+- B2: the population, without the tree's history: a boosted regression (absolute error) of the annual log-DIA increment on what is known without the tree's earlier growth: species group, the last visible diameter, height, crown ratio and crown class, stand origin, site class, ecoregion, canopy cover, the years ahead, the neighbours' increments over the interval and the events recorded for it.
+- B3: the same with the tree's history: the tree's own annual increment over its last visible interval and over the one before, and its number of visible records.
+- B3 - B2 is what a tree's own history is worth in the open.
+
+**What "knows the tree" means (before any number).**
+- T1, it carries the tree forward: F below B2 (the 95th percentile of the paired difference F - B2 below 0). A model at or above B2 forecasts no better than its conditions alone.
+- T2, as well as the open reference: F at most 5 % above B3 (95th percentile).
+- Reported with them: F against B0 and B1; F by years ahead (below 4.5, 4.5 to 6.5, 6.5 to 9, 9 and more), by the last visible diameter (below 5 in, 5 to 9, 9 and more) and by visible records (2, 3, 4 and more).
+
+**The yardstick from here on.** A growth form is judged on F: form A is better than form B when the 95th percentile of the paired difference F_A - F_B is below 0, and a form is adopted only if it meets T1. The D91 ruler (E1, E2, E3, size, G1) is still reported for every run; "no harm on size against `cft`" is no longer a bar for a growth form. Paired plot bootstrap, as before.
+
+**Read first, no training:** the epoch-60 models already on the server: `d91_pool` (free increments), `d92_cr`, `d92_cft`, `d95_crp`, `d95_cfp` (one regime for life), `d97_cfa` (one ceiling per tree), `d98_hir`, `d98_hic` (not clean readings: D98 am. 3), `d101b_cft`, `d101b_hir`, `d101b_hic`. The user's statement is the prediction under test: `cr` and `cft` do not meet T1.
+
+**Checks before any reading (B1 to B3 of the build).**
+- C1, nothing of the hidden record reaches the model: with the hidden records' sizes, crown and damage replaced by other values, every prediction at a hidden record is identical (same seed).
+- C2, the reference lines on a made-up frame with known growth: B0 and B1 exact; a tree growing at its own constant rate is forecast exactly by B1.
+- C3, the instances the server scores are those the reference lines were made on: the same keys, or the comparison stops.
+
 ## D101 — The proposal in the prior's coordinates; variance limits that pass a gradient (user, 2026-11-17, on D98 am. 3 and the question whether the remedies add assumptions: "yep go with the first two then"; recorded before any code)
 **Why.** D98 am. 3: in the two dimensions of z that carry the first diameter the prior's log variance sat at its hard limit (no gradient), the prior's mean grew to hundreds, the proposal followed it out of the flow's box of +-5, and there the flow is the identity: the proposal for the first diameter was a plain Gaussian that widened. D98's arms were read through that. The control shows a slow start of the same.
 
