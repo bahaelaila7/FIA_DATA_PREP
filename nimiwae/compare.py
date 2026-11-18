@@ -321,17 +321,20 @@ def compare98(out, control=None, epoch=60):
     runs.write(result, 'd98_compare.json')
 
 
-def compare103(out, base=None, epoch=60, arm='d103_trm', reference='d92_cr'):
-    """D103: the form trm. From out/d102_compare.json (the forecasting test, read with `reference` as its paired run): T1 (carries the
+def compare103(out, base=None, epoch=60, arm=None, reference='d92_cr'):
+    """D103: the forms trm and tra (am. 1); arm: the run read (d103_tra when it is rescored, else d103_trm). From out/d102_compare.json (the forecasting test, read with `reference` as its paired run): T1 (carries the
     tree forward), T2 (forecasts as the open reference) and F against the reference run. From the D91 ruler against the base: E1, E2, E3
-    and G1 are bars, size is reported (D102). From out/d103_turn.json: is the run a clean reading (D101 G1)? `adopt`: the arm if T1 is
-    met, F is below the reference's, the reading is clean and no accuracy bar is missed; else the base."""
+    and G1 are bars, size is reported (D102). From out/<arm>_turn.json (the first run's: out/d103_turn.json): is the run a clean reading
+    (D101 G1)? `adopt`: the arm if T1 is met, F is below the reference's, the reading is clean and no accuracy bar is missed; else the
+    base. Written to out/<arm>_compare.json (the first run's: out/d103_compare.json)."""
     runs, base = Runs(out, epoch), base or 'd92_cft'
+    arm = arm or ('d103_tra' if runs.has('d103_tra') else 'd103_trm')
     assert runs.has(base) and runs.has(arm), f'{base} and {arm} must be rescored (rows91_e{epoch}.parquet)'
-    x, m, harmed, against = _controlled_arm(runs, arm, base, (reference,))
-    forecast = json.load(open(f'{out}/d102_compare.json'))
+    x, m, harmed, against = _controlled_arm(runs, arm, base, tuple(run for run in (reference, 'd103_trm') if run != arm))
+    forecast = json.load(open(f'{out}/d102_compare.json' if epoch == 60 else f'{out}/d102_e{epoch}_compare.json'))
     assert forecast['reference'] == reference and arm in forecast['runs'] and reference in forecast['runs'], f'out/d102_compare.json must hold {arm} and be read against {reference} (--compare102 --ref102 {reference})'
-    entry, turn = forecast['runs'][arm], f'{out}/d103_turn.json'
+    entry, turn = forecast['runs'][arm], f'{out}/{arm}_turn.json'
+    if not os.path.exists(turn) and arm == 'd103_trm': turn = f'{out}/d103_turn.json'
     clean = json.load(open(turn))['clean'].get(arm) if os.path.exists(turn) else None
     rate = runs.readings(arm).get('rate')
     assert rate is not None, f'{arm}: its rescoring lacks the form\'s readings (rescore it with this code)'
@@ -347,7 +350,7 @@ def compare103(out, base=None, epoch=60, arm='d103_trm', reference='d92_cr'):
     result['adopt'] = arm if met else base
     result['why'] = [text for text, missed in ((f'T1 is not met', not result['T1']), (f'F is not below {reference}', not result['below_reference']), ('the run is not a clean reading', not (clean and clean.get('clean'))),
                                               (f'accuracy bars missed against {base}: {result["accuracy_bars_missed"]}', bool(result['accuracy_bars_missed']))) if missed]
-    runs.write(result, 'd103_compare.json')
+    runs.write(result, 'd103_compare.json' if arm == 'd103_trm' else f'{arm}_compare.json')
 
 
 def compare101(out, base=None, epoch=60):

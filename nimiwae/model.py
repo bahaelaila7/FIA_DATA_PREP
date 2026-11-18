@@ -279,11 +279,13 @@ class TreeModel(nn.Module):
         if self.disturbance is not None: severity = (torch.zeros(K, n, MAX_SLOTS, device=z.device) if severity is None else severity) * Disturbance.intervals(batch)[None]
         token = self.prior_statics(batch)
         h = self.decoder_covariates(batch['covariates'])[None] + self.decoder_latent(self.decoder_latent_part(z))[:, :, None] + token[None, :, None]
-        if self.subplot_level: h = h + self.decoder_subplot(batch)[None]
+        subplot = self.decoder_subplot(batch) if self.subplot_level else None
+        if subplot is not None: h = h + subplot[None]
         pad = padding(batch)[None].expand(K, -1, -1).reshape(K * n, MAX_SLOTS)
         state = self.decoder(h.reshape(K * n, MAX_SLOTS, self.width), src_key_padding_mask=pad).reshape(K, n, MAX_SLOTS, self.width)
         head = self.decoder_head(state)
-        paths = self.growth.paths(state, head, batch, token, severity, effects)
+        seen = dict(batch, subplot_level=subplot) if self.growth.reads_subplot and subplot is not None else batch      # D103 am. 1
+        paths = self.growth.paths(state, head, seen, token, severity, effects)
         dia, ht, dia_scale = paths if self.growth.own_reading else (*paths, None)
         n_damage = len(DAMAGE_GROUPS)
         end, damage, broken_top = head[..., 2:5], head[..., 11:11 + n_damage], head[..., 11 + n_damage]

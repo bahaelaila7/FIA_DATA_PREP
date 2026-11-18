@@ -66,6 +66,8 @@ RESPONSE_STEP_MAX, RESPONSE_LOG_FACTOR_MAX, RELAXATION_MAX = 0.3, math.log(3.0),
 # D103 caps: the spread of a tree's level (log rate); the reading's noise (in: floor, range) and its departure (a share of the inches grown);
 # the measured departure of an interval (log of measured over population rate) is read within +- this
 LEVEL_SPREAD, READING_NOISE, READING_DEPARTURE, MEASURED_DEPARTURE_MAX = 1.5, (0.01, 1.0), 1.0, 3.0
+MIN_DIAMETER, BACK_STEPS = 0.01, 3   # D103 am. 1: a path worked back from the first reading does not go below this (in); fixed-point steps that invert the forward step
+READING_TOLERANCE = (0.02, 0.06)     # FIA's tolerance of a diameter reading as the model has it (model.dia_log_sd): a share of the diameter, and inches
 HEIGHT_INTERCEPT_RANGE, HEIGHT_SLOPE_MAX = (0.5, 4.5), 1.5   # log HT = intercept + slope log DIA
 
 # ---- age (D70 - D85)

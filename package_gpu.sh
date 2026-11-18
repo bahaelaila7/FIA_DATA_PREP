@@ -78,15 +78,18 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  and variance limits that pass a gradient, for the control rebuilt (cft) and D98's two forms (hir, hic): out/d101b_<arm>. D101_ARMS picks.
 #   POST=d101      no training: the base and the arms rescored, every checkpoint read by nimiwae98_turn.py (out/d101_turn.json: is each run
 #                  a clean reading?), then out/d101_compare.json: d101b_cft against the base, the arms against d101b_cft; `adopt` goes on.
-#   PROBE=d103     DECISIONS D103 on fold 0, JAX, 60 epochs, on the rules of d92_cft (D103_BASE overrides): the growth form trm (a level per
-#                  tree on a path that starts every interval at the last visible reading; its own Student-t reading error): out/d103_trm.
-#                  The form's checks (tests/nimiwae_d103.py) run first. Resumable per epoch. Then POST=d103.
-#   POST=d103      no training: the base and out/d103_trm rescored on the D91 ruler, every checkpoint read by nimiwae98_turn.py
-#                  (out/d103_turn.json: a clean reading?), the forecasting test on every finished run (as POST=d102, with d103_trm; paired
-#                  against d92_cr), then out/d103_compare.json: T1, T2, the accuracy bars against the base and `adopt`.
+#   PROBE=d103     DECISIONS D103 on fold 0, JAX, 60 epochs, on the rules of d92_cft (D103_BASE overrides): a level per tree on a path that
+#                  starts every interval at the last visible reading, with its own Student-t reading error. D103_ARM picks the form: tra
+#                  (am. 1, the default: before the first reading the path runs backward from it, the population reads the subplot level)
+#                  or trm (the first build): out/d103_<arm>. D103_D101=1 adds D101's switch. The form's checks (tests/nimiwae_d103.py)
+#                  run first. Resumable per epoch. Then POST=d103.
+#   POST=d103      no training: the base and out/d103_<arm> rescored on the D91 ruler, every checkpoint read by nimiwae98_turn.py
+#                  (out/d103_<arm>_turn.json: a clean reading?), the forecasting test on every finished run (as POST=d102, with the D103
+#                  runs; paired against d92_cr), then out/d103_<arm>_compare.json: T1, T2, the accuracy bars against the base and `adopt`.
 #   POST=d102      DECISIONS D102, no training: the forecasting test (a tree's last record hidden, forecast from its earlier ones) on the
 #                  epoch-60 models in out/ (D102_RUNS picks; runs that are not there are skipped), then out/d102_compare.json: every run
-#                  against the open reference lines this bundle carries (d102_lines.parquet). Finished runs are kept.
+#                  against the open reference lines this bundle carries (d102_lines.parquet). Finished runs are kept. D102_EPOCH reads
+#                  another checkpoint (out/d102_e<epoch>_compare.json); D102_REF names the run the others are paired against.
 #   PROBE=d94      DECISIONS D94 on fold 0, JAX: D101's adopted run, else D98's winner, else D97's, else D96's, else D95's (else what D92 adopted, else d91_pool; D94_BASE=<run folder> overrides) trained again with three
 #                  times the draws, two ways: k96 (K = 96, 60 epochs) and e180 (K = 32, 180 epochs, checkpoints 60 / 120 / 180). D94_ARMS picks.
 #   POST=d94       no training: the base run and both arms on the D93 ruler, then out/d94_compare.json (which setting D93 uses) and
@@ -225,7 +228,7 @@ import json
 q = json.load(open('out/$1/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool'), 'the base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
 print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else '') + (' --d101 1' if q.get('d101') else ''))"; }
-RUNS102_ALL="d91_pool d92_cr d92_cft d95_crp d95_cfp d97_cfa d98_hir d98_hic d101b_cft d101b_hir d101b_hic d103_trm"   # the runs the forecasting test reads when they are there
+RUNS102_ALL="d91_pool d92_cr d92_cft d95_crp d95_cfp d97_cfa d98_hir d98_hic d101b_cft d101b_hir d101b_hic d103_trm d103_tra"   # the runs the forecasting test reads when they are there
 if [ "$PROBE" = d103 ] || [ "$POST" = d103 ]; then                       # D103: a tree's rate through the measurements, on the base's frame rules
   BASE103=${D103_BASE:-d92_cft}
   [ -f "out/$BASE103/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE103/f0_age1/model_e60.pt (the D103 base; D103_BASE=<run folder> to name another)"; exit 1; }
@@ -234,22 +237,26 @@ import json
 q = json.load(open('out/$BASE103/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool') and not any(fr.get(k) for k in ('evt', 'trig', 'ceil', 'hier')) and not q.get('d101'), 'the D103 base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
 print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool') if fr.get(k)))") || { echo "cannot read the base run's setup (out/$BASE103/f0_age1/q.json)"; exit 1; }
+  ARM103=${D103_ARM:-tra}
+  case "$ARM103" in tra|trm) ;; *) echo "unknown D103 form $ARM103 (tra, trm)"; exit 1;; esac
+  RUN103=d103_$ARM103
 fi
 if [ "$PROBE" = d103 ]; then
   python -I -c "import sys, pyarrow.parquet as pq; n = pq.read_schema('data/seq.parquet').names; sys.exit(0 if 'd90_cut' in n and 'nf_n_s' in n else 1)" || { echo "this bundle's data is not the d90 / d92 frame (the event features need the neighbour fates)"; exit 1; }
-  python -I tests/nimiwae_d103.py data . | tail -7 || { echo "the form's checks FAILED (tests/nimiwae_d103.py)"; exit 1; }
-  echo "D103 on fold 0 (JAX): growth trm on the frame rules of $BASE103 ($FR103), 60 epochs"
-  python -I nimiwae70_cv.py --data data --out out/d103_trm --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts "$CK" --backend jax --device "$D" --threads "$N" --growth trm $FR103 || { echo "the run stopped or FAILED: see out/d103_trm/f0_age1/run.log; rerun PROBE=d103 (finished epochs are kept)"; exit 1; }
+  python -I tests/nimiwae_d103.py data . "$ARM103" | tail -8 || { echo "the form's checks FAILED (tests/nimiwae_d103.py)"; exit 1; }
+  SW103=""; [ "${D103_D101:-0}" = 1 ] && SW103="--d101 1"
+  echo "D103 on fold 0 (JAX): growth $ARM103 on the frame rules of $BASE103 ($FR103 $SW103), 60 epochs, into out/$RUN103"
+  python -I nimiwae70_cv.py --data data --out out/$RUN103 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts "$CK" --backend jax --device "$D" --threads "$N" --growth "$ARM103" $FR103 $SW103 || { echo "the run stopped or FAILED: see out/$RUN103/f0_age1/run.log; rerun PROBE=d103 (finished epochs are kept)"; exit 1; }
   echo "done training: now POST=d103 bash run.sh $D"
   exit 0
 fi
 if [ "$POST" = d103 ]; then
-  [ -f out/d103_trm/f0_age1/model_e60.pt ] || { echo "out/d103_trm is not finished (out/d103_trm/f0_age1/model_e60.pt): PROBE=d103 first"; exit 1; }
+  [ -f out/$RUN103/f0_age1/model_e60.pt ] || { echo "out/$RUN103 is not finished (out/$RUN103/f0_age1/model_e60.pt): PROBE=d103 first (D103_ARM=trm reads the first run)"; exit 1; }
   [ -f d102_lines.parquet ] || { echo "this bundle carries no reference lines (d102_lines.parquet): pack it with LINES102=<file>"; exit 1; }
-  for r in out/$BASE103 out/d103_trm; do                                 # the D91 ruler; runs already rescored are kept
+  for r in out/$BASE103 out/$RUN103; do                                  # the D91 ruler; runs already rescored are kept
     python -I nimiwae70_cv.py --data data --fold 0 --rescore91 "$r" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d103 (finished runs are kept)"; exit 1; }
   done
-  python -I nimiwae98_turn.py data out --runs $BASE103 d103_trm --plots 40 --big 512 --samples held-aside --threads "$N" --clean d103_trm --json out/d103_turn.json || { echo "the checkpoint readings FAILED (nimiwae98_turn.py)"; exit 1; }
+  python -I nimiwae98_turn.py data out --runs $BASE103 $RUN103 --plots 40 --big 512 --samples held-aside --threads "$N" --clean $RUN103 --json out/${RUN103}_turn.json || { echo "the checkpoint readings FAILED (nimiwae98_turn.py)"; exit 1; }
   DONE102=""
   for r in ${D102_RUNS:-$RUNS102_ALL}; do                                # the forecasting test; finished runs are kept
     [ -f "out/$r/f0_age1/model_e60.pt" ] || { echo "skipped: out/$r/f0_age1/model_e60.pt is not there"; continue; }
@@ -257,22 +264,22 @@ if [ "$POST" = d103 ]; then
     DONE102="$DONE102,$r"
   done
   python -I nimiwae70_cv.py --out out --compare102 --lines d102_lines.parquet --arms "${DONE102#,}" --ref102 d92_cr | tail -60 || { echo "the D102 comparison FAILED"; exit 1; }
-  python -I nimiwae70_cv.py --out out --compare103 --ref103 "$BASE103" | tail -150 || { echo "the D103 comparison FAILED"; exit 1; }
-  echo "done: out/d103_compare.json, out/d103_turn.json and out/d102_compare.json (the watcher serves them)"
+  python -I nimiwae70_cv.py --out out --compare103 --ref103 "$BASE103" --arms "$RUN103" | tail -150 || { echo "the D103 comparison FAILED"; exit 1; }
+  echo "done: out/${RUN103}_compare.json (the first run's: out/d103_compare.json), out/${RUN103}_turn.json and out/d102_compare.json (the watcher serves them)"
   exit 0
 fi
 if [ "$POST" = d102 ]; then                                               # D102: the forecasting test on the finished runs; no training
   [ -f d102_lines.parquet ] || { echo "this bundle carries no reference lines (d102_lines.parquet): pack it with LINES102=<file>"; exit 1; }
-  RUNS102=${D102_RUNS:-$RUNS102_ALL}
+  RUNS102=${D102_RUNS:-$RUNS102_ALL}; E102=${D102_EPOCH:-60}; REF102=${D102_REF:-d92_cft}
   DONE102=""
   for r in $RUNS102; do
-    [ -f "out/$r/f0_age1/model_e60.pt" ] || { echo "skipped: out/$r/f0_age1/model_e60.pt is not there"; continue; }
-    python -I nimiwae70_cv.py --data data --fold 0 --rescore102 "out/$r" --device "$D" --threads "$N" || { echo "the forecasting test FAILED on out/$r; rerun POST=d102 (finished runs are kept)"; exit 1; }
+    [ -f "out/$r/f0_age1/model_e$E102.pt" ] || { echo "skipped: out/$r/f0_age1/model_e$E102.pt is not there"; continue; }
+    python -I nimiwae70_cv.py --data data --fold 0 --rescore102 "out/$r" --compare-epoch "$E102" --device "$D" --threads "$N" || { echo "the forecasting test FAILED on out/$r; rerun POST=d102 (finished runs are kept)"; exit 1; }
     DONE102="$DONE102,$r"
   done
   [ -n "$DONE102" ] || { echo "none of the runs ($RUNS102) is in out/"; exit 1; }
-  python -I nimiwae70_cv.py --out out --compare102 --lines d102_lines.parquet --arms "${DONE102#,}" | tail -60 || { echo "the D102 comparison FAILED"; exit 1; }
-  echo "done: out/d102_compare.json (the watcher serves it)"
+  python -I nimiwae70_cv.py --out out --compare102 --lines d102_lines.parquet --arms "${DONE102#,}" --compare-epoch "$E102" --ref102 "$REF102" | tail -60 || { echo "the D102 comparison FAILED"; exit 1; }
+  echo "done: out/d102_compare.json (another epoch: out/d102_e<epoch>_compare.json; the watcher serves it)"
   exit 0
 fi
 if [ "$PROBE" = d101 ] || [ "$POST" = d101 ]; then                       # D101: the proposal in the prior's coordinates, smooth variance limits; on the base's frame rules. The runs are out/d101b_* (am. 2: out/d101_cft is the failed first run and is not touched)
