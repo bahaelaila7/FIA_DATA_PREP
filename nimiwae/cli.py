@@ -4,7 +4,7 @@
                   trains (nimiwae/jax/train.py), tracks the bound on held-aside plots, scores every checkpoint; the same command resumes
     rescoring     --data DATA --rescore91 OUT/RUN     instance rows of every benchmark on all held plots, 3 scoring seeds, and the readings
                   --data DATA --rescore93 OUT/RUN     the same on the held and the VAL plots, with the design check (the D93 ruler)
-    comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98 | --compare101 --ref101 RUN | --compare102 --lines FILE --arms a,b [--ref102 RUN] | --compare103 --ref103 RUN
+    comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98 | --compare101 --ref101 RUN | --compare102 --lines FILE --arms a,b [--ref102 RUN] | --compare103 --ref103 RUN [--arms d103_tra]
     --selftest
 
 What was decided before D91 (the comparisons of D74 - D90, their rescorings, --summary) and training with the PyTorch trainer are handed,
@@ -337,7 +337,7 @@ def main(arguments=None):
     elif a.rescore102: rescore102(a)
     elif a.lines102: lines102(a)
     elif a.compare102: forecast.compare(a.out, a.lines, [run for run in (a.arms or '').split(',') if run], epoch, a.ref102 or 'd92_cft')
-    elif a.compare103: compare.compare103(a.out, a.ref103, epoch)
+    elif a.compare103: compare.compare103(a.out, a.ref103, epoch, a.arms or None)
     elif a.compare101: compare.compare101(a.out, a.ref101, epoch)
     elif a.compare98: compare.compare98(a.out, a.ref98, epoch)
     elif a.compare97: compare.compare97(a.out, a.ref97_cr, a.ref97_cf, epoch)

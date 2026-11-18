@@ -1,5 +1,5 @@
-"""D103: the form trm does what it says. PyTorch (the JAX model is held to it by the equivalence check), trees of 40 fit plots of DATA,
-perturbed weights.
+"""D103: the forms trm and tra (am. 1) do what they say. PyTorch (the JAX model is held to it by the equivalence check), trees of 40 fit
+plots of DATA, perturbed weights.
   R1  an interval starts at the last visible reading: the path after one does not depend on z, is that reading plus a growth that is
       not negative, and the reading's scale is noise and departure x that growth
   R2  the level multiplies the rate: by exp(spread) where no measured interval comes before, by less where one does
@@ -7,7 +7,10 @@ perturbed weights.
   R4  a reading's log density is a density of the log diameter
   R5  a hidden reading tells nothing: the path does not change with the values at a slot whose diameter is not visible, nor with the
       crown recorded at a tree's last slot
-  python -I tests/nimiwae_d103.py DATA REPO"""
+  R6  (tra) before a tree's first visible reading the path stays at or below that reading and is smaller for a faster tree; with the
+      free departure off it is the same for another z, and it is the forward step inverted: made visible, the diameter one slot before
+      the first reading grows into that reading
+  python -I tests/nimiwae_d103.py DATA REPO [trm | tra]        (tra when not said)"""
 import math, sys; sys.path.insert(0, sys.argv[2])
 import numpy as np, pandas as pd, torch
 from nimiwae import records
@@ -16,7 +19,7 @@ from nimiwae.growth import years
 from nimiwae.jax.equivalence import perturbed
 from nimiwae.model import make_model
 from nimiwae.tensors import build_tensors
-data, visit, bad = sys.argv[1], TREE_KEY + ['invyr'], 0
+data, visit, bad, name = sys.argv[1], TREE_KEY + ['invyr'], 0, sys.argv[3] if len(sys.argv) > 3 else 'tra'
 
 
 def check(label, ok, detail=''):
@@ -34,25 +37,32 @@ _, vocabulary, _ = build_tensors(sample, frame=frame)
 batch = build_tensors(sample, vocabulary)[0]
 n, K = batch['valid'].shape[0], 3
 torch.manual_seed(0)
-model = perturbed(make_model(vocabulary, age=True, q='flow', height='t', growth='trm')).eval()
+model = perturbed(make_model(vocabulary, age=True, q='flow', height='t', growth=name)).eval()
 form = model.growth
 visible, duration, reading = batch['has_dia'] * batch['valid'] > 0, years(batch), torch.exp(batch['log_dia'])
 after = torch.zeros_like(visible); after[:, 1:] = visible[:, :-1]                        # the slots whose slot before has a visible diameter
 start = torch.zeros_like(reading); start[:, 1:] = reading[:, :-1]
 measured_before = torch.zeros_like(visible)                                               # the slots that follow a measured interval
 measured_before[:, 2:] = visible[:, :-2] & visible[:, 1:-1] & (duration[:, 1:-1] > 0.5)
-print(f'{n} trees of 40 plots; {int(after.sum()):,} slots after a visible reading, {int((after & measured_before).sum()):,} of them after a measured interval')
+tree, slots = torch.arange(n), torch.arange(MAX_SLOTS)[None]
+has_reading, first = visible.any(1), torch.argmax(visible.float(), 1)
+at_first = torch.zeros_like(visible); at_first[tree[has_reading], first[has_reading]] = True
+before_first = (slots < first[:, None]) & has_reading[:, None] & (batch['valid'] > 0)
+print(f'form {name}: {n} trees of 40 plots; {int(after.sum()):,} slots after a visible reading, {int((after & measured_before).sum()):,} of them after a measured interval; '
+      f'{int(before_first.sum()):,} slots before a first reading')
 z, other_z, effects = torch.randn(K, n, LATENT_DIM), torch.randn(K, n, LATENT_DIM), 0.5 * torch.randn(K, n, 2)
 faster = effects + torch.tensor([1.0, 0.0])
 with torch.no_grad():
     decoded, other, fast = model.decode(z, batch, None, effects), model.decode(other_z, batch, None, effects), model.decode(z, batch, None, faster)
     population = form.population(model.prior_statics(batch), batch)
 grown, grown_fast = (decoded.dia - start[None])[:, after], (fast.dia - start[None])[:, after]
-elsewhere = (batch['valid'] > 0) & ~after
+elsewhere = at_first if form.anchored else (batch['valid'] > 0) & ~after          # where z still moves the path
+noise_alone = at_first if form.anchored else slots.expand(n, -1) == 0                # where the scale is the noise alone: the first reading (tra), the first slot (trm)
+at_noise = torch.sqrt(population['noise'][:, None] ** 2 + (((0.02 * reading) ** 2 + 0.06 ** 2) if form.anchored else 0.0)).expand(n, MAX_SLOTS)      # tra: with FIA's tolerance (2 % and 0.06 in)
 scale = torch.sqrt(population['noise'][None, :, None] ** 2 + (population['departure'][None, :, None] * (decoded.dia - start[None])) ** 2)
-check('R1: after a visible reading the path is the same for another z, is that reading plus a growth that is not negative, and the scale is noise and departure x that growth',
+check('R1: after a visible reading the path is the same for another z, is that reading plus a growth that is not negative, and the scale is noise and departure x that growth (at the first slot the noise alone; tra: at the first reading the noise and FIA\'s tolerance)',
       float((decoded.dia - other.dia)[:, after].abs().max()) == 0 and float(grown.min()) >= 0 and float((decoded.dia - other.dia)[:, elsewhere].abs().mean()) > 1e-3
-      and float((decoded.dia_scale - scale)[:, after].abs().max()) < 1e-5 and float((decoded.dia_scale[:, :, 0] - population['noise'][None]).abs().max()) < 1e-6,
+      and float((decoded.dia_scale - scale)[:, after].abs().max()) < 1e-5 and float((decoded.dia_scale - at_noise[None])[:, noise_alone].abs().max()) < 1e-6,
       f'largest difference between two z after a reading {float((decoded.dia - other.dia)[:, after].abs().max()):.1e} in (elsewhere, mean {float((decoded.dia - other.dia)[:, elsewhere].abs().mean()):.2f} in); '
       f'growth {float(grown.min()):.3f} to {float(grown.max()):.2f} in; scale against its formula {float((decoded.dia_scale - scale)[:, after].abs().max()):.1e}')
 
@@ -82,8 +92,30 @@ with torch.no_grad():
               for dia, scale in ((8.0, 0.15), (8.0, 0.6), (2.0, 0.15), (25.0, 1.0))]
 check('R4: a reading\'s log density integrates to 1 over the log diameter', max(abs(t - 1) for t in totals) < 2e-3, ', '.join(f'{t:.5f}' for t in totals))
 
+if form.anchored:
+    first_reading = reading[tree, first]
+    with torch.no_grad():
+        kept_free = form.free.clone(); form.free.zero_()                                # the free departure off: the path before the first reading answers to the level alone
+        plain, plain_other, plain_fast = model.decode(z, batch, None, effects), model.decode(other_z, batch, None, effects), model.decode(z, batch, None, faster)
+        # the diameter one slot before the first reading, made a visible reading: the forward step from it must give the first reading
+        one, has_slot_before = plain.dia[:1], has_reading & (first >= 1)
+        shown = {name: value.clone() for name, value in batch.items()}
+        slot_before = (first - 1).clamp(min=0)
+        value_before = one[0, tree, slot_before]
+        inside = has_slot_before & (value_before > 0.011) & (duration[tree, first] > 0)      # not at the floor
+        shown['has_dia'][tree[inside], slot_before[inside]] = 1
+        shown['log_dia'][tree[inside], slot_before[inside]] = torch.log(value_before[inside])
+        forward = model.decode(z[:1], shown, None, effects[:1])
+        form.free.copy_(kept_free)
+    gap = (forward.dia[0, tree, first] - first_reading)[inside].abs()
+    check('R6: before the first visible reading the path is at or below that reading and smaller for a faster tree; with the free departure off it is the same for another z and is the forward step inverted',
+          float((plain.dia - plain_other.dia)[:, before_first].abs().max()) == 0 and float((decoded.dia - first_reading[None, :, None])[:, before_first].max()) <= 0
+          and float((plain_fast.dia - plain.dia)[:, before_first].max()) <= 0 and float((plain_fast.dia - plain.dia)[:, before_first].mean()) < -1e-3
+          and float(gap.max()) < 0.02 and float(gap.mean()) < 2e-3 and float((decoded.dia - plain.dia)[:, before_first].abs().mean()) > 1e-4,
+          f'largest difference between two z {float((plain.dia - plain_other.dia)[:, before_first].abs().max()):.1e} in; the path against the first reading {float((decoded.dia - first_reading[None, :, None])[:, before_first].min()):.2f} to '
+          f'{float((decoded.dia - first_reading[None, :, None])[:, before_first].max()):.3f} in; a level one unit higher moves it by {float((plain_fast.dia - plain.dia)[:, before_first].mean()):.3f} in on average; the forward step from the '
+          f'slot before gives the first reading within {float(gap.mean()):.1e} in on average (largest {float(gap.max()):.1e}, {int(inside.sum()):,} trees); the free departure moves the path by {float((decoded.dia - plain.dia)[:, before_first].abs().mean()):.3f} in')
 last = batch['last_record'].long()
-tree = torch.arange(n)
 hidden_batch = {name: value.clone() for name, value in batch.items()}
 hidden_batch['has_dia'][tree, last] = 0                                                  # each tree's last reading hidden, as the forecasting test does
 one, two = {**hidden_batch, 'log_dia': hidden_batch['log_dia'].clone()}, {**hidden_batch, 'log_dia': hidden_batch['log_dia'].clone()}
@@ -94,11 +126,12 @@ crown['crown_ratio'][tree, final] = 1 - crown['crown_ratio'][tree, final]
 crown['crown_class'][tree, final] = (crown['crown_class'][tree, final] % 5) + 1
 with torch.no_grad():
     hidden_one, hidden_two, other_crown = model.decode(z, one, None, effects), model.decode(z, two, None, effects), model.decode(z, crown, None, effects)
-moved = float((hidden_one.dia - decoded.dia)[:, tree, last].abs().mean())
+several = visible.sum(1) >= 2                                                            # a tree with one reading has no other to start from
+moved = float((hidden_one.dia - decoded.dia)[:, tree[several], last[several]].abs().max())
 check('R5: the path does not change with the values at a slot whose diameter is hidden, nor with the crown recorded at a tree\'s last slot, and is the same at a slot whether its own reading is visible or hidden',
       float((hidden_one.dia - hidden_two.dia).abs().max()) == 0 and float((hidden_one.ht - hidden_two.ht).abs().max()) == 0 and float((other_crown.dia - decoded.dia).abs().max()) == 0
-      and float((hidden_one.dia - decoded.dia)[:, tree, last].abs().max()) == 0,
+      and moved == 0,
       f'largest difference between two hidden values {float((hidden_one.dia - hidden_two.dia).abs().max()):.1e} in; with another crown at the last slot {float((other_crown.dia - decoded.dia).abs().max()):.1e} in; '
       f'the path at the hidden slot against the visible case {moved:.1e} in')
-print('D103 CHECKS:', 'the form does what it says' if not bad else f'{bad} FAILED')
+print(f'D103 CHECKS ({name}):', 'the form does what it says' if not bad else f'{bad} FAILED')
 sys.exit(1 if bad else 0)

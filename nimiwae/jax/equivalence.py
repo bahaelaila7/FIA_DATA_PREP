@@ -196,7 +196,7 @@ def main(data, only=None):
             b, v = built(dict(P, evyr=True))
             for form in ('crx', 'cfcx', 'cftx'): run(f'growth {form} + event years ({b["covariates"].shape[-1]} covariates)', v, b, growth=form)
         for label, (b, v), form, options in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd', {}), ('with the plot level', built(dict(P, plotpool=True)), 'flex', {}),
-                                             ('with D101 (cft)', built(P), 'cft', D101), ('with growth trm', built(dict(P, hier=True)), 'trm', {})):
+                                             ('with D101 (cft)', built(P), 'cft', D101), ('with growth trm', built(dict(P, hier=True)), 'trm', {}), ('with growth tra', built(dict(P, hier=True)), 'tra', {})):
             if only and only not in label: continue
             copies = practice_tensors(full, v, log=lambda *x: None)
             torch.manual_seed(0)

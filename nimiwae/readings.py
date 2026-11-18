@@ -360,7 +360,8 @@ EVENTS_TRIED = {'cutting on the whole subplot (treatment 10)': (0, 1.0), 'fire o
 def tree_rate_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256):
     """D103 (trm): what the form learned. scales: over trees, the level's spread (log rate), the reading's noise (in) and departure (a
     share of the inches grown), and the reading's degrees of freedom. tree_effects: the posterior sd (prior 1) and the sd across trees of
-    the posterior mean of the level and of the height offset; level_by_intervals: the same for the level by the tree's number of measured
+    the posterior mean of the level and of the height offset (free_gain, tra: the gain on z's departure before the first reading; 0 is
+    off); level_by_intervals: the same for the level by the tree's number of measured
     intervals (how much the readings pin a tree down). share: over the intervals that follow a measured one, the share of the departure
     before that is kept."""
     growth = model.growth
@@ -374,7 +375,8 @@ def tree_rate_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256
         weight, effects = torch.softmax(out['log_weight'], 0)[..., None], out['effects']
         mean = (weight * effects).sum(0)
         details, n = {}, b['valid'].shape[0]
-        growth.paths(torch.zeros(1, n, 1, 1, device=token.device), torch.zeros(1, n, MAX_SLOTS, 2, device=token.device), b, token, None, torch.zeros(1, n, 2, device=token.device), details)
+        seen = dict(b, subplot_level=model.decoder_subplot(b)) if growth.reads_subplot and model.subplot_level else b
+        growth.paths(torch.zeros(1, n, 1, 1, device=token.device), torch.zeros(1, n, MAX_SLOTS, 2, device=token.device), seen, token, None, torch.zeros(1, n, 2, device=token.device), details)
         share, measured_before = torch.stack(details['share'], 2)[0], torch.stack(details['measured_before'], 1)
         visible = b['has_dia'] * b['valid'] > 0
         parts['scales'].append(torch.stack([p['spread'], p['noise'], p['departure']], 1).cpu()); parts['share'].append(share[measured_before].cpu())
@@ -384,7 +386,7 @@ def tree_rate_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256
     by_intervals = {label: dict(n=int(mask.sum()), posterior_sd_mean=float(effect_sd[mask, 0].mean()), sd_of_posterior_means=float(effect[mask, 0].std()))
                     for label, mask in (('0', intervals == 0), ('1', intervals == 1), ('2', intervals == 2), ('3+', intervals >= 3)) if mask.sum() > 1}
     return dict(n_trees=int(len(scales)), scales=dict(spread=quantiles(scales[:, 0]), noise_inches=quantiles(scales[:, 1]), departure=quantiles(scales[:, 2]),
-                                                     degrees_of_freedom=float(2 + F.softplus(growth.freedom))),
+                                                     degrees_of_freedom=float(2 + F.softplus(growth.freedom)), **(dict(free_gain=float(growth.free)) if growth.anchored else {})),
                 tree_effects=_effect_summary(effect, effect_sd, ('level', 'height')), level_by_intervals=by_intervals, share=dict(n=int(len(share)), **(quantiles(share) or {})))
 
 
