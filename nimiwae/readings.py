@@ -356,6 +356,38 @@ EVENTS_TRIED = {'cutting on the whole subplot (treatment 10)': (0, 1.0), 'fire o
 
 
 @torch.no_grad()
+@torch.no_grad()
+def tree_rate_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256):
+    """D103 (trm): what the form learned. scales: over trees, the level's spread (log rate), the reading's noise (in) and departure (a
+    share of the inches grown), and the reading's degrees of freedom. tree_effects: the posterior sd (prior 1) and the sd across trees of
+    the posterior mean of the level and of the height offset; level_by_intervals: the same for the level by the tree's number of measured
+    intervals (how much the readings pin a tree down). share: over the intervals that follow a measured one, the share of the departure
+    before that is kept."""
+    growth = model.growth
+    assert growth.n_effects == 2
+    batch, _ = _sample(model, held, n_trees, seed)
+    parts = {name: [] for name in ('scales', 'effect', 'effect_sd', 'intervals', 'share')}
+    for _, b in _pieces(model, batch, batch_size):
+        token = model.prior_statics(b)
+        p = growth.population(token, b)
+        out = model.joint(b, K)
+        weight, effects = torch.softmax(out['log_weight'], 0)[..., None], out['effects']
+        mean = (weight * effects).sum(0)
+        details, n = {}, b['valid'].shape[0]
+        growth.paths(torch.zeros(1, n, 1, 1, device=token.device), torch.zeros(1, n, MAX_SLOTS, 2, device=token.device), b, token, None, torch.zeros(1, n, 2, device=token.device), details)
+        share, measured_before = torch.stack(details['share'], 2)[0], torch.stack(details['measured_before'], 1)
+        visible = b['has_dia'] * b['valid'] > 0
+        parts['scales'].append(torch.stack([p['spread'], p['noise'], p['departure']], 1).cpu()); parts['share'].append(share[measured_before].cpu())
+        parts['effect'].append(mean.cpu()); parts['effect_sd'].append(torch.sqrt((weight * (effects - mean) ** 2).sum(0)).cpu())
+        parts['intervals'].append((visible[:, 1:] & visible[:, :-1]).sum(1).cpu())
+    scales, effect, effect_sd, intervals, share = (torch.cat(parts[name]).numpy() for name in ('scales', 'effect', 'effect_sd', 'intervals', 'share'))
+    by_intervals = {label: dict(n=int(mask.sum()), posterior_sd_mean=float(effect_sd[mask, 0].mean()), sd_of_posterior_means=float(effect[mask, 0].std()))
+                    for label, mask in (('0', intervals == 0), ('1', intervals == 1), ('2', intervals == 2), ('3+', intervals >= 3)) if mask.sum() > 1}
+    return dict(n_trees=int(len(scales)), scales=dict(spread=quantiles(scales[:, 0]), noise_inches=quantiles(scales[:, 1]), departure=quantiles(scales[:, 2]),
+                                                     degrees_of_freedom=float(2 + F.softplus(growth.freedom))),
+                tree_effects=_effect_summary(effect, effect_sd, ('level', 'height')), level_by_intervals=by_intervals, share=dict(n=int(len(share)), **(quantiles(share) or {})))
+
+
 def tree_prior_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256):
     """population: what the conditions give (the rate and slowdown, or the cell's rates at its start and target and its relaxation; the
     fade; the height curve). caps: the share of trees whose tree-effect spread, response-strength spread or height-offset spread is within

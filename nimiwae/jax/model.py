@@ -102,7 +102,7 @@ class TreeModel(nnx.Module):
         self.prior_head = Chain((width, width, 2 * LATENT_DIM), rngs=rngs)
         self.decoder_covariates, self.decoder_latent = linear(n_covariates, width, rngs), linear(LATENT_DIM, width, rngs)
         self.decoder, self.decoder_head = Transformer(width, rngs=rngs), linear(width, N_DECODER_OUTPUTS, rngs)
-        self.growth = make_growth(growth, width, sizes[-1], rngs)
+        self.growth = make_growth(growth, width, sizes[-1], n_covariates, rngs)
         self.encoder_subplot = SubplotLevel(n_covariates, width, plot_level, rngs=rngs) if subplot_level else None
         self.decoder_subplot = SubplotLevel(n_covariates, width, plot_level, rngs=rngs) if subplot_level else None
         self.log_sd_dia, self.log_sd_crown_ratio, self.label_error = (nnx.Param(jnp.float32(x)) for x in (-4.0, -2.0, -2.0))
@@ -196,14 +196,15 @@ class TreeModel(nnx.Module):
         keep = jnp.broadcast_to(batch['valid'][None] > 0.5, (K, n, MAX_SLOTS)).reshape(K * n, MAX_SLOTS)
         state = self.decoder(h.reshape(K * n, MAX_SLOTS, self.width), keep).reshape(K, n, MAX_SLOTS, self.width)
         head = self.decoder_head(state)
-        dia, ht = self.growth.paths(state, head, batch, token, severity, effects)
+        paths = self.growth.paths(state, head, batch, token, severity, effects)
+        dia, ht, dia_scale = paths if self.growth.own_reading else (*paths, None)
         n_damage = len(DAMAGE_GROUPS)
         end, damage, broken_top = head[..., 2:5], head[..., 11:11 + n_damage], head[..., 11 + n_damage]
         if disturbance is not None:
             effect = jax.nn.softplus(disturbance.effects[...])
             end = end + jnp.stack([jnp.zeros_like(severity), effect[0] * severity, effect[1] * severity], -1)
             damage, broken_top = damage + effect[2:2 + n_damage] * severity[..., None], broken_top + effect[2 + n_damage] * severity
-        return dia, ht, jax.nn.log_softmax(end, -1), jax.nn.sigmoid(head[..., 5]), head[..., 6:11], damage, broken_top, head[..., 12 + n_damage:15 + n_damage]
+        return dia, ht, jax.nn.log_softmax(end, -1), jax.nn.sigmoid(head[..., 5]), head[..., 6:11], damage, broken_top, head[..., 12 + n_damage:15 + n_damage], dia_scale
 
     def ages(self, z, batch):
         mean, sd = batch['age_prior_mean'] + batch['age_prior_shift'], batch['age_prior_sd'] * batch['age_prior_sd_factor']
@@ -265,7 +266,7 @@ class TreeModel(nnx.Module):
             fixed_mean, fixed_log_var = self.effect_posterior(jax.lax.stop_gradient(tree_state), net=frozen(self.growth.effect_posterior))
             log_q_effects_fixed = gaussian_log_density(effects, fixed_mean[None], fixed_log_var[None])
 
-        dia, ht, log_end, crown_ratio, crown_class, damage, broken_top, cull_class = self.decode(z, batch, tables, token, severity, effects)
+        dia, ht, log_end, crown_ratio, crown_class, damage, broken_top, cull_class, dia_scale = self.decode(z, batch, tables, token, severity, effects)
         valid, recorded, evidence, absence = batch['valid'][None], batch['recorded'][None], batch['evidence'][None], batch['absence'][None]
         log_dia, log_ht = jnp.log(jnp.maximum(dia, 1e-3)), jnp.log(jnp.maximum(ht, 1.0))
 
@@ -278,8 +279,11 @@ class TreeModel(nnx.Module):
             log_exists = log_exists + log_born
             log_absent = jnp.log(-jnp.expm1(jnp.minimum(log_exists, -1e-6)))
 
-        dia_sd = 0.5 * jnp.log(0.02 ** 2 + (0.06 / jnp.exp(batch['log_dia'])) ** 2 + jnp.exp(2 * self.log_sd_dia[...]))
-        measured = normal_log_density(batch['log_dia'][None], log_dia, dia_sd[None]) * batch['has_dia'][None] + self._height_log_density(log_ht, batch) * batch['has_ht'][None]
+        if dia_scale is None:
+            dia_sd = 0.5 * jnp.log(0.02 ** 2 + (0.06 / jnp.exp(batch['log_dia'])) ** 2 + jnp.exp(2 * self.log_sd_dia[...]))
+            measured_dia = normal_log_density(batch['log_dia'][None], log_dia, dia_sd[None])
+        else: measured_dia = self.growth.reading_log_density(batch['log_dia'][None], dia, dia_scale)     # D103: the form's own error
+        measured = measured_dia * batch['has_dia'][None] + self._height_log_density(log_ht, batch) * batch['has_ht'][None]
         error = LABEL_ERROR_MAX * jax.nn.sigmoid(self.label_error[...])
         log_error, log_correct = jnp.log(error), jnp.log(1 - error)
         label = lambda name: evidence == EVIDENCE[name]

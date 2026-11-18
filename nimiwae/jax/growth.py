@@ -8,7 +8,8 @@ from .layers import Chain, linear
 from ..constants import (MAX_SLOTS, LATENT_DIM, CELL_STATE, SPLINE_BINS, TREE_PRIOR_STATE, DAMAGE_GROUPS, N_EVENT_FEATURES, INTERVAL_CHANNEL, YEAR_CHANNEL,
                          CANOPY_CHANNEL, HAS_CANOPY_CHANNEL, DISTURBANCE_BACKGROUND, CEILING_LOW, CEILING_HIGH, CEILING_SPREAD, TREE_RATE_SPREAD,
                          SLOWDOWN_MAX, FADE_MAX, RESPONSE_SPREAD, HEIGHT_SPREAD, RESPONSE_STEP_MAX, RESPONSE_LOG_FACTOR_MAX, RELAXATION_MAX,
-                         HEIGHT_INTERCEPT_RANGE, HEIGHT_SLOPE_MAX)
+                         HEIGHT_INTERCEPT_RANGE, HEIGHT_SLOPE_MAX, RATE_FLOOR, LEVEL_SPREAD, READING_NOISE, READING_DEPARTURE, MEASURED_DEPARTURE_MAX)
+from ..growth import TREE_RATE_FORMS
 
 softplus, sigmoid = jax.nn.softplus, jax.nn.sigmoid
 
@@ -82,6 +83,7 @@ class Disturbance(nnx.Module):
 
 
 class Growth(nnx.Module):
+    own_reading = False
     n_effects = 0
     disturbance = None
 
@@ -385,6 +387,70 @@ class TreePrior(Growth):
         return dia, jnp.exp(p['height_intercept'][None, :, None] + p['height_slope'][None, :, None] * jnp.log(jnp.maximum(dia, 1e-3)) + (p['height_spread'][None] * height_effect)[..., None])
 
 
+class TreeRate(Growth):
+    n_effects = 2
+    own_reading = True
+
+    def __init__(self, width, n_species, n_covariates, *, rngs):
+        self.conditions = Chain((width + 2, width), closing=True, rngs=rngs)
+        self.scales, self.height_slope = linear(width, 5, rngs), nnx.Embed(n_species + 1, 1, rngs=rngs)
+        self.population_rate = Chain((width + 1 + 6 + 2 + n_covariates + N_EVENT_FEATURES, width, width, 1), rngs=rngs)
+        self.share = Chain((width + 3, width, 1), rngs=rngs)
+        self.effect_posterior = linear(width, 4, rngs)
+        self.freedom = nnx.Param(jnp.float32(0.5413))
+
+    def population(self, token, batch):
+        n = batch['valid'].shape[0]
+        crown_class, ratio = jnp.clip(batch['crown_class'].astype(jnp.int32), 0, 5), batch['crown_ratio']
+        has_class, has_ratio = batch['has_crown_class'] * batch['valid'] > 0, batch['has_crown_ratio'] * batch['valid'] > 0
+        latest_class, latest_ratio, seen_ratio = jnp.zeros(n, jnp.int32), jnp.zeros(n), jnp.zeros(n)
+        class_before, ratio_before, has_ratio_before = [], [], []
+        for t in range(MAX_SLOTS):
+            class_before.append(latest_class); ratio_before.append(latest_ratio); has_ratio_before.append(seen_ratio)
+            latest_class = jnp.where(has_class[:, t], crown_class[:, t], latest_class)
+            latest_ratio, seen_ratio = jnp.where(has_ratio[:, t], ratio[:, t], latest_ratio), jnp.where(has_ratio[:, t], 1.0, seen_ratio)
+        conditions = self.conditions(jnp.concatenate([token, _canopy(batch)], -1))
+        raw = self.scales(conditions)
+        low, high = HEIGHT_INTERCEPT_RANGE
+        return dict(conditions=conditions, spread=LEVEL_SPREAD * sigmoid(raw[:, 0]), noise=READING_NOISE[0] + READING_NOISE[1] * sigmoid(raw[:, 1]),
+                    departure=READING_DEPARTURE * sigmoid(raw[:, 2]), height_intercept=low + (high - low) * sigmoid(raw[:, 3]), height_spread=HEIGHT_SPREAD * sigmoid(raw[:, 4]),
+                    height_slope=HEIGHT_SLOPE_MAX * sigmoid(self.height_slope(batch['species'])[:, 0]),
+                    crown_class_before=jnp.stack(class_before, 1), crown_ratio_before=jnp.stack(ratio_before, 1), has_crown_ratio_before=jnp.stack(has_ratio_before, 1))
+
+    def paths(self, state, head, batch, token, severity, effects):
+        K, n = state.shape[:2]
+        p = self.population(token, batch)
+        level = p['spread'][None] * effects[..., 0]
+        duration, visible, reading = years(batch), batch['has_dia'] * batch['valid'] > 0, jnp.exp(batch['log_dia'])
+        wide = lambda x: jnp.broadcast_to(x[None], (K,) + x.shape)
+        conditions, noise, departure = wide(p['conditions']), wide(p['noise']), p['departure'][None]
+        dia = softplus(head[:, :, 0, 0])
+        dias, scales = [dia], [noise]
+        before, has_before, measured_before = jnp.zeros((K, n)), jnp.zeros(n, bool), jnp.zeros((K, n))
+        for t in range(1, MAX_SLOTS):
+            start = jnp.where(visible[None, :, t - 1], reading[None, :, t - 1], dia)
+            log_start = jnp.log(jnp.maximum(start, 0.1))
+            at_start = jnp.concatenate([jax.nn.one_hot(p['crown_class_before'][:, t], 6), p['crown_ratio_before'][:, t, None], p['has_crown_ratio_before'][:, t, None],
+                                        batch['covariates'][:, t], batch['event_features'][:, t]], -1)
+            base = jnp.clip(self.population_rate(jnp.concatenate([conditions, log_start[..., None], wide(at_start)], -1))[..., 0], -9.0, 1.0)
+            share = sigmoid(self.share(jnp.concatenate([conditions, log_start[..., None], before[..., None], measured_before[..., None]], -1))[..., 0]) * has_before[None]
+            grown = duration[None, :, t] * jnp.exp(jnp.minimum(base + level + share * (before - level), 3.0))
+            dia = start + grown
+            dias.append(dia); scales.append(jnp.sqrt(noise ** 2 + (departure * grown) ** 2))
+            has_before = visible[:, t - 1] & visible[:, t] & (duration[:, t] > 0.5)
+            measured = jnp.log(jnp.maximum((reading[None, :, t] - start) / jnp.maximum(duration[None, :, t], 0.5), RATE_FLOOR))
+            before = jnp.where(has_before[None], jnp.clip(measured - base, -MEASURED_DEPARTURE_MAX, MEASURED_DEPARTURE_MAX), 0.0)
+            measured_before = jnp.where(has_before[None], measured - math.log(0.15), 0.0)
+        dia = jnp.stack(dias, 2)
+        ht = jnp.exp(p['height_intercept'][None, :, None] + p['height_slope'][None, :, None] * jnp.log(jnp.maximum(dia, 1e-3)) + (p['height_spread'][None] * effects[..., 1])[..., None])
+        return dia, ht, jnp.stack(scales, 2)
+
+    def reading_log_density(self, log_reading, dia, scale):
+        freedom, gammaln = 2 + softplus(self.freedom[...]), jax.scipy.special.gammaln
+        return (gammaln((freedom + 1) / 2) - gammaln(freedom / 2) - 0.5 * jnp.log(freedom * math.pi) - jnp.log(scale)
+                - (freedom + 1) / 2 * jnp.log1p(((jnp.exp(log_reading) - dia) / scale) ** 2 / freedom) + log_reading)
+
+
 FORMS = {
     'flex': Increments, 'cr': ChapmanRichards, 'crx': ChapmanRichardsChange,
     'cfc': lambda w, s, rngs: ClosedFormCell(w, s, False, rngs=rngs), 'cfcx': lambda w, s, rngs: ClosedFormCell(w, s, True, rngs=rngs),
@@ -394,8 +460,9 @@ FORMS = {
     **{family + suffix: (lambda w, s, rngs, family=family, disturbed=disturbed: Ceiling(w, s, family, disturbed, rngs=rngs))
        for family in ('cr', 'cs', 'cf') for suffix, disturbed in (('a', False), ('k', True))},
     'hir': lambda w, s, rngs: TreePrior(w, s, False, rngs=rngs), 'hic': lambda w, s, rngs: TreePrior(w, s, True, rngs=rngs),
+    'trm': TreeRate,
 }
 
 
-def make_growth(name, width, n_species, rngs):
-    return FORMS[name](width, n_species, rngs=rngs)
+def make_growth(name, width, n_species, n_covariates, rngs):
+    return FORMS[name](width, n_species, n_covariates, rngs=rngs) if name in TREE_RATE_FORMS else FORMS[name](width, n_species, rngs=rngs)
