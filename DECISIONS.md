@@ -2109,7 +2109,7 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 
 **Why.** D102 measured: the free forms (`cr`, `cft`) forecast as the conditions alone do, and the forms with one rate per tree (`hir`, `hic`) forecast worse than the tree's own last rate, because every reading is taken as noise around one curve from the first slot.
 
-**Measured first, outside the model** (`nimiwae103_open.py`, with a selftest; the lesson of D97 and D98). Real frame `d92`, fold 0, the D102 instances one visit ahead (87,151 forecasts; B1 0.0501, B2 0.0447, B3 0.0376). The population is a boosted regression on what B2 knows, fitted on the 1,212,343 intervals of the fit plots; the tree's part is fitted by marginal likelihood on every fourth tree of them (131,214); the forecast is the posterior median, as the model's is. F (mean |log DIA error|), against B2, against B3 with the 5th to 95th percentile:
+**Measured first, outside the model** (`nimiwae103_open.py`, with a selftest; the lesson of D97 and D98). Real frame `d92`, fold 0, the D102 instances one visit ahead (87,151 forecasts; B1 0.0501, B2 0.0447, B3 0.0376). The population is a boosted regression on what B2 knows, fitted on the 1,100,269 intervals of the fit plots; the tree's part is fitted by marginal likelihood on every fourth tree of them (131,214); the forecast is the posterior median, as the model's is. F (mean |log DIA error|), against B2, against B3 with the 5th to 95th percentile:
 
 | the tree's part | F | against B2 | against B3 |
 |---|---|---|---|
