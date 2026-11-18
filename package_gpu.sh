@@ -6,6 +6,7 @@ cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py 
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
 mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
 cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"
+[ -n "${LINES102:-}" ] && cp "$LINES102" "$W/nimiwae70/d102_lines.parquet"   # D102: the reference lines of the forecasting test, made in the open on this frame (--lines102)
 cat > "$W/nimiwae70/requirements.txt" <<R
 torch
 # training (JAX is the default backend since D91; BACKEND=torch avoids it): pip install -U "jax[cuda12]" flax optax   (tested with jax 0.12.0.1, flax 0.12.12, optax 0.2.8)
@@ -77,6 +78,9 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  and variance limits that pass a gradient, for the control rebuilt (cft) and D98's two forms (hir, hic): out/d101b_<arm>. D101_ARMS picks.
 #   POST=d101      no training: the base and the arms rescored, every checkpoint read by nimiwae98_turn.py (out/d101_turn.json: is each run
 #                  a clean reading?), then out/d101_compare.json: d101b_cft against the base, the arms against d101b_cft; `adopt` goes on.
+#   POST=d102      DECISIONS D102, no training: the forecasting test (a tree's last record hidden, forecast from its earlier ones) on the
+#                  epoch-60 models in out/ (D102_RUNS picks; runs that are not there are skipped), then out/d102_compare.json: every run
+#                  against the open reference lines this bundle carries (d102_lines.parquet). Finished runs are kept.
 #   PROBE=d94      DECISIONS D94 on fold 0, JAX: D101's adopted run, else D98's winner, else D97's, else D96's, else D95's (else what D92 adopted, else d91_pool; D94_BASE=<run folder> overrides) trained again with three
 #                  times the draws, two ways: k96 (K = 96, 60 epochs) and e180 (K = 32, 180 epochs, checkpoints 60 / 120 / 180). D94_ARMS picks.
 #   POST=d94       no training: the base run and both arms on the D93 ruler, then out/d94_compare.json (which setting D93 uses) and
@@ -215,6 +219,20 @@ import json
 q = json.load(open('out/$1/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool'), 'the base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
 print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else '') + (' --d101 1' if q.get('d101') else ''))"; }
+if [ "$POST" = d102 ]; then                                               # D102: the forecasting test on the finished runs; no training
+  [ -f d102_lines.parquet ] || { echo "this bundle carries no reference lines (d102_lines.parquet): pack it with LINES102=<file>"; exit 1; }
+  RUNS102=${D102_RUNS:-d91_pool d92_cr d92_cft d95_crp d95_cfp d97_cfa d98_hir d98_hic d101b_cft d101b_hir d101b_hic}
+  DONE102=""
+  for r in $RUNS102; do
+    [ -f "out/$r/f0_age1/model_e60.pt" ] || { echo "skipped: out/$r/f0_age1/model_e60.pt is not there"; continue; }
+    python -I nimiwae70_cv.py --data data --fold 0 --rescore102 "out/$r" --device "$D" --threads "$N" || { echo "the forecasting test FAILED on out/$r; rerun POST=d102 (finished runs are kept)"; exit 1; }
+    DONE102="$DONE102,$r"
+  done
+  [ -n "$DONE102" ] || { echo "none of the runs ($RUNS102) is in out/"; exit 1; }
+  python -I nimiwae70_cv.py --out out --compare102 --lines d102_lines.parquet --arms "${DONE102#,}" | tail -60 || { echo "the D102 comparison FAILED"; exit 1; }
+  echo "done: out/d102_compare.json (the watcher serves it)"
+  exit 0
+fi
 if [ "$PROBE" = d101 ] || [ "$POST" = d101 ]; then                       # D101: the proposal in the prior's coordinates, smooth variance limits; on the base's frame rules. The runs are out/d101b_* (am. 2: out/d101_cft is the failed first run and is not touched)
   BASE101=${D101_BASE:-d92_cft}
   [ -f "out/$BASE101/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE101/f0_age1/model_e60.pt (the D101 base; D101_BASE=<run folder> to name another)"; exit 1; }
