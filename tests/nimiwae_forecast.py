@@ -57,6 +57,11 @@ with tempfile.TemporaryDirectory() as out:
         except AssertionError as error: return why in str(error)
     check('C3: a run that lacks an instance of the lines, or a scoring seed of one, stops the comparison',
           refused(whole[whole.tree != whole.tree.iloc[0]], 'not those of the reference lines') and refused(whole.iloc[1:], 'lacks a scoring seed'))
+    broken = whole.copy(); broken.loc[broken.index[:2], 'loss'] = np.nan
+    broken.to_parquet(f'{out}/same_as_b0/f0_age1/rows102_e60.parquet')
+    result = forecast.compare(out, f'{out}/lines.parquet', ['same_as_b3', 'same_as_b0'], reference='same_as_b3')
+    check('C3: a run with a forecast that is not a number is reported as not scoreable, and the other run is read',
+          list(result['runs']['same_as_b0']) == ['not_scoreable'] and 'hide_1' in result['runs']['same_as_b3'], result['runs']['same_as_b0']['not_scoreable'])
 
 # ---- C1: on real trees, with saved models
 rows = pd.read_parquet(f'{data}/seq.parquet', filters=[('split', '==', 'train')]).merge(pd.read_parquet(f'{data}/ht_refs.parquet'), on=visit, how='left')

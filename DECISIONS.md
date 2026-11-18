@@ -2154,6 +2154,22 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **The bundle's mode on the stub** (a bundle on the stub frame carrying stub lines; stand-ins for the epoch-60 models): `POST=d102` passes its gates, rescores three runs (two hides, three seeds each), skips a run that is not there, finds the server's instances equal to the lines' (2,844 and 1,698), writes `d102_compare.json`, and the watcher serves it. Two epochs on 900 plots: mechanics only.
 - **Bundle:** `FIA/nimiwae_r8/nimiwae70_gpu_d102.tar`, md5 972de4f4c351bb43ac018a6599d1e77a, commit 4b1fdde; its 57 code files equal the commit and it carries the lines made here. To run: `POST=d102 bash run.sh cuda` in the folder that holds `out/` (no training; `D102_RUNS` picks the runs).
 
+**D102, first run on the server (2026-11-18; `POST=d102`, pasted by the user): seven runs scored, stopped at the eighth.**
+- **Stopped at `d98_hic`:** at its second scoring seed a hidden record had a forecast that is not a number (the first seed was clean on all 87,151). `d98_hic` is the run whose latent scale ran to the hundreds (D98 am. 3), not a clean reading, and superseded by `d101b_hic`. The code took any such forecast as fatal for the whole command. It now keeps the row with a missing loss, the comparison reports the run as not scoreable and reads the others (check added to `tests/nimiwae_forecast.py`). The user reruns with `D102_RUNS` without `d98_hic`; the bundle on the server is not changed.
+- **F from the log** (means over the three seeds, not yet the paired comparison), one visit ahead / two visits ahead; the lines are B1 0.0501 / 0.0856, B2 0.0447 / 0.0738, B3 0.0376 / 0.0616:
+
+| run | one visit ahead | two visits ahead |
+|---|---|---|
+| `d91_pool` (free increments) | 0.0449 | 0.0695 |
+| `d92_cr` | 0.0443 | 0.0675 |
+| `d92_cft` | 0.0446 | 0.0684 |
+| `d95_crp` | 0.0491 | 0.0744 |
+| `d95_cfp` | 0.0467 | 0.0709 |
+| `d97_cfa` | 0.0468 | 0.0698 |
+| `d98_hir` (not a clean reading) | 0.0766 | 0.1042 |
+
+- **Before the paired comparison:** `cr` and `cft` are at the line of the conditions without the tree's history (0.0443 and 0.0446 against 0.0447) and about 18 % above the line with it; two visits ahead they are about 8 % below B2 and 10 % above B3. `d98_hir` is above the tree's own rate carried forward (0.0766 against 0.0501).
+
 ## D101 — The proposal in the prior's coordinates; variance limits that pass a gradient (user, 2026-11-17, on D98 am. 3 and the question whether the remedies add assumptions: "yep go with the first two then"; recorded before any code)
 **Why.** D98 am. 3: in the two dimensions of z that carry the first diameter the prior's log variance sat at its hard limit (no gradient), the prior's mean grew to hundreds, the proposal followed it out of the flow's box of +-5, and there the flow is the identity: the proposal for the first diameter was a plain Gaussian that widened. D98's arms were read through that. The control shows a slow start of the same.
 
