@@ -2170,6 +2170,30 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 
 - **Before the paired comparison:** `cr` and `cft` are at the line of the conditions without the tree's history (0.0443 and 0.0446 against 0.0447) and about 18 % above the line with it; two visits ahead they are about 8 % below B2 and 10 % above B3. `d98_hir` is above the tree's own rate carried forward (0.0766 against 0.0501).
 
+**D102 measured (2026-11-18; `POST=d102` on the server, ten epoch-60 models, 3 scoring seeds, paired plot bootstrap; read through the watcher; `nimiwae_r8/out_d102/d102_compare.json`). No model reaches the open reference; the free forms forecast as the conditions alone do; the forms built on one rate per tree forecast worse than the tree's own rate carried forward.**
+- **One visit ahead** (87,151 forecasts, 3,897 plots; the lines: B0 0.0899, B1 0.0501, B2 0.0447, B3 0.0376). F, and F against B2 and B3 with the 5th to 95th percentile:
+
+| run | F | against B2 (conditions, no history) | against B3 (with history) | T1 | T2 |
+|---|---|---|---|---|---|
+| `d92_cr` | 0.0443 | -0.8 % (-1.4 to -0.2) | +17.8 % (+17.0 to +18.6) | met | no |
+| `d92_cft` | 0.0447 | -0.1 % (-0.7 to +0.6) | +18.7 % (+17.9 to +19.5) | no | no |
+| `d91_pool` (free increments) | 0.0449 | +0.4 % (-0.2 to +1.1) | +19.2 % | no | no |
+| `d101b_cft` | 0.0457 | +2.4 % (+1.7 to +3.0) | +21.5 % | no | no |
+| `d95_cfp` | 0.0467 | +4.6 % | +24.2 % | no | no |
+| `d97_cfa` | 0.0468 | +4.8 % | +24.4 % | no | no |
+| `d95_crp` (one regime for life) | 0.0491 | +10.0 % | +30.6 % | no | no |
+| `d101b_hic` | 0.0633 | +41.8 % (+40.5 to +43.0) | +68.3 % | no | no |
+| `d101b_hir` | 0.0654 | +46.5 % (+45.1 to +47.8) | +73.9 % | no | no |
+| `d98_hir` (not a clean reading) | 0.0766 | +71.5 % | +103.6 % | no | no |
+
+  `d98_hic` was not scored (D102, first run).
+- **The user's prediction** ("`cr` and `cft` do not meet T1"): `cft` does not; `cr` meets T1 as it was written, by 0.8 % (the 95th percentile of the difference is -0.0001). In substance both are at the line of the conditions alone: of what a tree's history is worth in the open (B2 - B3 = 0.0070) `cr` closes 6 % and `cft` nothing, and both are 18 % above B3. T1 was registered without a margin; it is not changed afterwards.
+- **The more of a tree is visible, the less the free forms use it** (one visit ahead; B1 / B2 / B3, then `cr` / `cft`): two visible records 0.0676 / 0.0534 / 0.0465, 0.0520 / 0.0523; three 0.0433 / 0.0427 / 0.0354, 0.0427 / 0.0430; four and more 0.0290 / 0.0322 / 0.0252, 0.0332 / 0.0336. With four or more visible records the tree's own last rate, carried forward with nothing else, is 13 to 14 % better than `cr` and `cft`.
+- **Two visits ahead** (50,588 forecasts; B1 0.0856, B2 0.0738, B3 0.0616): `cr` 0.0675 (-8.6 % against B2, +9.5 % against B3), `cft` 0.0684 (-7.3 %, +11.0 %), `d91_pool` 0.0695, `d101b_cft` 0.0721, `d95_crp` 0.0744, `d101b_hic` 0.0899, `d101b_hir` 0.0922. At the longer horizon the free forms are below B2 and close about half of the gap to B3.
+- **The forms with one rate per tree** are above every line but no growth: `d101b_hir` 0.0654 against the tree's own rate 0.0501 (+31 %); with two visible records 0.0777 against 0.0676, with four and more 0.0480 against 0.0290. They are clean readings (D101), so this is the form as built.
+- **A reading of why, not established.** In `hir` / `hic` a tree's diameters are one curve from the first slot (the first diameter plus the integral of one rate), and every measurement is a noisy reading of it: the learned diameter noise is 0.048 in log (`cft`: 0.025), two to three times FIA's tolerance. A forecast then starts from the curve's value at the last record, not from the record. The open form of D98 (0.0712 against 0.0798) was something else: the tree's rate applied from the adjacent measured diameter. What the lines say a tree-level model needs is both: a rate that is the tree's, and each interval free to depart from it by a little, so that the path passes through the measurements and the forecast starts at the last one.
+- **`d101b_cft` against `d92_cft` on F:** +2.4 % (+2.1 to +2.7): the switch costs the control here too.
+
 ## D101 — The proposal in the prior's coordinates; variance limits that pass a gradient (user, 2026-11-17, on D98 am. 3 and the question whether the remedies add assumptions: "yep go with the first two then"; recorded before any code)
 **Why.** D98 am. 3: in the two dimensions of z that carry the first diameter the prior's log variance sat at its hard limit (no gradient), the prior's mean grew to hundreds, the proposal followed it out of the flow's box of +-5, and there the flow is the identity: the proposal for the first diameter was a plain Gaussian that widened. D98's arms were read through that. The control shows a slow start of the same.
 
