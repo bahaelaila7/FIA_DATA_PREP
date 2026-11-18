@@ -28,12 +28,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # python -I 
 import numpy as np, pandas as pd, torch
 from nimiwae import records, scoring
 from nimiwae.cli import _held
-from nimiwae.constants import TREE_RATE_SPREAD, RESPONSE_SPREAD, HEIGHT_SPREAD
+from nimiwae.constants import TREE_RATE_SPREAD, RESPONSE_SPREAD, HEIGHT_SPREAD, LEVEL_SPREAD
 from nimiwae.model import dia_log_sd, gaussian_log_density, normal_log_density
 from nimiwae.tensors import build_tensors, subset
 
 LOG_SQRT_2PI = 0.5 * np.log(2 * np.pi)
 EFFECTS = ('rate', 'response strength', 'height offset')
+effect_names = lambda r: EFFECTS if len(r['q_sd']) == 3 else ('level', 'height offset')      # hir / hic; trm (D103)
 
 
 def weighted_correlation(a, b, w):
@@ -66,8 +67,11 @@ def parts(model, batch, K, size):
             data_part = log_weight - z_part - effect_part
             # inside the data part: the diameter measurements; and the draws the records all but rule out
             log_dia = torch.log(joint['dia'].clamp(min=1e-3))
-            dia_sd = 0.5 * torch.log(torch.exp(2 * dia_log_sd(piece['log_dia'])) + torch.exp(2 * model.log_sd_dia))
-            dia_part = (normal_log_density(piece['log_dia'][None], log_dia, dia_sd[None]) * piece['has_dia'][None]).sum(-1)
+            if 'dia_scale' in joint: dia_readings = model.growth.reading_log_density(piece['log_dia'][None], joint['dia'], joint['dia_scale'])      # D103: the form's own error
+            else:
+                dia_sd = 0.5 * torch.log(torch.exp(2 * dia_log_sd(piece['log_dia'])) + torch.exp(2 * model.log_sd_dia))
+                dia_readings = normal_log_density(piece['log_dia'][None], log_dia, dia_sd[None])
+            dia_part = (dia_readings * piece['has_dia'][None]).sum(-1)
             recorded = piece['recorded'][None] > 0
             lost = data_part < -100
             keep('lost', lost.float().mean(0))
@@ -86,8 +90,9 @@ def parts(model, batch, K, size):
 
 
 def prior_scales(model, batch):
-    """hir / hic: the caps-bounded spreads of the population -> dict of [trees] tensors"""
+    """the caps-bounded spreads of the population -> dict of [trees] tensors (hir / hic; trm: the level's and the height offset's)"""
     with torch.no_grad(): p = model.growth.population(model.prior_statics(batch), batch)
+    if 'effect_spread' not in p: return dict(rate_spread=p['spread'] / LEVEL_SPREAD, height_spread=p['height_spread'] / HEIGHT_SPREAD)
     return dict(rate_spread=p['effect_spread'] / TREE_RATE_SPREAD, response_spread=p['response_spread'] / RESPONSE_SPREAD, height_spread=p['height_spread'] / HEIGHT_SPREAD, fade=p['fade'])
 
 
@@ -179,13 +184,11 @@ def show(run, result):
         if 'q_sd' in r:
             prior = r['prior']
             if 'weighted_sd' in r:                                          # on the trees with 8 effective draws at K big
-                pairs = ', '.join(f'{label} {q:.2f} / {w:.2f}' for label, q, w in zip(EFFECTS, r['q_sd_informed'], r['weighted_sd']))
+                pairs = ', '.join(f'{label} {q:.2f} / {w:.2f}' for label, q, w in zip(effect_names(r), r['q_sd_informed'], r['weighted_sd']))
                 posterior = f'q sd / weighted sd on the {100 * r["informed_share"]:.0f} % of trees with 8 effective draws: {pairs}; the ridge: median {r["ridge_median"]:+.2f}, beyond 0.5 in {100 * r["ridge_strong"]:.0f} %'
-            else: posterior = 'q sd: ' + ', '.join(f'{label} {q:.2f}' for label, q in zip(EFFECTS, r['q_sd'])) + '; no tree with 8 effective draws'
-            print(f'{"":24s} {posterior} | '
-                  f'spreads as shares of their caps (at the cap): rate {prior["rate_spread"]["mean"]:.2f} ({100 * prior["rate_spread"]["at_cap"]:.0f} %), '
-                  f'response {prior["response_spread"]["mean"]:.2f} ({100 * prior["response_spread"]["at_cap"]:.0f} %), height {prior["height_spread"]["mean"]:.2f} ({100 * prior["height_spread"]["at_cap"]:.0f} %); '
-                  f'fade {prior["fade"]["median"]:.3f} / yr', flush=True)
+            else: posterior = 'q sd: ' + ', '.join(f'{label} {q:.2f}' for label, q in zip(effect_names(r), r['q_sd'])) + '; no tree with 8 effective draws'
+            spreads = ', '.join(f'{name[:-7]} {prior[name]["mean"]:.2f} ({100 * prior[name]["at_cap"]:.0f} %)' for name in ('rate_spread', 'response_spread', 'height_spread') if name in prior)
+            print(f'{"":24s} {posterior} | spreads as shares of their caps (at the cap): {spreads}' + (f'; fade {prior["fade"]["median"]:.3f} / yr' if 'fade' in prior else ''), flush=True)
 
 
 def clean_reading(results, series):

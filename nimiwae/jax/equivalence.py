@@ -10,7 +10,7 @@ from flax import nnx
 from . import train, weights
 from .. import calibration, records
 from ..constants import TREE_KEY, LATENT_DIM, MAX_SLOTS, ABSENCE
-from ..growth import FORMS, CEILING_FORMS, TREE_PRIOR_FORMS
+from ..growth import FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, TREE_RATE_FORMS
 from ..model import make_model, model_from_config
 from ..tensors import build_tensors
 from ..training import practice_tensors
@@ -132,8 +132,9 @@ def check_predictive(torch_model, copies, K=4, seed=0, log=print):
     return result
 
 
-def main(data):
-    """every configuration on a real batch: trees of a few TRAIN plots with linked site trees, heights and anchors attached as a run does"""
+def main(data, only=None):
+    """every configuration on a real batch: trees of a few TRAIN plots with linked site trees, heights and anchors attached as a run does.
+    only: the configurations whose label holds this text (a quick check of one form; the full run is the bundle's gate)"""
     rows = pd.read_parquet(f'{data}/seq.parquet', filters=[('split', '==', 'train')])
     site, heights = pd.read_parquet(f'{data}/site_refs.parquet'), pd.read_parquet(f'{data}/ht_refs.parquet')
     plots = site.merge(rows[VISIT + ['plot_key']].drop_duplicates(VISIT), on=VISIT).plot_key.drop_duplicates().sample(40, random_state=0)
@@ -151,6 +152,7 @@ def main(data):
 
     def run(label, vocabulary, batch, **options):
         nonlocal ok
+        if only and only not in label: return
         torch.manual_seed(0)
         print(label + ':', end=' ')
         ok &= check(perturbed(make_model(vocabulary, **{'age': True, 'q': 'flow', 'height': 't', **options})), batch)['pass']
@@ -184,6 +186,7 @@ def main(data):
         for form in CEILING_FORMS: run(f'growth {form} (one ceiling per tree)', v, b, growth=form)
         b, v = built(dict(P, hier=True))
         for form in TREE_PRIOR_FORMS: run(f'growth {form} (a prior over trees)', v, b, growth=form)
+        for form in TREE_RATE_FORMS: run(f'growth {form} (a tree\'s rate through the measurements)', v, b, growth=form)
         D101 = dict(prior_frame=True, soft_limits=True)                 # the proposal in the prior's coordinates, smooth variance limits
         for form in TREE_PRIOR_FORMS: run(f'D101, growth {form}', v, b, growth=form, **D101)
         b, v = built(P)
@@ -193,7 +196,8 @@ def main(data):
             b, v = built(dict(P, evyr=True))
             for form in ('crx', 'cfcx', 'cftx'): run(f'growth {form} + event years ({b["covariates"].shape[-1]} covariates)', v, b, growth=form)
         for label, (b, v), form, options in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd', {}), ('with the plot level', built(dict(P, plotpool=True)), 'flex', {}),
-                                             ('with D101 (cft)', built(P), 'cft', D101)):
+                                             ('with D101 (cft)', built(P), 'cft', D101), ('with growth trm', built(dict(P, hier=True)), 'trm', {})):
+            if only and only not in label: continue
             copies = practice_tensors(full, v, log=lambda *x: None)
             torch.manual_seed(0)
             print(f'predictive score {label}, {copies["valid"].shape[0]} practice copies:', end=' ')
@@ -203,4 +207,4 @@ def main(data):
 
 
 if __name__ == '__main__':
-    sys.exit(0 if main(sys.argv[1]) else 1)
+    sys.exit(0 if main(sys.argv[1], sys.argv[sys.argv.index('--only') + 1] if '--only' in sys.argv else None) else 1)

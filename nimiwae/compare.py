@@ -321,6 +321,35 @@ def compare98(out, control=None, epoch=60):
     runs.write(result, 'd98_compare.json')
 
 
+def compare103(out, base=None, epoch=60, arm='d103_trm', reference='d92_cr'):
+    """D103: the form trm. From out/d102_compare.json (the forecasting test, read with `reference` as its paired run): T1 (carries the
+    tree forward), T2 (forecasts as the open reference) and F against the reference run. From the D91 ruler against the base: E1, E2, E3
+    and G1 are bars, size is reported (D102). From out/d103_turn.json: is the run a clean reading (D101 G1)? `adopt`: the arm if T1 is
+    met, F is below the reference's, the reading is clean and no accuracy bar is missed; else the base."""
+    runs, base = Runs(out, epoch), base or 'd92_cft'
+    assert runs.has(base) and runs.has(arm), f'{base} and {arm} must be rescored (rows91_e{epoch}.parquet)'
+    x, m, harmed, against = _controlled_arm(runs, arm, base, (reference,))
+    forecast = json.load(open(f'{out}/d102_compare.json'))
+    assert forecast['reference'] == reference and arm in forecast['runs'] and reference in forecast['runs'], f'out/d102_compare.json must hold {arm} and be read against {reference} (--compare102 --ref102 {reference})'
+    entry, turn = forecast['runs'][arm], f'{out}/d103_turn.json'
+    clean = json.load(open(turn))['clean'].get(arm) if os.path.exists(turn) else None
+    rate = runs.readings(arm).get('rate')
+    assert rate is not None, f'{arm}: its rescoring lacks the form\'s readings (rescore it with this code)'
+    result = dict(epoch=epoch, bars=BARS, base=base, arm=arm, reference=reference, clean=clean, measures=m, against=against, accuracy_bars_missed=[b for b in harmed if b != 'size'],
+                  size_error=m['size']['arm'], size_cost=m['size']['ratio'], size_by_distance=runs.size_by_distance(arm, x, 'base'), instances_both=int(len(x)), lines_F=forecast['lines_F'], rate=rate)
+    if 'not_scoreable' in entry: result.update(forecast=entry, T1=None, T2=None, below_reference=None)
+    else:
+        one = entry['hide_1']
+        result.update(forecast={hide: {k: v for k, v in e.items() if not k.startswith('by_')} for hide, e in entry.items()}, by_visible=one['by_visible'],
+                      T1=one['carries_the_tree'], T2=one['as_the_open_reference'], below_reference=bool(one['against_run']['diff_p95'] < 0),
+                      reference_F=forecast['runs'][reference]['hide_1']['F'])
+    met = bool(result['T1'] and result['below_reference'] and clean and clean.get('clean') and not result['accuracy_bars_missed'])
+    result['adopt'] = arm if met else base
+    result['why'] = [text for text, missed in ((f'T1 is not met', not result['T1']), (f'F is not below {reference}', not result['below_reference']), ('the run is not a clean reading', not (clean and clean.get('clean'))),
+                                              (f'accuracy bars missed against {base}: {result["accuracy_bars_missed"]}', bool(result['accuracy_bars_missed']))) if missed]
+    runs.write(result, 'd103_compare.json')
+
+
 def compare101(out, base=None, epoch=60):
     """D101: the runs with the proposal in the prior's coordinates and smooth variance limits (d101b_*: the corrected switch of am. 2).
     G2: d101b_cft (the control rebuilt) against the base (d92_cft): no harm. G3: d101b_hir and d101b_hic against d101b_cft, with D98's bars

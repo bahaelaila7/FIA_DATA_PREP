@@ -2151,6 +2151,29 @@ What it says:
 - **Adopted as the base in place of `d92_cft`** if T1 is met, F is below `d92_cr`'s (95th percentile of the paired difference below 0), the run is a clean reading (D101 G1) and E1, E2, E3 and G1 are within the D91 bars against `d92_cft`. Size is reported, not a bar (D102).
 - **Before the GPU:** PyTorch = JAX on `trm`; the forecasts do not change when the hidden record's own values are replaced (D102 C1); the path after a visible reading is that reading plus the growth, exactly; resumed = straight. The first epochs are read on the watcher (D101).
 
+**D103 built (2026-11-18; nothing trained on the real frame yet).**
+- **The form** `trm` (`TreeRate` in `nimiwae/growth.py` and its twin in `nimiwae/jax/growth.py`), as registered. Two latents per tree (the level, the height offset), sampled as D98's effects are. The population reads the conditions, the start of the interval (its diameter; the most recent visible crown class and crown ratio before the slot), the slot's covariates and its recorded events; the share reads the conditions, the start and the measured departure before (and that interval's measured rate). Starts: spread 0.45, noise 0.14 in, departure 0.2, 3 degrees of freedom, share 0.16 (the open fit's numbers); caps: spread 1.5, noise 0.01 to 1.01 in, departure 1.
+- **A form may score its own readings** (`own_reading`): it returns the reading's scale with the paths, and the model's likelihood (PyTorch and JAX) takes `reading_log_density` in place of the Gaussian error on log DIA. For every other form nothing changes (the equivalence check covers them). `log_sd_dia` is not trained under `trm`. *Left as it is, and owed if `trm` is adopted:* the 10 / 90 % band of a reading in the completed product (`posterior.py`) still draws the old Gaussian error.
+- **Frame rule:** `hier` (the recorded events, the crown class), set by the form as for `hir`.
+- **Readings** (`tree_rate_readings`, with the rescoring): the spread, the noise, the departure and the degrees of freedom; how far the readings pin a tree's level down, by its number of measured intervals; the share over the intervals that follow a measured one.
+- **Verdict** (`--compare103`, `out/d103_compare.json`): T1, T2 and F against `d92_cr` from the forecasting test, E1, E2, E3 and G1 against the base, the clean reading (`out/d103_turn.json`), `adopt` with the reasons when it is the base. `--compare102` takes `--ref102` (the run the others are paired against).
+- **Checks, all on the small frame `stub98` (30,063 trees) or on made-up trees:**
+
+| check | result |
+|---|---|
+| PyTorch = JAX on `trm` (the model and the predictive score) | log weight 5e-7, gradient 1e-6 relative; score 2e-6, gradient 9e-6 |
+| PyTorch = JAX, every configuration (the bundle's gate) | 46 of 47 on this frame; the one miss (the predictive score with `cfd`, gradient to `log_sd_dia` 0.0155) is the same number on the code of before D103 (44 of 45), and that configuration passes on the real frame (D99) |
+| `tests/nimiwae_d103.py` R1: an interval starts at the last visible reading | after a reading the path is identical for another z (0.0), the growth is not negative, the scale is its formula (4e-7) |
+| R2, R3: the level multiplies the rate by exp(spread), by less after a measured interval; with the share at 1 it no longer moves those intervals | 1.7e-5; 9.5e-6 |
+| R4: a reading's log density integrates to 1 | 0.9995 to 1.0000 |
+| R5 and D102's C1 on a trained `trm`: a hidden reading tells nothing | 0.0 in both |
+| resumed = straight (`tests/nimiwae_resume.py`) | 187 of 187 tensors |
+| two epochs on the small frame, then every step of `POST=d103` | runs to `d103_compare.json` |
+| the bundle's `PROBE=d103` and `POST=d103`, dry | the commands are as written; an unfinished run is refused |
+
+- **What two epochs on the small frame show** (30,063 trees, not a result): loss 10.8 then 3.5 (`hir` there: 175 then 10.9); F one visit ahead 0.0476 on that frame's 2,844 forecasts (B2 0.0481, B3 0.0399), where `d92_cft` and `d98_hir` trained as long are at 0.0819 and 0.0715. With three visible records 0.0424 (B2 0.0461, B3 0.0375), with four and more 0.0279 (B2 0.0345, B3 0.0259), with two 0.0640 (B2 0.0580). On the D91 ruler against `d92_cft` trained as long: size -19 %, E1 -0.015, E2 -0.067, E3 -0.119, G1 -0.11 yr.
+- **Bundle modes:** `PROBE=d103` (the form's checks, then `out/d103_trm`, 60 epochs on the rules of `d92_cft`), `POST=d103` (the D91 ruler on the base and the run, the checkpoints read, the forecasting test on every finished run, the verdict).
+
 ## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
 **Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
 

@@ -63,6 +63,9 @@ CEILING_LOW, CEILING_HIGH, CEILING_SPREAD = 0.75, 2.0, 0.3   # the ceiling's mea
 # D98 caps: tree-effect spread over the population rate; slowdown and fade per year; spread of the response strength and of the height offset
 TREE_RATE_SPREAD, SLOWDOWN_MAX, FADE_MAX, RESPONSE_SPREAD, HEIGHT_SPREAD = 0.7, 0.1, 0.3, 0.3, 0.35
 RESPONSE_STEP_MAX, RESPONSE_LOG_FACTOR_MAX, RELAXATION_MAX = 0.3, math.log(3.0), 2.0   # in / yr; factor within 1/3..3; per year
+# D103 caps: the spread of a tree's level (log rate); the reading's noise (in: floor, range) and its departure (a share of the inches grown);
+# the measured departure of an interval (log of measured over population rate) is read within +- this
+LEVEL_SPREAD, READING_NOISE, READING_DEPARTURE, MEASURED_DEPARTURE_MAX = 1.5, (0.01, 1.0), 1.0, 3.0
 HEIGHT_INTERCEPT_RANGE, HEIGHT_SLOPE_MAX = (0.5, 4.5), 1.5   # log HT = intercept + slope log DIA
 
 # ---- age (D70 - D85)

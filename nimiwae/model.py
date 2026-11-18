@@ -132,6 +132,7 @@ class Decoded(NamedTuple):
     damage: torch.Tensor              # logits [.., damage groups]
     broken_top: torch.Tensor          # logit
     cull_class: torch.Tensor          # logits [.., 3]
+    dia_scale: torch.Tensor = None    # D103: [K, trees, slots] the scale (in) of a diameter reading around the path, of a form that scores readings itself
 
 
 class TreeModel(nn.Module):
@@ -158,7 +159,7 @@ class TreeModel(nn.Module):
         with torch.no_grad():
             self.decoder_head.bias.zero_()
             self.decoder_head.bias[:3] = torch.tensor([-0.5, 1.5, 3.0])                                # small first increments; survival likely
-        self.growth = make_growth(growth, width, sizes[-1])
+        self.growth = make_growth(growth, width, sizes[-1], n_covariates)
         if rules.subplot_level: self.encoder_subplot, self.decoder_subplot = (SubplotLevel(n_covariates, width, rules.plot_level) for _ in range(2))
         # observation scales (log) and the error rate of soft labels (logit)
         self.log_sd_dia, self.log_sd_ht, self.log_sd_crown_ratio, self.label_error = (nn.Parameter(torch.tensor(x)) for x in (-4.0, -2.0, -2.0, -2.0))
@@ -282,14 +283,15 @@ class TreeModel(nn.Module):
         pad = padding(batch)[None].expand(K, -1, -1).reshape(K * n, MAX_SLOTS)
         state = self.decoder(h.reshape(K * n, MAX_SLOTS, self.width), src_key_padding_mask=pad).reshape(K, n, MAX_SLOTS, self.width)
         head = self.decoder_head(state)
-        dia, ht = self.growth.paths(state, head, batch, token, severity, effects)
+        paths = self.growth.paths(state, head, batch, token, severity, effects)
+        dia, ht, dia_scale = paths if self.growth.own_reading else (*paths, None)
         n_damage = len(DAMAGE_GROUPS)
         end, damage, broken_top = head[..., 2:5], head[..., 11:11 + n_damage], head[..., 11 + n_damage]
         if self.disturbance is not None:      # a disturbed tree is more likely to die or be cut in the interval, and to show damage or a broken top
             effect = F.softplus(self.disturbance.effects)
             end = end + torch.stack([torch.zeros_like(severity), effect[0] * severity, effect[1] * severity], -1)
             damage, broken_top = damage + effect[2:2 + n_damage] * severity[..., None], broken_top + effect[2 + n_damage] * severity
-        return Decoded(dia, ht, torch.log_softmax(end, -1), torch.sigmoid(head[..., 5]), head[..., 6:11], damage, broken_top, head[..., 12 + n_damage:15 + n_damage])
+        return Decoded(dia, ht, torch.log_softmax(end, -1), torch.sigmoid(head[..., 5]), head[..., 6:11], damage, broken_top, head[..., 12 + n_damage:15 + n_damage], dia_scale)
 
     # ---- age (D70): one birth date per tree
 
@@ -368,8 +370,11 @@ class TreeModel(nn.Module):
             log_absent = torch.log(-torch.expm1(log_exists.clamp(max=-1e-6)))
 
         # a slot at which the tree is alive: its measurements, its existence label, the tally rule
-        dia_sd = 0.5 * torch.log(torch.exp(2 * dia_log_sd(batch['log_dia'])) + torch.exp(2 * self.log_sd_dia))
-        measured = normal_log_density(batch['log_dia'][None], log_dia, dia_sd[None]) * batch['has_dia'][None] + self._height_log_density(log_ht, batch) * batch['has_ht'][None]
+        if d.dia_scale is None:               # FIA's tolerance and the learned discrepancy, on log DIA
+            dia_sd = 0.5 * torch.log(torch.exp(2 * dia_log_sd(batch['log_dia'])) + torch.exp(2 * self.log_sd_dia))
+            measured_dia = normal_log_density(batch['log_dia'][None], log_dia, dia_sd[None])
+        else: measured_dia = self.growth.reading_log_density(batch['log_dia'][None], d.dia, d.dia_scale)   # D103: the form's own error
+        measured = measured_dia * batch['has_dia'][None] + self._height_log_density(log_ht, batch) * batch['has_ht'][None]
         error = LABEL_ERROR_MAX * torch.sigmoid(self.label_error)
         log_error, log_correct = torch.log(error), torch.log(1 - error)
         label = lambda name: evidence == EVIDENCE[name]
@@ -439,6 +444,7 @@ class TreeModel(nn.Module):
         out = dict(log_weight=model_side - log_q_z + log_p_anchors + log_p_disturbance - log_q_disturbance + log_p_effects - log_q_effects,
                    log_end_posterior=log_joint_end - log_p_x[..., None, None], dia=d.dia, ht=d.ht, exists=torch.exp(log_exists), log_sd_dia=self.log_sd_dia, z=z, born=born)
         if self.disturbance is not None: out.update(severity=severity, disturbance=disturbance)
+        if d.dia_scale is not None: out.update(dia_scale=d.dia_scale)
         if self.n_effects: out.update(effects=effects)
         if dreg:                              # the same weights with every proposal's parameters (and the states they read) held fixed; the draws keep their paths
             log_q_disturbance_fixed = scored(*self.disturbance_posterior(z, batch, detach=True)) if self.disturbance is not None else 0.0

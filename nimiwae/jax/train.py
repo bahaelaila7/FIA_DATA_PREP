@@ -14,7 +14,7 @@ from . import weights
 from .model import is_proposal
 from .. import calibration, records
 from ..constants import PRACTICE_AREA_RATIO, PRACTICE_BATCH
-from ..growth import DISTURBED_FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, EVENT_FLAG_FORMS
+from ..growth import DISTURBED_FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, TREE_RATE_FORMS, EVENT_FLAG_FORMS
 from ..model import make_model
 from ..rules import frame_rules
 from ..tensors import build_tensors, subset
@@ -181,7 +181,7 @@ def train(rows, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3
         log(f'D93 predictive term: weight {practice_weight:.4f} (= {PRACTICE_AREA_RATIO:.2f} x {copies["valid"].shape[0]:,} practice lineages / {n:,} trees), {PRACTICE_BATCH} practice lineages per step')
         assert growth not in EVENT_FLAG_FORMS or 'event_flag' in copies, 'the practice copies carry no event flag'
     rules = frame_rules(vocabulary)
-    assert growth not in TREE_PRIOR_FORMS + DISTURBED_FORMS or rules.event_features, f'the growth form {growth} needs the recorded event features (the frame rule hier or trig)'
+    assert growth not in TREE_PRIOR_FORMS + TREE_RATE_FORMS + DISTURBED_FORMS or rules.event_features, f'the growth form {growth} needs the recorded event features (the frame rule hier or trig)'
     assert growth not in CEILING_FORMS or rules.reference_sizes, 'the forms with a ceiling need the species\' reference sizes (the frame rule ceil)'
     assert growth not in EVENT_FLAG_FORMS or rules.event_flag, 'the growth forms cre / cfe need the event flag (the frame rule evt)'
     # the model starts in PyTorch (its initial values) and is copied into Flax
