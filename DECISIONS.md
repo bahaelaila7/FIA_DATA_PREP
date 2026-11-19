@@ -2252,6 +2252,30 @@ What it says:
 - **Read first, without training:** `out/d103_tra` copied to `out/d103_tra0` with the gain at 0 in every checkpoint, and scored as a run (`D103_FREE_OFF=1 POST=d103`). Its forecasts must be `tra`'s to the last digit (the part after the first reading does not read the gain). If its size error and E1 come back toward `cft`'s, the reading above stands and `trb` is trained; if they do not, the backward path itself is at fault and `trb` is not trained before that is understood. `d103_tra0` is a reading, not a candidate: it was not trained as it is scored.
 - **Bars: D103's, unchanged.** E2 is over its bar by 0.00005 in `tra`; nothing is done about it and it is read again on `trb`.
 
+**D103 am. 2, measured in the open before any training (2026-11-19; `nimiwae103_back.py`, with a selftest; `nimiwae_r8/out_d103/back.json`): working back from the first reading by inverting the growth cannot reach `cft`. `trb` is not trained.**
+- **The size benchmark's own instances** (5,827 hidden records of 3,662 lineages on the held plots; 2,769 lineages have a visible interval), mean |log DIA error|, in all and by years back (under 6 / 6 to 11 / 11 to 16 / 16 and more):
+
+| | in all | by years back |
+|---|---|---|
+| no growth (the first reading itself) | 0.357 | 0.233 / 0.335 / 0.542 / 0.605 |
+| the forward step inverted, the population's rate | 0.218 (mean signed +0.184) | 0.169 / 0.212 / 0.292 / 0.287 |
+| the same with the tree's level | 0.212 (+0.176) | 0.162 / 0.207 / 0.285 / 0.286 |
+| K2: a regression on the first reading, the years, the conditions, the visit | 0.183 | 0.144 / 0.176 / 0.241 / 0.262 |
+| K3: K2 and the other trees of the subplot at the hidden visit (how many, their mean diameter) | 0.149 | 0.107 / 0.144 / 0.207 / 0.240 |
+| `d92_cft` (the model) | 0.124 | 0.087 / 0.117 / 0.178 / 0.232 |
+| `d103_trm` at epoch 36, `d101b_hir` | 0.202, 0.211 | |
+| `d103_tra` | 0.398 | 0.324 / 0.387 / 0.513 / 0.569 |
+
+- **What it says.**
+  1. **The forward step inverted is the wrong estimate**, by 18 % too large, with or without the tree's level. A tree that has just reached the limit is one that grew faster than its like, and there are many more small trees than large ones to come from; the inverse of the expected growth knows neither. A plain regression of the hidden size (K2) is already 13 % better.
+  2. **The other trees of the subplot at the hidden visit carry 18 %** (K2 to K3, with two numbers of them). `cft` reads them slot by slot through the decoder's state, and is 17 % better still. `hir` and `trm`, whose paths before the first reading read no slot, sit at 0.20 to 0.21: where a back-cast without the neighbours lands.
+  3. The tree's level adds 3 % to a back-cast (0.218 to 0.212; 4 % on the lineages that have a visible interval): what a tree does later says little about its size before.
+- **Consequence, by am. 2's own rule:** `trb` (the level alone on the inverted step) would land near 0.21, not near `cft`'s 0.124, and is not trained. The form is built and checked (below) and stays in the code.
+- **A correction to am. 2:** "its forecasts must be `tra`'s to the last digit" was wrong. The weight of a draw includes the evidence before the first reading, so switching the departure off moves the level's posterior and with it the forecast a little (small frame, two epochs: F 0.0472 against 0.0470).
+- **Built with am. 2 (all checks pass):** the form `trb`; `nimiwae103_variant.py` and `D103_FREE_OFF=1 POST=d103` (the trained `tra` copied to `out/d103_tra0` with the departure off and scored; a copy has no age rows of its own, so G1 is not read for it); PyTorch = JAX on `trm`, `tra`, `trb`; `tests/nimiwae_d103.py` 6 of 6 on `trb`; C1; resumed = straight; the bundle's modes. Small frame, two epochs: with the departure off E1 goes from 0.235 to 0.082 and the size error falls by 27 %, so the departure is what broke `tra`'s E1; what remains is item 1 and 2.
+- **Where D103 stands.** After the first reading the form is right: `tra` carries a tree forward (T1 by 11 %, T2 missed by 0.5 to 1.3 points, the open reference reached two visits ahead) and trains cleanly. Before the first reading no form of D103 is right, and the open lines say what a right one needs: every hidden slot read with its neighbours, and an estimate that is taught by hidden sizes (a regression, or `cft`'s free early path), not derived from the growth.
+- **Open, for the user:** (a) two models, each for what it measures best: `d92_cft` completes the past, `d103_tra` projects forward; nothing more to train. (b) one model: `tra` after the first reading, and before it a path that reads each hidden slot's state and is taught on practice copies (D93's predictive term); first an open line with the neighbours' full records, then a build and a run. My recommendation: (a) as the working state now, (b) only if one model is required.
+
 ## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
 **Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
 

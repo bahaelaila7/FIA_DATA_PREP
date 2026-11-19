@@ -386,7 +386,7 @@ def tree_rate_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256
     by_intervals = {label: dict(n=int(mask.sum()), posterior_sd_mean=float(effect_sd[mask, 0].mean()), sd_of_posterior_means=float(effect[mask, 0].std()))
                     for label, mask in (('0', intervals == 0), ('1', intervals == 1), ('2', intervals == 2), ('3+', intervals >= 3)) if mask.sum() > 1}
     return dict(n_trees=int(len(scales)), scales=dict(spread=quantiles(scales[:, 0]), noise_inches=quantiles(scales[:, 1]), departure=quantiles(scales[:, 2]),
-                                                     degrees_of_freedom=float(2 + F.softplus(growth.freedom)), **(dict(free_gain=float(growth.free)) if growth.anchored else {})),
+                                                     degrees_of_freedom=float(2 + F.softplus(growth.freedom)), **(dict(free_gain=float(growth.free)) if growth.free_departure else {})),
                 tree_effects=_effect_summary(effect, effect_sd, ('level', 'height')), level_by_intervals=by_intervals, share=dict(n=int(len(share)), **(quantiles(share) or {})))
 
 

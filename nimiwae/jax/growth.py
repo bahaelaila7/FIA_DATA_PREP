@@ -392,15 +392,16 @@ class TreeRate(Growth):
     n_effects = 2
     own_reading = True
 
-    def __init__(self, width, n_species, n_covariates, anchored=False, *, rngs):
+    def __init__(self, width, n_species, n_covariates, anchored=False, free_departure=True, *, rngs):
         self.anchored = self.reads_subplot = anchored
+        self.free_departure = anchored and free_departure
         self.conditions = Chain((width + 2, width), closing=True, rngs=rngs)
         self.scales, self.height_slope = linear(width, 5, rngs), nnx.Embed(n_species + 1, 1, rngs=rngs)
         self.population_rate = Chain((width + 1 + 6 + 2 + n_covariates + N_EVENT_FEATURES + (width if anchored else 0), width, width, 1), rngs=rngs)
         self.share = Chain((width + 3, width, 1), rngs=rngs)
         self.effect_posterior = linear(width, 4, rngs)
         self.freedom = nnx.Param(jnp.float32(0.5413))
-        if anchored: self.free = nnx.Param(jnp.float32(0.0))
+        if self.free_departure: self.free = nnx.Param(jnp.float32(0.0))
 
     def population(self, token, batch):
         n = batch['valid'].shape[0]
@@ -453,7 +454,7 @@ class TreeRate(Growth):
             back = jnp.zeros_like(dias[0])
             for t in range(MAX_SLOTS - 1, 0, -1):
                 back = jnp.where((first == t)[None], reading[None, :, t], back)
-                own, known, earlier = level + READING_DEPARTURE * jnp.tanh(self.free[...] * head[:, :, t, 1]), at_slot(t), back
+                own, known, earlier = level + (READING_DEPARTURE * jnp.tanh(self.free[...] * head[:, :, t, 1]) if self.free_departure else 0.0), at_slot(t), back
                 for _ in range(BACK_STEPS):
                     grown = duration[None, :, t] * jnp.exp(jnp.minimum(self.population_log_rate(conditions, jnp.log(jnp.maximum(earlier, 0.1)), known) + own, 3.0))
                     earlier = jnp.maximum(back - grown, MIN_DIAMETER)
@@ -484,6 +485,7 @@ FORMS = {
        for family in ('cr', 'cs', 'cf') for suffix, disturbed in (('a', False), ('k', True))},
     'hir': lambda w, s, rngs: TreePrior(w, s, False, rngs=rngs), 'hic': lambda w, s, rngs: TreePrior(w, s, True, rngs=rngs),
     'trm': lambda w, s, c, rngs: TreeRate(w, s, c, False, rngs=rngs), 'tra': lambda w, s, c, rngs: TreeRate(w, s, c, True, rngs=rngs),
+    'trb': lambda w, s, c, rngs: TreeRate(w, s, c, True, False, rngs=rngs),
 }
 
 
