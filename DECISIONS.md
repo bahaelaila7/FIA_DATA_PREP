@@ -2220,6 +2220,38 @@ What it says:
 - **Disk (user, 2026-11-18: "please be mindful of the diskspace"; 25 GB free of 1.6 T).** A bundle carried the frame every time (247 MB; thirteen of them are 3.0 GB of this folder's 8.2 GB). `package_gpu.sh` now takes `CODE_ONLY=1`: the data stay out, the bundle is unpacked over the folder of a full bundle, and `run.sh` stops unless `data/seq.parquet` is the frame the bundle was packed for (`data.md5`; checked: no data, the right frame, another frame). The same code as the bundle above without the data: `nimiwae_r8/nimiwae70_gpu_d103b_code.tar` (6.8 MB, md5 cab969cd...); its frame is the one in the D102 bundle that ran on the server (seq.parquet md5 15692ecf...). No older bundle is deleted without the user's word.
 - **To read first, before `tra` is trained** (no training, the checkpoints of the first run are on the server): `D103_ARM=trm POST=d103` (the fall's cause: the noise readings and the checkpoint readings of `d103_trm`) and `POST=d102` at epoch 24 for `d92_cr`, `d92_cft` and `d103_trm` (F of the forward part before the fall; it is the part `tra` shares).
 
+**D103 measured (2026-11-19; `d103_trm` and `d103_tra`, 60 epochs each, read through the watcher; `nimiwae_r8/out_d103/`). `tra` is the first model that carries a tree forward; its path before the first reading is wrong; neither run is adopted.**
+- **The forecasting test, one visit ahead** (87,151 forecasts; B2 0.0447, B3 0.0376; paired plot bootstrap, 5th to 95th percentile):
+
+| run | F | against B2 | against B3 | T1 | T2 | against `d92_cr` |
+|---|---|---|---|---|---|---|
+| `d92_cr` | 0.0443 | -0.8 % | +17.8 % | met | no | |
+| `d92_cft` | 0.0447 | -0.1 % | +18.7 % | no | no | +0.8 % |
+| `d103_trm`, epoch 24 | 0.0418 | -6.5 % (-7.2 to -5.8) | +11.0 % | met | no | -9.1 % (against `cr` at epoch 24, 0.0460) |
+| `d103_trm` | 0.0420 | -6.1 % (-6.9 to -5.3) | +11.5 % (+10.7 to +12.3) | met | no | -5.3 % |
+| **`d103_tra`** | **0.0397** | **-11.2 %** (-11.8 to -10.4) | **+5.5 %** (+4.8 to +6.3) | met | no, by 0.5 to 1.3 points | -10.4 % (-10.9 to -10.0) |
+
+  By visible records (2 / 3 / 4 and more): `tra` 0.0484 / 0.0378 / 0.0270; B2 0.0534 / 0.0427 / 0.0322; B3 0.0465 / 0.0354 / 0.0252. By the last diameter (below 5 / 5 to 9 / 9 in and more): `tra` 0.0770 / 0.0379 / 0.0278; B3 0.0721 / 0.0360 / 0.0267.
+- **Two visits ahead** (50,588; B2 0.0738, B3 0.0616): `tra` 0.0622, -15.8 % against B2 and +0.9 % (+0.1 to +1.7) against B3; `trm` 0.0703; `cr` 0.0675.
+- **Against the expectation written before the run:** T1 met by 11 % (expected 8 to 10); T2 not met at +5.5 % where the scalar form in the open stood at +7.3 to +8.9 %: the conditions added about 2 points, a little less than T2 needs.
+- **`tra` is a clean reading:** the bound at 32 draws rises to +2.18 at epoch 60 (`cft` +2.39), the gap to many draws is 0.06 at epochs 24 and 60, no flowed draw outside the box (0.1 %), 11 to 14 effective draws of 32.
+- **The D91 ruler against `d92_cft`:**
+
+| | E1 | E2 | E3 | G1 | size |
+|---|---|---|---|---|---|
+| `d103_trm` | +0.0214 | +0.0068 | +0.0010 | -0.001 yr | +98 % (0.252) |
+| `d103_tra` | **+0.266** (0.311) | +0.0018 (95th percentile +0.00205: over the bar by 0.00005) | +0.0001 | -0.001 yr | **+220 %** (0.398 against 0.124) |
+
+  `tra`'s size error one visit back from the first reading is 0.324 where `cft`'s is 0.087.
+- **Why `tra`'s path before the first reading is wrong (read from its readings): the free departure.** Its gain went from 0 to 1.14. It applies only to intervals no reading ever checks and it costs nothing (the decoder's head sets it; it is not a draw with a prior), so it is not a departure around the tree's rate but a free knob, and the evidence at the slots before a first record (a FALSE label one visit before a first sapling record; an unrecorded slot is a little likelier for a tree that is not there yet) turned it up: trees shrink too fast backward. That is my error in am. 1 revised: "it has to be drawn" is right, and what I built is not drawn. The two epochs on the small frame had shown it (E1 0.235) and I could not tell it from an untrained model.
+- **The first run's fall, read from its checkpoints: two of my three readings were wrong.** The flowed draws outside the box are 20 % at epoch 12, 31 % at 24, 36 % at 36, 66 % at 48, 78 % at 60, and the gap between 32 and many draws goes from 0.12 to 1.29: D98's latent scale. The noise did not close (median 0.27 in, tenth percentile 0.18; `tra`: 0.12 and 0.08), and there is no ridge between the level and the first diameter (median correlation -0.07; `hir` -0.54). `tra` has none of it without D101's switch; which of its changes did that is not separated.
+- **Verdicts by the rule:** `trm`: not adopted (not a clean reading; E1 and E2). `tra`: not adopted (E1 and E2). The base stays `d92_cft`.
+
+**D103 am. 2 (2026-11-19, registered before its code): the free departure before the first reading is removed (form `trb`); first, the trained `tra` is scored with it switched off.**
+- **`trb`** is `tra` without the free departure: before the first reading the path is the forward step inverted with the tree's level, nothing else. What answers for a FALSE label one visit before a first record is then the tree's level (a draw with a prior), the population's rate at small sizes (taught by sapling readings through the forward step) and the age (not yet at breast height), as for every form.
+- **Read first, without training:** `out/d103_tra` copied to `out/d103_tra0` with the gain at 0 in every checkpoint, and scored as a run (`D103_FREE_OFF=1 POST=d103`). Its forecasts must be `tra`'s to the last digit (the part after the first reading does not read the gain). If its size error and E1 come back toward `cft`'s, the reading above stands and `trb` is trained; if they do not, the backward path itself is at fault and `trb` is not trained before that is understood. `d103_tra0` is a reading, not a candidate: it was not trained as it is scored.
+- **Bars: D103's, unchanged.** E2 is over its bar by 0.00005 in `tra`; nothing is done about it and it is read again on `trb`.
+
 ## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
 **Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
 
