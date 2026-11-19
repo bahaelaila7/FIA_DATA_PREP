@@ -17,7 +17,9 @@ tree effects (forms with them). A path never decreases. make_growth(name, ...) b
     hir / hic               a prior over trees (D98): a population rate (hir) or cell (hic), capped tree effects, responses to events
     trm / tra / trb         a tree's rate through the measurements (D103): every interval starts at the last visible reading;
                             tra (am. 1): before the first reading the path runs backward from it, and the population reads the subplot
-                            level; trb (am. 2): tra without the free departure before the first reading
+                            level; trb (am. 2): tra without the free departure before the first reading; trh (am. 3): the tree's
+                            measured history and height as plain inputs of the rate (no share), and before the first reading a step
+                            corrected by a network that reads the hidden slot (taught by D93's predictive term: needs --pred 1)
 
 A form with own_reading = True returns a third path, the scale (in) of a diameter reading around the path, and scores readings itself
 (reading_log_density) in place of the model's Gaussian error on log DIA."""
@@ -27,7 +29,7 @@ import nimiwae_flow as flow
 from .constants import (MAX_SLOTS, LATENT_DIM, CELL_STATE, SPLINE_BINS, TREE_PRIOR_STATE, DAMAGE_GROUPS, N_EVENT_FEATURES, INTERVAL_CHANNEL, YEAR_CHANNEL,
                         CANOPY_CHANNEL, HAS_CANOPY_CHANNEL, DISTURBANCE_BACKGROUND, CEILING_LOW, CEILING_HIGH, CEILING_SPREAD, TREE_RATE_SPREAD,
                         SLOWDOWN_MAX, FADE_MAX, RESPONSE_SPREAD, HEIGHT_SPREAD, RESPONSE_STEP_MAX, RESPONSE_LOG_FACTOR_MAX, RELAXATION_MAX,
-                        HEIGHT_INTERCEPT_RANGE, HEIGHT_SLOPE_MAX, RATE_FLOOR, LEVEL_SPREAD, READING_NOISE, READING_DEPARTURE, MEASURED_DEPARTURE_MAX, MIN_DIAMETER, BACK_STEPS, READING_TOLERANCE)
+                        HEIGHT_INTERCEPT_RANGE, HEIGHT_SLOPE_MAX, RATE_FLOOR, LEVEL_SPREAD, READING_NOISE, READING_DEPARTURE, MEASURED_DEPARTURE_MAX, MIN_DIAMETER, BACK_STEPS, READING_TOLERANCE, N_HISTORY)
 
 
 # ---- pieces the forms share
@@ -524,22 +526,31 @@ class TreeRate(Growth):
     answers to the decoder's first size, with FIA's tolerance in its scale (z is free to set that size, so nothing else keeps the
     scale from closing on it), and the population also reads the subplot level. A tree without a visible diameter keeps the path
     forward from the first size. free_departure False (trb, am. 2): without that departure; measured in tra, where no reading checks
-    it and it costs nothing, it made trees shrink too fast before their first record."""
+    it and it costs nothing, it made trees shrink too fast before their first record.
+    history (trh, am. 3): the rate network also reads the tree's measured history (of the two most recent measured intervals before the
+    slot: the log inches a year, the yearly change of the log diameter, a flag; the length of the most recent; how many came before) and
+    the height most recently visible before the slot; there is no share. Before the first reading the inverted step is corrected:
+    diameter before = diameter after x sigmoid(logit(the inverted step's share) + correction), the correction a network of the
+    conditions, what is known at the interval's end, the subplot level at the earlier slot, the diameter after, the level and the
+    decoder's state at the earlier slot; its last layer starts at 0 (trb). It is taught by the predictive term on practice copies."""
     n_effects = 2
     own_reading = True
 
-    def __init__(self, width, n_species, n_covariates, anchored=False, free_departure=True):
+    def __init__(self, width, n_species, n_covariates, anchored=False, free_departure=True, history=False):
         super().__init__()
+        assert anchored or not history, 'the history form is an anchored one'
         self.anchored = self.reads_subplot = anchored
-        self.free_departure = anchored and free_departure
+        self.free_departure, self.history = anchored and free_departure, history
+        known = 6 + 2 + n_covariates + N_EVENT_FEATURES + (width if anchored else 0) + (N_HISTORY if history else 0)       # what is known at a slot
         low, high = HEIGHT_INTERCEPT_RANGE
         self.conditions = nn.Sequential(nn.Linear(width + 2, width), nn.GELU())
         # raw: the level's spread (0.45), the reading's noise (0.14 in) and departure (0.2), the height's intercept and spread (as D98)
         self.scales = _linear(width, 5, weight_scale=0.1, bias=[_logit(0.45 / LEVEL_SPREAD), _logit((0.14 - READING_NOISE[0]) / READING_NOISE[1]), _logit(0.2 / READING_DEPARTURE), 0.22, 0.0])
         self.height_slope = _embedding(n_species + 1, 1, -0.405)
-        self.population_rate = nn.Sequential(nn.Linear(width + 1 + 6 + 2 + n_covariates + N_EVENT_FEATURES + (width if anchored else 0), width), nn.GELU(), nn.Linear(width, width), nn.GELU(),
+        self.population_rate = nn.Sequential(nn.Linear(width + 1 + known, width), nn.GELU(), nn.Linear(width, width), nn.GELU(),
                                              _linear(width, 1, weight_scale=0.1, bias=math.log(0.15)))        # log in / yr
-        self.share = nn.Sequential(nn.Linear(width + 3, width), nn.GELU(), _linear(width, 1, weight_scale=0.0, bias=_logit(0.16)))
+        if history: self.back_step = nn.Sequential(nn.Linear(width + known + width + 2 + width, width), nn.GELU(), _linear(width, 1, weight_scale=0.0, bias=0.0))
+        else: self.share = nn.Sequential(nn.Linear(width + 3, width), nn.GELU(), _linear(width, 1, weight_scale=0.0, bias=_logit(0.16)))
         self.effect_posterior = _linear(width, 4, weight_scale=0.0, bias=0.0)               # q(effects | the encoder's tree state): mean, log variance
         self.freedom = nn.Parameter(torch.tensor(0.5413))                                   # softplus: the reading's degrees of freedom above 2 (starts at 3)
         if self.free_departure: self.free = nn.Parameter(torch.tensor(0.0))                 # the gain on z's departure of an interval before the first reading
@@ -559,10 +570,33 @@ class TreeRate(Growth):
         conditions = self.conditions(torch.cat([token, _canopy(batch)], -1))
         raw = self.scales(conditions)
         low, high = HEIGHT_INTERCEPT_RANGE
-        return dict(conditions=conditions, spread=LEVEL_SPREAD * torch.sigmoid(raw[:, 0]), noise=READING_NOISE[0] + READING_NOISE[1] * torch.sigmoid(raw[:, 1]),
+        out = dict(conditions=conditions, spread=LEVEL_SPREAD * torch.sigmoid(raw[:, 0]), noise=READING_NOISE[0] + READING_NOISE[1] * torch.sigmoid(raw[:, 1]),
                     departure=READING_DEPARTURE * torch.sigmoid(raw[:, 2]), height_intercept=low + (high - low) * torch.sigmoid(raw[:, 3]), height_spread=HEIGHT_SPREAD * torch.sigmoid(raw[:, 4]),
                     height_slope=HEIGHT_SLOPE_MAX * torch.sigmoid(self.height_slope(batch['species'])[:, 0]),
                     crown_class_before=torch.stack(class_before, 1), crown_ratio_before=torch.stack(ratio_before, 1), has_crown_ratio_before=torch.stack(has_ratio_before, 1))
+        if self.history: out['history'] = self.measured_history(batch)
+        return out
+
+    @staticmethod
+    def measured_history(batch):
+        """[trees, slots, N_HISTORY]: what the tree's visible records before a slot say of its growth and height. Of the two most recent
+        measured intervals (two neighbouring slots with a visible diameter each, more than half a year apart): the log inches a year over
+        0.15 (floored), ten times the yearly change of the log diameter, a flag; the length of the most recent in decades; a third of the
+        number of measured intervals so far; the log height most recently visible, a flag. Nothing of the slot itself."""
+        n = batch['valid'].shape[0]
+        visible, tall, duration, log_dia = batch['has_dia'] * batch['valid'] > 0, batch['has_ht'] * batch['valid'] > 0, years(batch), batch['log_dia']
+        zeros = lambda *shape: torch.zeros(n, *shape, device=log_dia.device)
+        recent, older, length, count, height, has_height, out = zeros(3), zeros(3), zeros(), zeros(), zeros(), zeros(), []
+        for t in range(MAX_SLOTS):
+            out.append(torch.cat([recent, older, torch.stack([length, count / 3, height, has_height], 1)], 1))
+            height, has_height = torch.where(tall[:, t], batch['log_ht'][:, t], height), torch.where(tall[:, t], torch.ones_like(has_height), has_height)
+            if t == 0: continue
+            measured, span = visible[:, t - 1] & visible[:, t] & (duration[:, t] > 0.5), duration[:, t].clamp(min=0.5)
+            inches = (torch.exp(log_dia[:, t]) - torch.exp(log_dia[:, t - 1])) / span
+            now = torch.stack([torch.log(inches.clamp(min=RATE_FLOOR)) - math.log(0.15), 10 * (log_dia[:, t] - log_dia[:, t - 1]) / span, torch.ones_like(span)], 1)
+            older, recent = torch.where(measured[:, None], recent, older), torch.where(measured[:, None], now, recent)
+            length, count = torch.where(measured, span / 10, length), count + measured.float()
+        return torch.stack(out, 1)
 
     def population_log_rate(self, conditions, log_start, at_slot):
         """[K, trees] the population's log rate of the interval that ends at a slot, from the diameter it starts at and what is known at the slot"""
@@ -580,12 +614,18 @@ class TreeRate(Growth):
         dias, scales = [dia], [noise]
         before, has_before, measured_before = torch.zeros(K, n, device=dia.device), torch.zeros(n, dtype=torch.bool, device=dia.device), torch.zeros(K, n, device=dia.device)
         subplot = [batch['subplot_level'] if 'subplot_level' in batch else torch.zeros(n, MAX_SLOTS, conditions.shape[-1], device=dia.device)] if self.anchored else []
+        past = [p['history']] if self.history else []
         at_slot = lambda t: wide(torch.cat([F.one_hot(p['crown_class_before'][:, t], 6).float(), p['crown_ratio_before'][:, t, None], p['has_crown_ratio_before'][:, t, None],
-                                            batch['covariates'][:, t], batch['event_features'][:, t]] + [x[:, t] for x in subplot], -1))
+                                            batch['covariates'][:, t], batch['event_features'][:, t]] + [x[:, t] for x in subplot + past], -1))
         for t in range(1, MAX_SLOTS):
             start = torch.where(visible[None, :, t - 1], reading[None, :, t - 1], dia)
             log_start = torch.log(start.clamp(min=0.1))
             base = self.population_log_rate(conditions, log_start, at_slot(t))
+            if self.history:                  # am. 3: the tree's past is among the network's inputs; there is no share
+                grown = duration[None, :, t] * torch.exp((base + level).clamp(max=3.0))
+                dia = start + grown
+                dias.append(dia); scales.append(torch.sqrt(noise ** 2 + (departure * grown) ** 2))
+                continue
             share = torch.sigmoid(self.share(torch.cat([conditions, log_start[..., None], before[..., None], measured_before[..., None]], -1))[..., 0]) * has_before[None]
             if details is not None: details.setdefault('share', []).append(share); details.setdefault('measured_before', []).append(has_before)
             grown = duration[None, :, t] * torch.exp((base + level + share * (before - level)).clamp(max=3.0))
@@ -605,6 +645,11 @@ class TreeRate(Growth):
                 for _ in range(BACK_STEPS):       # the forward step inverted: the diameter at slot t - 1 that grows into `back`
                     grown = duration[None, :, t] * torch.exp((self.population_log_rate(conditions, torch.log(earlier.clamp(min=0.1)), known) + own).clamp(max=3.0))
                     earlier = (back - grown).clamp(min=MIN_DIAMETER)
+                if self.history:              # am. 3: the inverted step corrected by what the earlier slot shows; a diameter does not grow going back
+                    inverted = (earlier / back.clamp(min=MIN_DIAMETER)).clamp(1e-3, 1 - 1e-3)
+                    correction = self.back_step(torch.cat([conditions, known, wide(subplot[0][:, t - 1]), torch.log(back.clamp(min=0.1))[..., None], level[..., None], state[:, :, t - 1]], -1))[..., 0]
+                    earlier = (back * torch.sigmoid(torch.logit(inverted) + correction)).clamp(min=MIN_DIAMETER)
+                    grown = back - earlier
                 back = earlier
                 before_first = (has_reading & (first >= t))[None]
                 dias[t - 1], scales[t - 1] = torch.where(before_first, back, dias[t - 1]), torch.where(before_first, torch.sqrt(noise ** 2 + (departure * grown) ** 2), scales[t - 1])
@@ -638,11 +683,13 @@ FORMS = {
     'trm': lambda width, n_species, n_covariates: TreeRate(width, n_species, n_covariates),    # these two also take the number of covariates
     'tra': lambda width, n_species, n_covariates: TreeRate(width, n_species, n_covariates, anchored=True),
     'trb': lambda width, n_species, n_covariates: TreeRate(width, n_species, n_covariates, anchored=True, free_departure=False),
+    'trh': lambda width, n_species, n_covariates: TreeRate(width, n_species, n_covariates, anchored=True, free_departure=False, history=True),
 }
 DISTURBED_FORMS = ('crd', 'cfd', 'crk', 'cfk', 'csk')              # the forms with the disturbance latent: need the rule trig
 CEILING_FORMS = ('cra', 'crk', 'cfa', 'cfk', 'csa', 'csk')         # need the rule ceil
 TREE_PRIOR_FORMS = ('hir', 'hic')                                                              # need the rule hier
-TREE_RATE_FORMS = ('trm', 'tra', 'trb')                                                                    # D103: need the rule hier (the recorded events, the crown class)
+TREE_RATE_FORMS = ('trm', 'tra', 'trb', 'trh')                                                                    # D103: need the rule hier (the recorded events, the crown class)
+PRACTICE_FORMS = ('trh',)                                                                       # D103 am. 3: taught by the predictive term on practice copies: need --pred 1
 EVENT_FLAG_FORMS = ('cre', 'cfe')                                                              # need the rule evt
 
 

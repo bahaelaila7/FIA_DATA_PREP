@@ -15,7 +15,7 @@ from . import compare, forecast, readings, records, scoring
 from .age_scoring import age_scores
 from .constants import TREE_KEY
 from .folds import N_FOLDS, split_plots
-from .growth import FORMS, DISTURBED_FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, TREE_RATE_FORMS, EVENT_FLAG_FORMS
+from .growth import FORMS, DISTURBED_FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, TREE_RATE_FORMS, EVENT_FLAG_FORMS, PRACTICE_FORMS
 from .rules import frame_rules
 from .tensors import build_tensors, subset
 from .training import Stopped
@@ -78,6 +78,7 @@ def run_record(a):
     if a.pred: record['pred'] = True
     if a.d101: record['d101'] = True
     assert a.growth not in EVENT_FLAG_FORMS or a.evt, '--growth cre / cfe needs --evt 1 (the event flag): without it no regime would ever change'
+    assert a.growth not in PRACTICE_FORMS or a.pred, f'--growth {" / ".join(PRACTICE_FORMS)} needs --pred 1: its step before the first reading is taught on practice copies (D103 am. 3)'
     assert not a.evt or a.growth in EVENT_FLAG_FORMS, '--evt 1 is read only by --growth cre / cfe'
     assert (a.growth in DISTURBED_FORMS) == bool(a.trig), f'--growth {" / ".join(DISTURBED_FORMS)} need --trig 1 (the event features the trigger\'s prior reads), and --trig 1 is read by nothing else'
     return record

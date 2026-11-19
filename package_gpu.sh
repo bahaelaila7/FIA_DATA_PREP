@@ -83,8 +83,10 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   POST=d101      no training: the base and the arms rescored, every checkpoint read by nimiwae98_turn.py (out/d101_turn.json: is each run
 #                  a clean reading?), then out/d101_compare.json: d101b_cft against the base, the arms against d101b_cft; `adopt` goes on.
 #   PROBE=d103     DECISIONS D103 on fold 0, JAX, 60 epochs, on the rules of d92_cft (D103_BASE overrides): a level per tree on a path that
-#                  starts every interval at the last visible reading, with its own Student-t reading error. D103_ARM picks the form: trb
-#                  (am. 2, the default: tra without the free departure before the first reading), tra (am. 1: before the first reading the
+#                  starts every interval at the last visible reading, with its own Student-t reading error. D103_ARM picks the form: trh
+#                  (am. 3, the default: the tree's measured history as plain inputs of the rate, and before the first reading a step that
+#                  reads the hidden slot; trained with the predictive term on practice copies, --pred 1, added here), trb (am. 2: tra
+#                  without the free departure before the first reading), tra (am. 1: before the first reading the
 #                  path runs backward from it, the population reads the subplot level) or trm (the first build): out/d103_<arm>.
 #                  D103_D101=1 adds D101's switch. The form's checks (tests/nimiwae_d103.py) run first. Resumable per epoch. Then POST=d103.
 #   POST=d103      no training: the base and out/d103_<arm> rescored on the D91 ruler, every checkpoint read by nimiwae98_turn.py
@@ -238,7 +240,7 @@ import json
 q = json.load(open('out/$1/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool'), 'the base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
 print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else '') + (' --d101 1' if q.get('d101') else ''))"; }
-RUNS102_ALL="d91_pool d92_cr d92_cft d95_crp d95_cfp d97_cfa d98_hir d98_hic d101b_cft d101b_hir d101b_hic d103_trm d103_tra d103_tra0 d103_trb"   # the runs the forecasting test reads when they are there
+RUNS102_ALL="d91_pool d92_cr d92_cft d95_crp d95_cfp d97_cfa d98_hir d98_hic d101b_cft d101b_hir d101b_hic d103_trm d103_tra d103_tra0 d103_trb d103_trh"   # the runs the forecasting test reads when they are there
 if [ "$PROBE" = d103 ] || [ "$POST" = d103 ]; then                       # D103: a tree's rate through the measurements, on the base's frame rules
   BASE103=${D103_BASE:-d92_cft}
   [ -f "out/$BASE103/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE103/f0_age1/model_e60.pt (the D103 base; D103_BASE=<run folder> to name another)"; exit 1; }
@@ -247,14 +249,15 @@ import json
 q = json.load(open('out/$BASE103/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool') and not any(fr.get(k) for k in ('evt', 'trig', 'ceil', 'hier')) and not q.get('d101'), 'the D103 base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
 print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool') if fr.get(k)))") || { echo "cannot read the base run's setup (out/$BASE103/f0_age1/q.json)"; exit 1; }
-  ARM103=${D103_ARM:-trb}; [ "${D103_FREE_OFF:-0}" = 1 ] && ARM103=tra    # the free departure is tra's
-  case "$ARM103" in trb|tra|trm) ;; *) echo "unknown D103 form $ARM103 (trb, tra, trm)"; exit 1;; esac
+  ARM103=${D103_ARM:-trh}; [ "${D103_FREE_OFF:-0}" = 1 ] && ARM103=tra    # the free departure is tra's
+  case "$ARM103" in trh|trb|tra|trm) ;; *) echo "unknown D103 form $ARM103 (trh, trb, tra, trm)"; exit 1;; esac
   RUN103=d103_$ARM103
 fi
 if [ "$PROBE" = d103 ]; then
   python -I -c "import sys, pyarrow.parquet as pq; n = pq.read_schema('data/seq.parquet').names; sys.exit(0 if 'd90_cut' in n and 'nf_n_s' in n else 1)" || { echo "this bundle's data is not the d90 / d92 frame (the event features need the neighbour fates)"; exit 1; }
-  python -I tests/nimiwae_d103.py data . "$ARM103" | tail -8 || { echo "the form's checks FAILED (tests/nimiwae_d103.py)"; exit 1; }
+  python -I tests/nimiwae_d103.py data . "$ARM103" | tail -9 || { echo "the form's checks FAILED (tests/nimiwae_d103.py)"; exit 1; }
   SW103=""; [ "${D103_D101:-0}" = 1 ] && SW103="--d101 1"
+  [ "$ARM103" = trh ] && SW103="$SW103 --pred 1"                         # am. 3: its step before the first reading is taught on practice copies
   echo "D103 on fold 0 (JAX): growth $ARM103 on the frame rules of $BASE103 ($FR103 $SW103), 60 epochs, into out/$RUN103"
   python -I nimiwae70_cv.py --data data --out out/$RUN103 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts "$CK" --backend jax --device "$D" --threads "$N" --growth "$ARM103" $FR103 $SW103 || { echo "the run stopped or FAILED: see out/$RUN103/f0_age1/run.log; rerun PROBE=d103 (finished epochs are kept)"; exit 1; }
   echo "done training: now POST=d103 bash run.sh $D"

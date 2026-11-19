@@ -8,7 +8,7 @@ from .layers import Chain, linear
 from ..constants import (MAX_SLOTS, LATENT_DIM, CELL_STATE, SPLINE_BINS, TREE_PRIOR_STATE, DAMAGE_GROUPS, N_EVENT_FEATURES, INTERVAL_CHANNEL, YEAR_CHANNEL,
                          CANOPY_CHANNEL, HAS_CANOPY_CHANNEL, DISTURBANCE_BACKGROUND, CEILING_LOW, CEILING_HIGH, CEILING_SPREAD, TREE_RATE_SPREAD,
                          SLOWDOWN_MAX, FADE_MAX, RESPONSE_SPREAD, HEIGHT_SPREAD, RESPONSE_STEP_MAX, RESPONSE_LOG_FACTOR_MAX, RELAXATION_MAX,
-                         HEIGHT_INTERCEPT_RANGE, HEIGHT_SLOPE_MAX, RATE_FLOOR, LEVEL_SPREAD, READING_NOISE, READING_DEPARTURE, MEASURED_DEPARTURE_MAX, MIN_DIAMETER, BACK_STEPS, READING_TOLERANCE)
+                         HEIGHT_INTERCEPT_RANGE, HEIGHT_SLOPE_MAX, RATE_FLOOR, LEVEL_SPREAD, READING_NOISE, READING_DEPARTURE, MEASURED_DEPARTURE_MAX, MIN_DIAMETER, BACK_STEPS, READING_TOLERANCE, N_HISTORY)
 from ..growth import TREE_RATE_FORMS
 
 softplus, sigmoid = jax.nn.softplus, jax.nn.sigmoid
@@ -392,13 +392,15 @@ class TreeRate(Growth):
     n_effects = 2
     own_reading = True
 
-    def __init__(self, width, n_species, n_covariates, anchored=False, free_departure=True, *, rngs):
+    def __init__(self, width, n_species, n_covariates, anchored=False, free_departure=True, history=False, *, rngs):
         self.anchored = self.reads_subplot = anchored
-        self.free_departure = anchored and free_departure
+        self.free_departure, self.history = anchored and free_departure, history
+        known = 6 + 2 + n_covariates + N_EVENT_FEATURES + (width if anchored else 0) + (N_HISTORY if history else 0)
         self.conditions = Chain((width + 2, width), closing=True, rngs=rngs)
         self.scales, self.height_slope = linear(width, 5, rngs), nnx.Embed(n_species + 1, 1, rngs=rngs)
-        self.population_rate = Chain((width + 1 + 6 + 2 + n_covariates + N_EVENT_FEATURES + (width if anchored else 0), width, width, 1), rngs=rngs)
-        self.share = Chain((width + 3, width, 1), rngs=rngs)
+        self.population_rate = Chain((width + 1 + known, width, width, 1), rngs=rngs)
+        if history: self.back_step = Chain((width + known + width + 2 + width, width, 1), rngs=rngs)
+        else: self.share = Chain((width + 3, width, 1), rngs=rngs)
         self.effect_posterior = linear(width, 4, rngs)
         self.freedom = nnx.Param(jnp.float32(0.5413))
         if self.free_departure: self.free = nnx.Param(jnp.float32(0.0))
@@ -416,10 +418,28 @@ class TreeRate(Growth):
         conditions = self.conditions(jnp.concatenate([token, _canopy(batch)], -1))
         raw = self.scales(conditions)
         low, high = HEIGHT_INTERCEPT_RANGE
-        return dict(conditions=conditions, spread=LEVEL_SPREAD * sigmoid(raw[:, 0]), noise=READING_NOISE[0] + READING_NOISE[1] * sigmoid(raw[:, 1]),
+        out = dict(conditions=conditions, spread=LEVEL_SPREAD * sigmoid(raw[:, 0]), noise=READING_NOISE[0] + READING_NOISE[1] * sigmoid(raw[:, 1]),
                     departure=READING_DEPARTURE * sigmoid(raw[:, 2]), height_intercept=low + (high - low) * sigmoid(raw[:, 3]), height_spread=HEIGHT_SPREAD * sigmoid(raw[:, 4]),
                     height_slope=HEIGHT_SLOPE_MAX * sigmoid(self.height_slope(batch['species'])[:, 0]),
                     crown_class_before=jnp.stack(class_before, 1), crown_ratio_before=jnp.stack(ratio_before, 1), has_crown_ratio_before=jnp.stack(has_ratio_before, 1))
+        if self.history: out['history'] = self.measured_history(batch)
+        return out
+
+    @staticmethod
+    def measured_history(batch):
+        n = batch['valid'].shape[0]
+        visible, tall, duration, log_dia = batch['has_dia'] * batch['valid'] > 0, batch['has_ht'] * batch['valid'] > 0, years(batch), batch['log_dia']
+        recent, older, length, count, height, has_height, out = jnp.zeros((n, 3)), jnp.zeros((n, 3)), jnp.zeros(n), jnp.zeros(n), jnp.zeros(n), jnp.zeros(n), []
+        for t in range(MAX_SLOTS):
+            out.append(jnp.concatenate([recent, older, jnp.stack([length, count / 3, height, has_height], 1)], 1))
+            height, has_height = jnp.where(tall[:, t], batch['log_ht'][:, t], height), jnp.where(tall[:, t], 1.0, has_height)
+            if t == 0: continue
+            measured, span = visible[:, t - 1] & visible[:, t] & (duration[:, t] > 0.5), jnp.maximum(duration[:, t], 0.5)
+            inches = (jnp.exp(log_dia[:, t]) - jnp.exp(log_dia[:, t - 1])) / span
+            now = jnp.stack([jnp.log(jnp.maximum(inches, RATE_FLOOR)) - math.log(0.15), 10 * (log_dia[:, t] - log_dia[:, t - 1]) / span, jnp.ones_like(span)], 1)
+            older, recent = jnp.where(measured[:, None], recent, older), jnp.where(measured[:, None], now, recent)
+            length, count = jnp.where(measured, span / 10, length), count + measured
+        return jnp.stack(out, 1)
 
     def population_log_rate(self, conditions, log_start, at_slot):
         return jnp.clip(self.population_rate(jnp.concatenate([conditions, log_start[..., None], at_slot], -1))[..., 0], -9.0, 1.0)
@@ -435,12 +455,18 @@ class TreeRate(Growth):
         dias, scales = [dia], [noise]
         before, has_before, measured_before = jnp.zeros((K, n)), jnp.zeros(n, bool), jnp.zeros((K, n))
         subplot = [batch['subplot_level'] if 'subplot_level' in batch else jnp.zeros((n, MAX_SLOTS, conditions.shape[-1]))] if self.anchored else []
+        past = [p['history']] if self.history else []
         at_slot = lambda t: wide(jnp.concatenate([jax.nn.one_hot(p['crown_class_before'][:, t], 6), p['crown_ratio_before'][:, t, None], p['has_crown_ratio_before'][:, t, None],
-                                                  batch['covariates'][:, t], batch['event_features'][:, t]] + [x[:, t] for x in subplot], -1))
+                                                  batch['covariates'][:, t], batch['event_features'][:, t]] + [x[:, t] for x in subplot + past], -1))
         for t in range(1, MAX_SLOTS):
             start = jnp.where(visible[None, :, t - 1], reading[None, :, t - 1], dia)
             log_start = jnp.log(jnp.maximum(start, 0.1))
             base = self.population_log_rate(conditions, log_start, at_slot(t))
+            if self.history:
+                grown = duration[None, :, t] * jnp.exp(jnp.minimum(base + level, 3.0))
+                dia = start + grown
+                dias.append(dia); scales.append(jnp.sqrt(noise ** 2 + (departure * grown) ** 2))
+                continue
             share = sigmoid(self.share(jnp.concatenate([conditions, log_start[..., None], before[..., None], measured_before[..., None]], -1))[..., 0]) * has_before[None]
             grown = duration[None, :, t] * jnp.exp(jnp.minimum(base + level + share * (before - level), 3.0))
             dia = start + grown
@@ -458,6 +484,11 @@ class TreeRate(Growth):
                 for _ in range(BACK_STEPS):
                     grown = duration[None, :, t] * jnp.exp(jnp.minimum(self.population_log_rate(conditions, jnp.log(jnp.maximum(earlier, 0.1)), known) + own, 3.0))
                     earlier = jnp.maximum(back - grown, MIN_DIAMETER)
+                if self.history:
+                    inverted = jnp.clip(earlier / jnp.maximum(back, MIN_DIAMETER), 1e-3, 1 - 1e-3)
+                    correction = self.back_step(jnp.concatenate([conditions, known, wide(subplot[0][:, t - 1]), jnp.log(jnp.maximum(back, 0.1))[..., None], level[..., None], state[:, :, t - 1]], -1))[..., 0]
+                    earlier = jnp.maximum(back * sigmoid(jnp.log(inverted) - jnp.log1p(-inverted) + correction), MIN_DIAMETER)
+                    grown = back - earlier
                 back = earlier
                 before_first = (has_reading & (first >= t))[None]
                 dias[t - 1], scales[t - 1] = jnp.where(before_first, back, dias[t - 1]), jnp.where(before_first, jnp.sqrt(noise ** 2 + (departure * grown) ** 2), scales[t - 1])
@@ -485,7 +516,7 @@ FORMS = {
        for family in ('cr', 'cs', 'cf') for suffix, disturbed in (('a', False), ('k', True))},
     'hir': lambda w, s, rngs: TreePrior(w, s, False, rngs=rngs), 'hic': lambda w, s, rngs: TreePrior(w, s, True, rngs=rngs),
     'trm': lambda w, s, c, rngs: TreeRate(w, s, c, False, rngs=rngs), 'tra': lambda w, s, c, rngs: TreeRate(w, s, c, True, rngs=rngs),
-    'trb': lambda w, s, c, rngs: TreeRate(w, s, c, True, False, rngs=rngs),
+    'trb': lambda w, s, c, rngs: TreeRate(w, s, c, True, False, rngs=rngs), 'trh': lambda w, s, c, rngs: TreeRate(w, s, c, True, False, True, rngs=rngs),
 }
 
 
