@@ -15,8 +15,9 @@ tree effects (forms with them). A path never decreases. make_growth(name, ...) b
     crp cre crd / cfp cfe cfd   one regime kept for life (p), renewed at a recorded event (e) or moved by a disturbance (d) (D95, D96)
     cra crk / csa csk / cfa cfk  one ceiling per tree (D97): Chapman-Richards, a species curve, a cell; k: with the disturbance latent
     hir / hic               a prior over trees (D98): a population rate (hir) or cell (hic), capped tree effects, responses to events
-    trm / tra               a tree's rate through the measurements (D103): every interval starts at the last visible reading;
-                            tra (am. 1): before the first reading the path runs backward from it, and the population reads the subplot level
+    trm / tra / trb         a tree's rate through the measurements (D103): every interval starts at the last visible reading;
+                            tra (am. 1): before the first reading the path runs backward from it, and the population reads the subplot
+                            level; trb (am. 2): tra without the free departure before the first reading
 
 A form with own_reading = True returns a third path, the scale (in) of a diameter reading around the path, and scores readings itself
 (reading_log_density) in place of the model's Gaussian error on log DIA."""
@@ -522,13 +523,15 @@ class TreeRate(Growth):
     departure of the interval's own that z carries (no reading measures it; bounded, 0 at the start of training). The first reading
     answers to the decoder's first size, with FIA's tolerance in its scale (z is free to set that size, so nothing else keeps the
     scale from closing on it), and the population also reads the subplot level. A tree without a visible diameter keeps the path
-    forward from the first size."""
+    forward from the first size. free_departure False (trb, am. 2): without that departure; measured in tra, where no reading checks
+    it and it costs nothing, it made trees shrink too fast before their first record."""
     n_effects = 2
     own_reading = True
 
-    def __init__(self, width, n_species, n_covariates, anchored=False):
+    def __init__(self, width, n_species, n_covariates, anchored=False, free_departure=True):
         super().__init__()
         self.anchored = self.reads_subplot = anchored
+        self.free_departure = anchored and free_departure
         low, high = HEIGHT_INTERCEPT_RANGE
         self.conditions = nn.Sequential(nn.Linear(width + 2, width), nn.GELU())
         # raw: the level's spread (0.45), the reading's noise (0.14 in) and departure (0.2), the height's intercept and spread (as D98)
@@ -539,7 +542,7 @@ class TreeRate(Growth):
         self.share = nn.Sequential(nn.Linear(width + 3, width), nn.GELU(), _linear(width, 1, weight_scale=0.0, bias=_logit(0.16)))
         self.effect_posterior = _linear(width, 4, weight_scale=0.0, bias=0.0)               # q(effects | the encoder's tree state): mean, log variance
         self.freedom = nn.Parameter(torch.tensor(0.5413))                                   # softplus: the reading's degrees of freedom above 2 (starts at 3)
-        if anchored: self.free = nn.Parameter(torch.tensor(0.0))                            # the gain on z's departure of an interval before the first reading
+        if self.free_departure: self.free = nn.Parameter(torch.tensor(0.0))                 # the gain on z's departure of an interval before the first reading
 
     def population(self, token, batch):
         """what the population gives a tree: conditions [trees, width]; spread, noise, departure, height_intercept, height_spread,
@@ -598,7 +601,7 @@ class TreeRate(Growth):
             back = torch.zeros_like(dias[0])
             for t in range(MAX_SLOTS - 1, 0, -1):
                 back = torch.where((first == t)[None], reading[None, :, t], back)           # the diameter at slot t of a tree whose first reading is at t or later
-                own, known, earlier = level + READING_DEPARTURE * torch.tanh(self.free * head[:, :, t, 1]), at_slot(t), back
+                own, known, earlier = level + (READING_DEPARTURE * torch.tanh(self.free * head[:, :, t, 1]) if self.free_departure else 0.0), at_slot(t), back
                 for _ in range(BACK_STEPS):       # the forward step inverted: the diameter at slot t - 1 that grows into `back`
                     grown = duration[None, :, t] * torch.exp((self.population_log_rate(conditions, torch.log(earlier.clamp(min=0.1)), known) + own).clamp(max=3.0))
                     earlier = (back - grown).clamp(min=MIN_DIAMETER)
@@ -634,11 +637,12 @@ FORMS = {
     'hir': lambda width, n_species: TreePrior(width, n_species, cell=False), 'hic': lambda width, n_species: TreePrior(width, n_species, cell=True),
     'trm': lambda width, n_species, n_covariates: TreeRate(width, n_species, n_covariates),    # these two also take the number of covariates
     'tra': lambda width, n_species, n_covariates: TreeRate(width, n_species, n_covariates, anchored=True),
+    'trb': lambda width, n_species, n_covariates: TreeRate(width, n_species, n_covariates, anchored=True, free_departure=False),
 }
 DISTURBED_FORMS = ('crd', 'cfd', 'crk', 'cfk', 'csk')              # the forms with the disturbance latent: need the rule trig
 CEILING_FORMS = ('cra', 'crk', 'cfa', 'cfk', 'csa', 'csk')         # need the rule ceil
 TREE_PRIOR_FORMS = ('hir', 'hic')                                                              # need the rule hier
-TREE_RATE_FORMS = ('trm', 'tra')                                                                    # D103: need the rule hier (the recorded events, the crown class)
+TREE_RATE_FORMS = ('trm', 'tra', 'trb')                                                                    # D103: need the rule hier (the recorded events, the crown class)
 EVENT_FLAG_FORMS = ('cre', 'cfe')                                                              # need the rule evt
 
 

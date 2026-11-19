@@ -1,4 +1,4 @@
-"""D103: the forms trm and tra (am. 1) do what they say. PyTorch (the JAX model is held to it by the equivalence check), trees of 40 fit
+"""D103: the forms trm, tra (am. 1) and trb (am. 2: tra without the free departure) do what they say. PyTorch (the JAX model is held to it by the equivalence check), trees of 40 fit
 plots of DATA, perturbed weights.
   R1  an interval starts at the last visible reading: the path after one does not depend on z, is that reading plus a growth that is
       not negative, and the reading's scale is noise and departure x that growth
@@ -7,10 +7,10 @@ plots of DATA, perturbed weights.
   R4  a reading's log density is a density of the log diameter
   R5  a hidden reading tells nothing: the path does not change with the values at a slot whose diameter is not visible, nor with the
       crown recorded at a tree's last slot
-  R6  (tra) before a tree's first visible reading the path stays at or below that reading and is smaller for a faster tree; with the
+  R6  (tra, trb) before a tree's first visible reading the path stays at or below that reading and is smaller for a faster tree; with the
       free departure off it is the same for another z, and it is the forward step inverted: made visible, the diameter one slot before
       the first reading grows into that reading
-  python -I tests/nimiwae_d103.py DATA REPO [trm | tra]        (tra when not said)"""
+  python -I tests/nimiwae_d103.py DATA REPO [trm | tra | trb]        (trb when not said)"""
 import math, sys; sys.path.insert(0, sys.argv[2])
 import numpy as np, pandas as pd, torch
 from nimiwae import records
@@ -19,7 +19,7 @@ from nimiwae.growth import years
 from nimiwae.jax.equivalence import perturbed
 from nimiwae.model import make_model
 from nimiwae.tensors import build_tensors
-data, visit, bad, name = sys.argv[1], TREE_KEY + ['invyr'], 0, sys.argv[3] if len(sys.argv) > 3 else 'tra'
+data, visit, bad, name = sys.argv[1], TREE_KEY + ['invyr'], 0, sys.argv[3] if len(sys.argv) > 3 else 'trb'
 
 
 def check(label, ok, detail=''):
@@ -95,7 +95,7 @@ check('R4: a reading\'s log density integrates to 1 over the log diameter', max(
 if form.anchored:
     first_reading = reading[tree, first]
     with torch.no_grad():
-        kept_free = form.free.clone(); form.free.zero_()                                # the free departure off: the path before the first reading answers to the level alone
+        if form.free_departure: kept_free = form.free.clone(); form.free.zero_()        # the free departure off: the path before the first reading answers to the level alone
         plain, plain_other, plain_fast = model.decode(z, batch, None, effects), model.decode(other_z, batch, None, effects), model.decode(z, batch, None, faster)
         # the diameter one slot before the first reading, made a visible reading: the forward step from it must give the first reading
         one, has_slot_before = plain.dia[:1], has_reading & (first >= 1)
@@ -106,12 +106,12 @@ if form.anchored:
         shown['has_dia'][tree[inside], slot_before[inside]] = 1
         shown['log_dia'][tree[inside], slot_before[inside]] = torch.log(value_before[inside])
         forward = model.decode(z[:1], shown, None, effects[:1])
-        form.free.copy_(kept_free)
+        if form.free_departure: form.free.copy_(kept_free)
     gap = (forward.dia[0, tree, first] - first_reading)[inside].abs()
-    check('R6: before the first visible reading the path is at or below that reading and smaller for a faster tree; with the free departure off it is the same for another z and is the forward step inverted',
+    check('R6: before the first visible reading the path is at or below that reading and smaller for a faster tree; with the free departure off (trb: it has none) it is the same for another z and is the forward step inverted',
           float((plain.dia - plain_other.dia)[:, before_first].abs().max()) == 0 and float((decoded.dia - first_reading[None, :, None])[:, before_first].max()) <= 0
           and float((plain_fast.dia - plain.dia)[:, before_first].max()) <= 0 and float((plain_fast.dia - plain.dia)[:, before_first].mean()) < -1e-3
-          and float(gap.max()) < 0.02 and float(gap.mean()) < 2e-3 and float((decoded.dia - plain.dia)[:, before_first].abs().mean()) > 1e-4,
+          and float(gap.max()) < 0.02 and float(gap.mean()) < 2e-3 and (float((decoded.dia - plain.dia)[:, before_first].abs().mean()) > 1e-4) == form.free_departure,
           f'largest difference between two z {float((plain.dia - plain_other.dia)[:, before_first].abs().max()):.1e} in; the path against the first reading {float((decoded.dia - first_reading[None, :, None])[:, before_first].min()):.2f} to '
           f'{float((decoded.dia - first_reading[None, :, None])[:, before_first].max()):.3f} in; a level one unit higher moves it by {float((plain_fast.dia - plain.dia)[:, before_first].mean()):.3f} in on average; the forward step from the '
           f'slot before gives the first reading within {float(gap.mean()):.1e} in on average (largest {float(gap.max()):.1e}, {int(inside.sum()):,} trees); the free departure moves the path by {float((decoded.dia - plain.dia)[:, before_first].abs().mean()):.3f} in')

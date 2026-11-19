@@ -109,8 +109,8 @@ class Runs:
 
 def harmed_bars(measures):
     """the no-harm bars an arm misses"""
-    upper = {b: measures[b]['ratio_p95' if b == 'size' else 'diff_p95'] for b in BAR_OF}
-    return sorted(b for b in BAR_OF if upper[b] > BAR_OF[b])
+    upper = {b: measures[b]['ratio_p95' if b == 'size' else 'diff_p95'] for b in BAR_OF if b in measures}      # a measure that was not read (D103: a copy's ages) is no bar
+    return sorted(b for b in upper if upper[b] > BAR_OF[b])
 
 
 def walk(runs, order, passes, beats):
@@ -322,15 +322,19 @@ def compare98(out, control=None, epoch=60):
 
 
 def compare103(out, base=None, epoch=60, arm=None, reference='d92_cr'):
-    """D103: the forms trm and tra (am. 1); arm: the run read (d103_tra when it is rescored, else d103_trm). From out/d102_compare.json (the forecasting test, read with `reference` as its paired run): T1 (carries the
+    """D103: the forms trm, tra (am. 1) and trb (am. 2); arm: the run read (the latest of d103_trb, d103_tra, d103_trm that is rescored).
+    From out/d102_compare.json (the forecasting test, read with `reference` as its paired run): T1 (carries the
     tree forward), T2 (forecasts as the open reference) and F against the reference run. From the D91 ruler against the base: E1, E2, E3
     and G1 are bars, size is reported (D102). From out/<arm>_turn.json (the first run's: out/d103_turn.json): is the run a clean reading
     (D101 G1)? `adopt`: the arm if T1 is met, F is below the reference's, the reading is clean and no accuracy bar is missed; else the
     base. Written to out/<arm>_compare.json (the first run's: out/d103_compare.json)."""
     runs, base = Runs(out, epoch), base or 'd92_cft'
-    arm = arm or ('d103_tra' if runs.has('d103_tra') else 'd103_trm')
+    arm = arm or next((run for run in ('d103_trb', 'd103_tra') if runs.has(run)), 'd103_trm')
     assert runs.has(base) and runs.has(arm), f'{base} and {arm} must be rescored (rows91_e{epoch}.parquet)'
-    x, m, harmed, against = _controlled_arm(runs, arm, base, tuple(run for run in (reference, 'd103_trm') if run != arm))
+    x = runs.against(base, arm, 'control')
+    has_ages = os.path.exists(runs.path(arm, 'g1'))                        # a copy made for a reading (d103_tra0) has no age rows of its own: G1 is then not read
+    m = runs.measures(base, arm, x, order=('G1', 'subsets') if has_ages else ('subsets',))
+    harmed, against = harmed_bars(m), runs.others(arm, tuple(run for run in (reference, 'd103_trm', 'd103_tra') if run != arm))
     forecast = json.load(open(f'{out}/d102_compare.json' if epoch == 60 else f'{out}/d102_e{epoch}_compare.json'))
     assert forecast['reference'] == reference and arm in forecast['runs'] and reference in forecast['runs'], f'out/d102_compare.json must hold {arm} and be read against {reference} (--compare102 --ref102 {reference})'
     entry, turn = forecast['runs'][arm], f'{out}/{arm}_turn.json'
@@ -338,7 +342,7 @@ def compare103(out, base=None, epoch=60, arm=None, reference='d92_cr'):
     clean = json.load(open(turn))['clean'].get(arm) if os.path.exists(turn) else None
     rate = runs.readings(arm).get('rate')
     assert rate is not None, f'{arm}: its rescoring lacks the form\'s readings (rescore it with this code)'
-    result = dict(epoch=epoch, bars=BARS, base=base, arm=arm, reference=reference, clean=clean, measures=m, against=against, accuracy_bars_missed=[b for b in harmed if b != 'size'],
+    result = dict(epoch=epoch, bars=BARS, base=base, arm=arm, reference=reference, clean=clean, g1_read=has_ages, measures=m, against=against, accuracy_bars_missed=[b for b in harmed if b != 'size'],
                   size_error=m['size']['arm'], size_cost=m['size']['ratio'], size_by_distance=runs.size_by_distance(arm, x, 'base'), instances_both=int(len(x)), lines_F=forecast['lines_F'], rate=rate)
     if 'not_scoreable' in entry: result.update(forecast=entry, T1=None, T2=None, below_reference=None)
     else:
