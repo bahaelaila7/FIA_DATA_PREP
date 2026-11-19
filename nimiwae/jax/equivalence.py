@@ -10,7 +10,7 @@ from flax import nnx
 from . import train, weights
 from .. import calibration, records
 from ..constants import TREE_KEY, LATENT_DIM, MAX_SLOTS, ABSENCE
-from ..growth import FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, TREE_RATE_FORMS
+from ..growth import FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, TREE_RATE_FORMS, PRACTICE_FORMS
 from ..model import make_model, model_from_config
 from ..tensors import build_tensors
 from ..training import practice_tensors
@@ -91,6 +91,8 @@ def perturbed(torch_model, seed=1):
         if torch_model.disturbance is not None: torch_model.disturbance.posterior[-1].bias[0] = -0.3      # about 4 in 10 draws disturbed
         if torch_model.n_effects: torch_model.growth.effect_posterior.bias[:torch_model.n_effects] = torch.tensor([0.4, -0.6, 0.3][:torch_model.n_effects])
         if torch_model.growth_name in TREE_PRIOR_FORMS: torch_model.growth.response.weight.add_(0.3 * torch.randn(torch_model.growth.response.weight.shape, generator=g))
+        if torch_model.growth_name in PRACTICE_FORMS:            # D103 am. 3: the correction before the first reading at a tenth of the noise: at 0.2 it throws the diameters so far
+            torch_model.growth.back_step[-1].weight.mul_(0.1); torch_model.growth.back_step[-1].bias.mul_(0.1)      # that the practice score (about -1,000) is compared in float32's noise
     return torch_model
 
 
@@ -196,7 +198,7 @@ def main(data, only=None):
             b, v = built(dict(P, evyr=True))
             for form in ('crx', 'cfcx', 'cftx'): run(f'growth {form} + event years ({b["covariates"].shape[-1]} covariates)', v, b, growth=form)
         for label, (b, v), form, options in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd', {}), ('with the plot level', built(dict(P, plotpool=True)), 'flex', {}),
-                                             ('with D101 (cft)', built(P), 'cft', D101), ('with growth trm', built(dict(P, hier=True)), 'trm', {}), ('with growth tra', built(dict(P, hier=True)), 'tra', {}), ('with growth trb', built(dict(P, hier=True)), 'trb', {})):
+                                             ('with D101 (cft)', built(P), 'cft', D101), ('with growth trm', built(dict(P, hier=True)), 'trm', {}), ('with growth tra', built(dict(P, hier=True)), 'tra', {}), ('with growth trb', built(dict(P, hier=True)), 'trb', {}), ('with growth trh', built(dict(P, hier=True)), 'trh', {})):
             if only and only not in label: continue
             copies = practice_tensors(full, v, log=lambda *x: None)
             torch.manual_seed(0)

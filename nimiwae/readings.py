@@ -375,9 +375,10 @@ def tree_rate_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256
         weight, effects = torch.softmax(out['log_weight'], 0)[..., None], out['effects']
         mean = (weight * effects).sum(0)
         details, n = {}, b['valid'].shape[0]
-        seen = dict(b, subplot_level=model.decoder_subplot(b)) if growth.reads_subplot and model.subplot_level else b
-        growth.paths(torch.zeros(1, n, 1, 1, device=token.device), torch.zeros(1, n, MAX_SLOTS, 2, device=token.device), seen, token, None, torch.zeros(1, n, 2, device=token.device), details)
-        share, measured_before = torch.stack(details['share'], 2)[0], torch.stack(details['measured_before'], 1)
+        if not growth.history:                # the share, on a pass of the path that needs no draw (trh has no share)
+            seen = dict(b, subplot_level=model.decoder_subplot(b)) if growth.reads_subplot and model.subplot_level else b
+            growth.paths(torch.zeros(1, n, 1, 1, device=token.device), torch.zeros(1, n, MAX_SLOTS, 2, device=token.device), seen, token, None, torch.zeros(1, n, 2, device=token.device), details)
+        share, measured_before = (torch.stack(details['share'], 2)[0], torch.stack(details['measured_before'], 1)) if details else (torch.zeros(n, 0), torch.zeros(n, 0, dtype=torch.bool))
         visible = b['has_dia'] * b['valid'] > 0
         parts['scales'].append(torch.stack([p['spread'], p['noise'], p['departure']], 1).cpu()); parts['share'].append(share[measured_before].cpu())
         parts['effect'].append(mean.cpu()); parts['effect_sd'].append(torch.sqrt((weight * (effects - mean) ** 2).sum(0)).cpu())

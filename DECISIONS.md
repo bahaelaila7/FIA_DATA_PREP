@@ -2317,6 +2317,25 @@ What it says:
 - **Run:** `out/d103_trh`, on the rules of `d92_cft` with `--pred 1`.
 - **Before the GPU:** PyTorch = JAX on `trh` (the model and the predictive score); the checks of `tests/nimiwae_d103.py` on `trh` (with the correction's last layer at 0 the path before the first reading is `trb`'s); C1; resumed = straight; every script tried on the small frame first.
 
+**D103 am. 3 built (2026-11-19; not trained on the real frame).**
+- **The form `trh`** (`TreeRate(anchored=True, free_departure=False, history=True)`, both frameworks), as registered. The rate network gains ten inputs per slot (`measured_history`: the two most recent measured intervals before the slot as log inches a year and yearly change of the log diameter with their flags, the length of the most recent, the number so far, the height most recently visible with its flag) and has no share. Before the first reading the inverted step is corrected through `back_step` (the conditions, what is known at the interval's end, the subplot level at the earlier slot, the diameter after, the level, the decoder's state at the earlier slot), its last layer at 0 at the start. The trainer and the command line refuse `trh` without `--pred 1`. `trm`, `tra`, `trb` are unchanged (PyTorch = JAX numbers the same to the last digit).
+- **Checks** (small frame `stub98`, and the real frame where said):
+
+| check | result |
+|---|---|
+| PyTorch = JAX on `trh`, model and predictive score; small frame and real frame | log weight 1e-6, gradient 1e-4 relative (bar 5e-3); score 3e-6, its gradient 6e-4 (real), 2e-3 (small) |
+| `tests/nimiwae_d103.py trh`; small frame and real frame (2,099 trees) | 6 of 6 on both |
+| R7: the measured history against a computation by hand; nothing of the slot itself; a lower first reading moves the growth after the second one | 1,680 slots, largest difference 2e-7 |
+| R6: with the correction's last layer at 0 the path before the first reading is `trb`'s (the forward step inverted) | within 2e-7 in |
+| D102's C1 on a trained `trh`: a hidden reading tells nothing | 0.0 |
+| resumed = straight, with the predictive term | 187 of 187 tensors |
+| two epochs with `--pred 1`, then every step of `POST=d103` | runs to `d103_trh_compare.json` |
+| the bundle's modes, dry (code only, the frame checked) | `PROBE=d103` trains `out/d103_trh` with `--pred 1`; `POST=d103` reads it; an unfinished run is refused |
+
+- **In the PyTorch = JAX check the correction is perturbed at a tenth of the other zero layers' noise:** at the full noise it throws the practice copies' diameters so far that their score (about -1,000) is compared in float32's noise (gradient 3e-3 on the real frame, against a bar of 5e-3).
+- **Two epochs on the small frame (not a result):** the predictive score rises from -2.62 to -1.06; against the other forms trained as long: size error -33 % against `d92_cft`, -18 % against `trm`, -30 % against `tra`; E1 0.060 (`trm` 0.060, `tra` 0.235, `cft` 0.075); F 0.0473 (`tra` 0.0470). The red flag `tra` showed at this point (E1 0.235) is not there.
+- **Bundle (code only, 6.8 MB):** see below; to run: `PROBE=d103 bash run.sh cuda`, then `POST=d103 bash run.sh cuda` (`out/d103_trh_compare.json`, `out/d103_trh_turn.json`, `out/d102_compare.json`). An epoch costs about a third more than `tra`'s (the practice copies, and three evaluations of the rate for a step before the first reading).
+
 ## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
 **Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
 

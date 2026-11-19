@@ -1,7 +1,7 @@
 """a stopped and resumed training equals a straight one, inside ONE process (two processes are not bit-reproducible in JAX: D96 am. 3):
 straight twice, then stopped after the first epoch and resumed; every trained tensor must be identical. 400 trees in batches of 64: the
 last batch of an epoch is short, so the filled step of D100 is among the resumed ones.
-  python -I tests/nimiwae_resume.py DATA REPO [growth,frame-rules ...]        a rule 'd101' switches D101 on (e.g. hir,d90+pool+nohand+hier+d101)"""
+  python -I tests/nimiwae_resume.py DATA REPO [growth,frame-rules ...]        a rule 'd101' switches D101 on (e.g. hir,d90+pool+nohand+hier+d101), a rule 'pred' the predictive term (trh,d90+pool+nohand+hier+pred)"""
 import os, sys, tempfile; sys.path.insert(0, sys.argv[2])
 import pandas as pd, torch
 from nimiwae import records
@@ -16,7 +16,7 @@ records.set_record_table(rows)
 bad = 0
 for setup in setups:
     growth, rules = setup.split(',')
-    kw = dict(epochs=2, k=8, bs=64, max_trees=400, seed=0, threads=1, age=True, q='flow', d74=True, d76=True, frame={r: True for r in rules.split('+') if r != 'd101'}, growth=growth, d101='d101' in rules.split('+'), log=lambda *x: None)
+    kw = dict(epochs=2, k=8, bs=64, max_trees=400, seed=0, threads=1, age=True, q='flow', d74=True, d76=True, frame={r: True for r in rules.split('+') if r not in ('d101', 'pred')}, growth=growth, d101='d101' in rules.split('+'), pred='pred' in rules.split('+'), log=lambda *x: None)
     straight, again = trainer.train(rows, **kw)[0].state_dict(), trainer.train(rows, **kw)[0].state_dict()
     with tempfile.TemporaryDirectory() as folder:
         state = os.path.join(folder, 'train_state.pkl')
