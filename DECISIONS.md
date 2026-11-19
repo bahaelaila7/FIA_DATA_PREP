@@ -2277,6 +2277,33 @@ What it says:
 - **Bundle (code only, 6.8 MB):** `nimiwae_r8/nimiwae70_gpu_d103c_code.tar` (md5 f3d74f90..., commit 2cb9444). The one reading it offers without training: `D103_FREE_OFF=1 POST=d103 bash run.sh cuda` (`out/d103_tra0_compare.json`; expected from the open lines: a size error near 0.21 and E1 far below 0.31, still short of `cft`).
 - **Open, for the user:** (a) two models, each for what it measures best: `d92_cft` completes the past, `d103_tra` projects forward; nothing more to train. (b) one model: `tra` after the first reading, and before it a path that reads each hidden slot's state and is taught on practice copies (D93's predictive term); first an open line with the neighbours' full records, then a build and a run. My recommendation: (a) as the working state now, (b) only if one model is required.
 
+**D103, the covariates audited in the open (2026-11-19; user: "think this thoroughly. Maybe there are covariates that we didn't include or expose well enough"; `nimiwae103_covariates.py`, with a selftest; `nimiwae_r8/out_d103/covariates.json`). Missing covariates are worth little going forward; what is exposed badly is the tree's own measured history. Going backward the neighbours were there and went through the wrong function.**
+- **Forecast, the D102 instances (87,151; B3 0.0376 refitted). What each group of inputs is worth** (boosted regression refitted without, or with, the group; paired plot bootstrap against B3), and whether `tra`'s rate reads it:
+
+| inputs | worth | in `tra`'s rate |
+|---|---|---|
+| the tree's two measured rates before | 18.7 % (without them: B2, 0.0447) | only through the level (its posterior is 0.58 to 0.77 of the prior's width with one to three intervals) and a share of the last departure (median 0.23) |
+| the neighbours' increments (plot, subplot) | 3.4 % | the plot's as a covariate; the subplot's through the subplot level (`tra`; `trm` had neither of the subplot) |
+| crown ratio and crown class at the start | 1.0 % | yes |
+| the rate before the last | 0.6 % | through the level only |
+| the height at the start | 0.5 % | no |
+| the canopy; the climate anomalies; the recorded events | 0.1 %; 0.0; 0.0 | yes |
+| *not in B3:* where the tree stands among the others (basal area of larger trees, its diameter over theirs) | 0.8 % | no: the pooled records cannot say who is larger than this tree |
+| *not in B3:* more of its past (the last interval's length, a third rate back, height growth, crown change) | 0.7 % | no |
+| *not in B3:* the other trees at the hidden visit, the neighbours' fates | 0.6 % | mostly (the subplot level, the event features) |
+| *not in B3:* tree class, broken top, damage; aspect, forest type, soil, normals, the species | 0.1 %; 0.1 % | no; yes (the statics) |
+| *all that B3 does not read, together (B4)* | 1.7 % (0.0370) | |
+
+- **It is not the network.** A perceptron of the form's size (two layers of 64) on B3's inputs and target: 0.0376, B3's to the digit (-0.0 %, -0.3 to +0.3); three layers of 256: 0.0381.
+- **It is how the tree's history is fed.** Fitted on every interval of the fit plots, as a form is (1,100,269), and read on the same instances: the population alone 0.0459; **with the tree's two measured rates before as plain inputs: the boosted regression 0.0382, the perceptron of the form's size 0.0378** (0.5 % above B3). `tra`, which passes the same history through a level and a share, is at 0.0397. The 5 % between them is the price of that passage; the covariates `tra` lacks (height, standing, more past) are 1 to 2 % on top.
+- **Back-cast, the size benchmark's 5,827 hidden records (K3 0.151 here, with two numbers of the neighbours):** K2 (no neighbours) +21 %; added to K3: the tree's rate after its first reading -6.2 %, the other trees of its own species at the hidden visit -4.0 %, the first visible record's own height and crown -2.7 %, the others' basal area, the plot's others, the canopy, the forest type, planted -1.8 %; all together (K4) -11 %: 0.135 (`cft` 0.124).
+  - The neighbours at the hidden visit were among `tra`'s inputs, but only inside a growth rate that is then inverted; what they tell is the size itself.
+  - No form reads the neighbours of the tree's own species on the subplot: the pooled subplot records carry no "same species as this tree" (the plot level has it, under `plotpool`, which the base does not use). That is a gain open to `cft` too.
+- **What follows, proposed and not registered until the user says so (am. 3):**
+  1. *After the first reading:* the rate network reads the tree's measured history as plain inputs (the two measured rates before with their flags, the last interval's length) and the height at the start; the level stays for what is left and for a tree without a measured interval; the share goes. Expected from the open: about 0.038 (T2 would be met).
+  2. *Before the first reading:* the size read from each hidden slot's state (the neighbours, with a same-species flag) and the tree's later rate, anchored at the first reading and taught by hidden sizes on practice copies (D93's predictive term, registered and built, never run). Expected from the open: between K4's 0.135 and `cft`'s 0.124.
+  3. *Later, small:* the tree's standing among the others as a covariate (0.8 %): it needs new tensors.
+
 ## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
 **Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
 
