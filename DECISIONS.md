@@ -2369,6 +2369,23 @@ What it says:
 - **Reading:** the forward design is settled (history as plain inputs carries the tree as well as the open reference does). What keeps `trh` out is not the form's first epochs but what training does to it afterwards, and a cost on E2 that the tree-rate forms share. An earlier epoch cannot be taken from this run: epoch 60 was the registered reading, and the checkpoint readings above were seen before any rule for stopping was fixed.
 - **Not decided.** Open ways on, none registered: (a) a stopping rule fixed in advance on quantities that do not read the held-aside records (the share of draws outside the box, the gap between the two bounds), then a fresh run read at the epoch the rule gives; (b) holding the latent scale (D101's switch fixed the proposal but cost `cft` 3.8 % of size; not tried on `trh`); (c) finding where the E2 cost of the tree-rate forms comes from before either.
 
+**D103, where the E2 cost of the tree-rate forms comes from (2026-11-20; user, on the three ways on after am. 3 measured: "go ahead" with the third). Read in the code and measured in the open; no model was changed.**
+- **Every form that carries the tree's growth outside the latent z pays on E2**, and no other form pays as much (epoch 60, three seeds, against `d92_cft`'s 0.0817): the nine `d92` forms -0.0002 to +0.0003; `d95` to `d97` +0.0004 to +0.0022; `tra` +0.0018, `d101b_hic` +0.0028, `d101b_hir` +0.0031, `trh` +0.0031, `d98_hir` +0.0058, `trm` +0.0068, `d98_hic` +0.0087. The smallest of them, `tra`, is the one that still read a departure from z.
+- **In the code:** E2 is the squared error of P(exists) one visit on, for a tree with at least two visible records. The probabilities of surviving, dying and being cut come from the decoder's state alone (`model.py`, `end = head[..., 2:5]`): the covariates, the subplot level and z. The diameter path, the tree effects (the level) and the measured history that `trh` gives its rate do not reach them. In `cft` the tree's growth has to pass through z to fit its readings, so the end's probabilities get it for free; in a tree-rate form it does not have to.
+- **In the open** (`nimiwae103_survival.py`: E2's own instances, 212,708 on 4,040 held plots, 22.8 % gone, the same count as the benchmark's; a boosted classification fitted on 742,562 instances of the fit plots, read by E2's measure):
+
+| line | squared error | against S1 |
+|---|---|---|
+| S0 the share of the fit plots | 0.1762 | +0.0846 |
+| S1 the conditions, the last visible record, the visit (nothing of the tree's growth) | 0.0916 | |
+| S2 with the number of records seen | 0.0914 | -0.0001 [-0.0003, 0.0000] |
+| S3 with the tree's last measured rate | 0.0889 | -0.0026 [-0.0029, -0.0024] |
+| S4 with the rate before it too | 0.0890 | -0.0025 [-0.0028, -0.0023] |
+
+  The gain is on the trees that are gone (0.283 to 0.270); on the trees that are there nothing changes (0.035). One measured rate carries it; the second adds nothing.
+- **Reading:** a tree's last measured growth is worth 0.0026 on E2's measure, which is the size of what the tree-rate forms lose (0.0018 to 0.0031 for the ones whose training held). That fits the suspicion and does not prove it: the open lines sit above the models' E2 (0.089 against 0.082), so the models read things these lines do not, and the test of the cause is a form whose end probabilities read the measured history.
+- **Proposed, not registered:** am. 4, the end's probabilities read the tree's measured history (the ten inputs `trh` already builds, none made from the interval's own end) through a small addition to the three logits, starting at 0. It would not touch the other thing that keeps `trh` out, the drift of its size error through training.
+
 ## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
 **Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
 
