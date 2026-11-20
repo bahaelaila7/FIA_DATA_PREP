@@ -2336,6 +2336,39 @@ What it says:
 - **Two epochs on the small frame (not a result):** the predictive score rises from -2.62 to -1.06; against the other forms trained as long: size error -33 % against `d92_cft`, -18 % against `trm`, -30 % against `tra`; E1 0.060 (`trm` 0.060, `tra` 0.235, `cft` 0.075); F 0.0473 (`tra` 0.0470). The red flag `tra` showed at this point (E1 0.235) is not there.
 - **Bundle (code only, 6.8 MB):** `nimiwae_r8/nimiwae70_gpu_d103d_code.tar` (md5 9f1f0094..., commit 7cade43; unpacked over the folder that holds the frame); to run: `PROBE=d103 bash run.sh cuda`, then `POST=d103 bash run.sh cuda` (`out/d103_trh_compare.json`, `out/d103_trh_turn.json`, `out/d102_compare.json`). An epoch costs about a third more than `tra`'s (the practice copies, and three evaluations of the rate for a step before the first reading).
 
+**D103 am. 3 measured (2026-11-20; `out/d103_trh`, epoch 60, three seeds; read from the watcher, copies in `nimiwae_r8/out_d103/`). `trh` meets both forecasting tests, the first form to do so, and is not adopted: the reading is not clean and E2 misses its bar. `d92_cft` stays.**
+
+| bar | result | |
+|---|---|---|
+| T1: F below B2 (0.0447) | F 0.0390, 12.6 % below | met |
+| T2: F at most 5 % above B3 (0.0376) | 3.7 % above [3.0, 4.5] (`tra`: 5.5 %, `trm`: 11.5 %) | met |
+| F below `d92_cr` (0.0443) | 11.9 % below; two visits ahead 0.0621 against B3's 0.0616 | met |
+| a clean reading | 9.4 % of the draws outside the flow's box (limit 5 %); the gap between the fit's and the monitor's bound 0.052 at epoch 24, 0.074 at 60 | missed |
+| E1 against `d92_cft` | 0.0421 against 0.0452: 6.8 % better [0.7, 12.7] | within, better |
+| E2 (bar +0.002) | 0.0848 against 0.0817: +0.0031 [0.0028, 0.0034] | missed |
+| E3 (bar +0.002) | +0.0004 | within |
+| G1 | 8.425 against 8.427 | within |
+| size (reported) | 0.1545 against 0.1271: 21.6 % worse [18.0, 25.5] | |
+
+- **Against what was expected:** F about 0.038 was expected and 0.0390 came; the size error was expected between 0.124 and 0.14 and came at 0.154.
+- **Against the other tree-rate forms** (same ruler): the back-cast failure of `tra` is gone (E1 0.042 against `tra`'s 0.311; size 0.154 against 0.400), and `trh` is better than `trm` on every measure (size 39 % lower, E1 37 % lower).
+- **The size error rises as training goes on.** The single-seed readings the trainer takes at its checkpoints (not the three-seed reading above, and not a registered reading):
+
+| epoch | 12 | 24 | 36 | 48 | 60 |
+|---|---|---|---|---|---|
+| `trh` size | 0.123 | 0.134 | 0.144 | 0.150 | 0.152 |
+| `trh` E1 | 0.034 | 0.036 | 0.038 | 0.038 | 0.040 |
+| `trh` E2 | 0.0862 | 0.0849 | 0.0845 | 0.0843 | 0.0844 |
+| `d92_cft` size | 0.139 | 0.133 | 0.131 | 0.129 | 0.129 |
+| `d92_cft` E1 | 0.049 | 0.046 | 0.045 | 0.044 | 0.043 |
+| `d92_cft` E2 | 0.0848 | 0.0827 | 0.0821 | 0.0816 | 0.0813 |
+
+  At epoch 12 `trh`'s size error and E1 are below `d92_cft`'s final ones; from there they drift up while the loss still falls (-1.28 at epoch 12, -1.61 at 60) and the prior's widest latent scale grows from 2.0 to 4.5. That is the pattern D98 am. 3 named (the latent scale running away), now on a form whose first epochs are good.
+- **E2 is above `d92_cft` at every epoch** (and for every tree-rate form: `tra` +0.0018, `trm` +0.0068), so stopping earlier would not bring it inside its bar; at epoch 12 it is further out.
+- **The base was trained without the predictive term** (as registered); that is part of the comparison.
+- **Reading:** the forward design is settled (history as plain inputs carries the tree as well as the open reference does). What keeps `trh` out is not the form's first epochs but what training does to it afterwards, and a cost on E2 that the tree-rate forms share. An earlier epoch cannot be taken from this run: epoch 60 was the registered reading, and the checkpoint readings above were seen before any rule for stopping was fixed.
+- **Not decided.** Open ways on, none registered: (a) a stopping rule fixed in advance on quantities that do not read the held-aside records (the share of draws outside the box, the gap between the two bounds), then a fresh run read at the epoch the rule gives; (b) holding the latent scale (D101's switch fixed the proposal but cost `cft` 3.8 % of size; not tried on `trh`); (c) finding where the E2 cost of the tree-rate forms comes from before either.
+
 ## D102 — A forecasting test as the yardstick for growth forms (user, 2026-11-18: "cft is not a good model, it's a loose one that just adjusts the rates to connect two measurements. it learns nothing about the tree. same for cr."; on the proposal to define a test a loose model cannot pass and register it as the yardstick before anything else is built: "yes"; recorded before any code and before any number)
 **Why.** In `cr` the rate and the ceiling's excess, in `cft` the target and the speed, are read afresh from the decoder's state at every visit (`nimiwae/growth.py`: `ChapmanRichards`, `TimeCell`). Nothing in either is a property of the tree held across intervals. Every form that took freedom away scored worse on the size benchmark (one regime for life +21 %, D95; one ceiling per tree, D97; one rate per tree +55 %, D98 / D101), and the bar "no harm on size against `cft`" therefore made the loosest model the yardstick. No test so far asks what a model that only connects a tree's measurements cannot do.
 
