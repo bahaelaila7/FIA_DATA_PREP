@@ -2105,6 +2105,54 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D104 — The climate at the plot (PRISM rasters over a half-mile disc) beside the ecoregion's (user, 2026-12-04: "hmm, I think we need to redo NIMIWAE with this climate data (adding it, not replacing the current)"; then: "prepare a new bundle for NIMIWAE that incorporates this disc data."; recorded before any code)
+
+**Why.** The model's climate is its L4 ecoregion's (D51): three anomalies per slot and three normals per tree, from yearly ecoregion means. The monthly PRISM rasters are now read at every plot (CONV C20: mean over the half-mile disc around the public coordinates, `prism_at_plots.duckdb`, extraction version 4). CONV C22 measured how much of the disc's variance the ecoregion carries: interval anomalies 0.89 (precipitation), 0.88 to 0.90 (temperature), 0.69 to 0.73 (vapour pressure deficit); normals 0.84 to 0.90 (temperature), 0.57 to 0.66 (precipitation). What the disc adds lies in the normals inside an ecoregion and in the vapour demand of an interval. The user's ruling: added beside the ecoregion's inputs, which stay as they are.
+
+**Checked before this entry** (frame `d92` against the file; a look, no decision number): all 36,313 plots of the frame are in the file by natural key; every visit lies inside its plot's months, with the 12 months before every first slot; no interval of a tree starts before the file does. Four plots lie partly off the raster (Georgia coast, TRAIN): three have values from the cells they have, one (13-1-179-144, 15 rows) has none.
+
+**The frame `d104`** (`nimiwae104_frame.py`: `d92` plus columns; every row, the order of the rows and every column of `d92` unchanged, asserted). The window of a slot is the months from the month after the tree's previous slot to the slot's own month; a tree's first slot: the 12 months ending at its month (what the file holds before a plot's first visit; D51's first slot takes five years, and keeps doing so). An anomaly is against the plot's own normal of the same calendar months (1991 to 2020), so a window that is not whole years carries no season.
+
+| column | what |
+|---|---|
+| `dc_months` | months in the window |
+| `dc_tm_anom` | mean of (tmean - normal), °C |
+| `dc_pp_anom` | sum of ppt / sum of normal ppt - 1 |
+| `dc_vp_anom` | mean of (vpdmax - normal), hPa |
+| `dc_pp_low` | the driest 12 months that end inside the window: the lowest (sum of ppt / sum of normal - 1) |
+| `dc_vp_high` | the 12 months of highest vapour demand that end inside the window: the highest mean of (vpdmax - normal), hPa |
+| `dc_tm_n`, `dc_pp_n`, `dc_vp_n` | the plot's normal year: mean tmean, total ppt, mean vpdmax (the disc's counterparts of `tm_n`, `pp_n`, `vp_n`) |
+| `dc_tn_cold`, `dc_tx_warm` | tmin of the coldest calendar month, tmax of the warmest |
+| `dc_pp_season` | normal ppt of March to October |
+| `dc_ok` | the plot has values; false: every `dc_` number is NULL |
+
+The 12 months that end inside a later slot's window reach up to 11 months into the interval before; at a first slot there is one such year, the window itself. The spread inside the disc (`_sd` of the file) is not carried: at the median plot it is 0.04 °C.
+
+**The frame rule `disc`** (`--disc 1`; off by default, so every earlier run, the verifier and the reference of D99 see what they saw):
+- five channels join the covariates after all others (the three anomalies, the driest year, the year of highest demand), each divided as its ecoregion counterpart is (0.5 °C, 0.1, 0.5 hPa); no value: 0;
+- seven numbers join a tree's statics (`disc_normals`: the six normals, standardised on the fitting rows as `tm_n` is, and 1 where the plot has no value), read by the encoder's and the prior's statics alike.
+Nothing else of the model changes: no new latent, no new loss term. The inputs are measured, so they enter as plain inputs.
+
+**What is trained.** One arm, `d104_cft`: the adopted setup (`d92_cft`: its frame rules, growth `cft`, fold 0, 60 epochs, K and seed as it) with `--disc 1`, on `d104`. The base and reference is `d92_cft` as it stands on the GPU machine: `d104` has `d92`'s rows, so the scored instances pair. `D104_SEED=1` trains the arm a second time with another seed (`d104_cft_s1`); where it is there, its difference from the first is reported: what two trainings of one setup differ by.
+
+**Bars and readings, before any code.**
+- G0, before any run: with the rule off `nimiwae_golden.py diff` is clean and the verifier, the port tests, the 40 equivalence configurations and the self-tests hold on `d92`; on `d104` the same hold, the equivalence also with the rule on (PyTorch = JAX), and `tests/nimiwae_d104.py` holds (the channels and statics equal a recomputation from the file by another route; rule off: the tensors of `d104` equal those of `d92`; every new input reaches the loss with a gradient).
+- R1, no harm against `d92_cft` on the D91 ruler (the 95th percentile of arm - base at most +0.002 Brier on E1, E2, E3, +1 % on the size error, +0.05 yr on G1).
+- R2, a gain: the 95th percentile of arm - base below 0 on E1, E2, E3 or the size error. Reported for each, with G1.
+- R3, reported: the forecasting test of D102 (F one visit ahead) of the arm and the base against the open lines B2 and B3.
+- R4, a clean reading: `nimiwae98_turn.py` on every checkpoint, as D101.
+- The rule: `adopt` the arm if R1 holds, one of R2 holds and R4 is clean; R1 holds and no gain: `no_gain`, the ecoregion's climate is enough for this model and `d92_cft` stays; a bar of R1 missed: not adopted. One training against one training: the plot bootstrap does not hold what two trainings differ by, so a gain is the user's to accept; the second seed is the measure of it.
+- Expected, said before the run: small. The model reads the tree's own records and its neighbours'; the ecoregion already carries most of an interval's weather.
+
+**Options at the decision points** (the first of each is taken):
+1. *What of the disc.* The ecoregion's three anomalies and three normals at the disc, plus the driest year, the year of highest demand and three more normals / those six mirrored inputs alone (leaves out what only monthly data can say: one dry year inside a five-year interval) / the months themselves through an encoder of their own (a new model part, not "adding the data").
+2. *The first slot's window.* The 12 months the file holds / five years as D51, by an extraction with `prepare_request.py --lead-months 60` on the server (about 20 minutes there and a new file; a first slot ends no interval, and the ecoregion's channel still carries the five years).
+3. *Windows.* The interval's months, month-matched normals / calendar years as D51 (throws the months away).
+4. *Arms.* The adopted form with the rule / also `trh` (not adopted, D103 am. 3) / the disc in place of the ecoregion's (the user: adding, not replacing).
+5. *The bundle.* With its data (the frame is new: `data.md5` changes; about 250 MB) / code only with the frame script and the 327 MB file sent along (two files to keep in step).
+
+**What it does not do.** The disc sits on the public coordinates: moved by up to half a mile for most plots (the disc's radius), up to a mile for some, and swapped inside the county for up to a fifth of the private ones, whose disc is another plot's place. TEST plots carry the columns as they carry the ecoregion's; nothing of TEST is scored or goes to a product.
+
 ## D103 — A growth level per tree, on a path that starts every interval at the last reading (user, 2026-11-18, on the proposal after D102 measured, "a rate that belongs to the tree, and each interval free to depart from it a little; the path passes through the measurements; write that up as the next decision, with the forecast test as its bar, before building anything?": "yes, register it and build it"; the form was measured in the open before this entry, and the bars are written before any model code)
 
 **Why.** D102 measured: the free forms (`cr`, `cft`) forecast as the conditions alone do, and the forms with one rate per tree (`hir`, `hic`) forecast worse than the tree's own last rate, because every reading is taken as noise around one curve from the first slot.
