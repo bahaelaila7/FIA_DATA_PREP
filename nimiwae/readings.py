@@ -356,7 +356,6 @@ EVENTS_TRIED = {'cutting on the whole subplot (treatment 10)': (0, 1.0), 'fire o
 
 
 @torch.no_grad()
-@torch.no_grad()
 def tree_rate_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256):
     """D103 (trm): what the form learned. scales: over trees, the level's spread (log rate), the reading's noise (in) and departure (a
     share of the inches grown), and the reading's degrees of freedom. tree_effects: the posterior sd (prior 1) and the sd across trees of
@@ -391,6 +390,7 @@ def tree_rate_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256
                 tree_effects=_effect_summary(effect, effect_sd, ('level', 'height')), level_by_intervals=by_intervals, share=dict(n=int(len(share)), **(quantiles(share) or {})))
 
 
+@torch.no_grad()
 def tree_prior_readings(model, held, n_trees=20000, K=100, seed=0, batch_size=256):
     """population: what the conditions give (the rate and slowdown, or the cell's rates at its start and target and its relaxation; the
     fade; the height curve). caps: the share of trees whose tree-effect spread, response-strength spread or height-offset spread is within

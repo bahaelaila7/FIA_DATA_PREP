@@ -388,3 +388,41 @@ def compare101(out, base=None, epoch=60):
     if result['control_against_base']['harmed_bars']: result['control_harmed'] = 'd101b_cft misses a no-harm bar against the base: the user decides before the arms are read (G2)'
     runs.write(result, 'd101_compare.json')
 
+
+
+def compare104(out, base=None, epoch=60):
+    """D104: d104_cft (the adopted setup with the climate at the plot beside the ecoregion's) against the base (d92_cft) on the D91 ruler.
+    R1: no harm. R2: a gain, the 95th percentile of arm - base below 0 on E1, E2, E3 or the size error. R3, reported: the forecasting test
+    (out/d104_forecast.json, made by --compare102 --cmp-name d104_forecast.json with the base as its reference). R4: a clean reading
+    (out/d104_turn.json, D101's bar G1). `verdict`: 'adopt' (R1, a gain and a clean reading), 'no_gain' (R1 and no gain: the ecoregion's
+    climate is enough for this model), else 'not_adopted'; `adopt`: the run that goes on. One training against one training: the plot
+    bootstrap does not hold what two trainings differ by. `seed_spread`, where the arm's second seed (d104_cft_s1) is rescored: the
+    second against the first, and whether each of the arm's differences from the base is larger than that."""
+    runs, base, arm, second = Runs(out, epoch), base or 'd92_cft', 'd104_cft', 'd104_cft_s1'
+    assert runs.has(base) and runs.has(arm), f'{base} and {arm} must be rescored (rows91_e{epoch}.parquet)'
+    x = runs.against(base, arm, 'base')
+    m = runs.measures(base, arm, x)
+    harmed, gains = harmed_bars(m), gains_on(m, BENCHMARKS)
+    turn, forecast = f'{out}/d104_turn.json', f'{out}/d104_forecast.json'
+    clean = json.load(open(turn))['clean'].get(arm) if os.path.exists(turn) else None
+    result = dict(epoch=epoch, bars=BARS, base=base, arm=arm, no_harm=not harmed, harmed_bars=harmed, gains=gains, gain=bool(any(gains.values())), clean=clean, measures=m,
+                  size_error=m['size']['arm'], size_cost=m['size']['ratio'], size_by_distance=runs.size_by_distance(arm, x, 'base'),
+                  instances_both=int(len(x)), instances_base=int(len(runs.rows(base))))
+    if os.path.exists(forecast):                                        # R3
+        read = json.load(open(forecast))
+        if read['reference'] == base and base in read['runs'] and arm in read['runs'] and 'not_scoreable' not in read['runs'][arm] and 'not_scoreable' not in read['runs'][base]:
+            one = read['runs'][arm]['hide_1']
+            result['forecast'] = dict(lines_F=read['lines_F']['hide_1'], base_F=read['runs'][base]['hide_1']['F'], arm_F=one['F'], arm_against_base=one['against_run'],
+                                      arm_against_lines={line: one['against'][line] for line in ('b2', 'b3')}, carries_the_tree=one['carries_the_tree'])
+    if runs.has(second):                                                # what two trainings of one setup differ by
+        spread = runs.measures(arm, second, runs.against(arm, second, 'first seed'))
+        size = lambda measure, b: abs(measure[b]['ratio' if b == 'size' else 'diff'])
+        result['seed_spread'] = dict(second=second, second_against_first=spread, second_against_base=runs.measures(base, second, runs.against(base, second, 'base')),
+                                     arm_differs_by_more={b: bool(size(m, b) > size(spread, b)) for b in BAR_OF if b in m and b in spread})
+    is_clean = bool(clean and clean.get('clean'))
+    result['verdict'] = 'adopt' if not harmed and result['gain'] and is_clean else 'no_gain' if not harmed and not result['gain'] else 'not_adopted'
+    result['adopt'] = arm if result['verdict'] == 'adopt' else base
+    result['why'] = [text for text, said in ((f'no-harm bars missed against {base}: {harmed}', bool(harmed)), ('no gain on E1, E2, E3 or the size error', not result['gain']),
+                                             ('the run is not a clean reading' if clean else 'no checkpoint readings (out/d104_turn.json)', not is_clean)) if said]
+    result['note'] = 'one training against one training: a gain is the user\'s to accept; the second seed (D104_SEED=1) measures what two trainings differ by'
+    runs.write(result, 'd104_compare.json')

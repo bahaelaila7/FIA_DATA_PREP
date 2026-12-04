@@ -2,7 +2,7 @@
 with it under vocabulary['frame'], so every later build of that run follows the same rules."""
 from typing import NamedTuple
 
-RULE_NAMES = ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool', 'evt', 'trig', 'ceil', 'hier')   # as saved and as on the command line
+RULE_NAMES = ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool', 'evt', 'trig', 'ceil', 'hier', 'disc')   # as saved and as on the command line
 
 
 class FrameRules(NamedTuple):
@@ -16,6 +16,7 @@ class FrameRules(NamedTuple):
     disturbance_trigger: bool   # trig (D96): the forms with a disturbance latent
     reference_sizes: bool   # ceil (D97): every tree carries its species' reference size
     tree_prior: bool        # hier (D98): the forms with a prior over trees
+    disc_climate: bool      # disc (D104): the climate at the plot joins the covariates and the statics, beside the ecoregion's
 
     @property
     def event_features(self):

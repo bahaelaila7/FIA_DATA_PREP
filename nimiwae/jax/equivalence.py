@@ -197,6 +197,11 @@ def main(data, only=None):
         if 'ev_d_yr' in rows.columns:
             b, v = built(dict(P, evyr=True))
             for form in ('crx', 'cfcx', 'cftx'): run(f'growth {form} + event years ({b["covariates"].shape[-1]} covariates)', v, b, growth=form)
+        if 'dc_tm_anom' in rows.columns:                 # D104: the climate at the plot, in the covariates and in the statics
+            b, v = built(dict(P, disc=True))
+            for form, q in (('flex', 'gauss'), ('cft', 'flow')): run(f'growth {form}, q {q} + the climate at the plot ({b["covariates"].shape[-1]} covariates, {b["disc_normals"].shape[-1]} normals)', v, b, growth=form, q=q)
+            b, v = built(dict(P, disc=True, hier=True))
+            run('growth trh + the climate at the plot', v, b, growth='trh')
         for label, (b, v), form, options in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd', {}), ('with the plot level', built(dict(P, plotpool=True)), 'flex', {}),
                                              ('with D101 (cft)', built(P), 'cft', D101), ('with growth trm', built(dict(P, hier=True)), 'trm', {}), ('with growth tra', built(dict(P, hier=True)), 'tra', {}), ('with growth trb', built(dict(P, hier=True)), 'trb', {}), ('with growth trh', built(dict(P, hier=True)), 'trh', {})):
             if only and only not in label: continue

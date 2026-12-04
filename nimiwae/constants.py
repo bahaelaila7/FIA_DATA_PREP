@@ -46,6 +46,12 @@ NEIGHBOUR_FATE_COLUMNS = [f'nf_{g}_{level}' for level in ('s', 't') for g in NEI
 # D92 am. 3: the recorded disturbance / treatment years (crew estimates, never a date) as the position of the year's middle in the interval
 EVENT_YEAR_COLUMNS = ['ev_d_yr', 'ev_d_cont', 'ev_t_yr']
 N_EVENT_YEAR_CHANNELS = 5
+# D104: the climate at the plot (monthly PRISM rasters over the half-mile disc around the public coordinates; nimiwae104_frame.py), beside
+# the ecoregion's. Per slot: frame column -> what it is divided by (a spread near 1 on the fitting rows). Per tree: the plot's normals,
+# standardised on the fitting rows, and one number that says the plot has no value
+DISC_CHANNELS = {'dc_tm_anom': 0.5, 'dc_pp_anom': 0.1, 'dc_vp_anom': 1.0, 'dc_pp_low': 0.2, 'dc_vp_high': 2.0}
+DISC_NORMAL_COLUMNS = ('dc_tm_n', 'dc_pp_n', 'dc_vp_n', 'dc_tn_cold', 'dc_tx_warm', 'dc_pp_season')
+N_DISC_CHANNELS, N_DISC_NORMALS = len(DISC_CHANNELS), len(DISC_NORMAL_COLUMNS) + 1
 # D96: the recorded events of an interval: treatment shares, disturbance shares but code 60, neighbour-fate shares at both levels
 N_EVENT_FEATURES = len(TREATMENT_CODES) + len(DISTURBANCE_CODES) - 1 + 2 * len(NEIGHBOUR_FATE_GROUPS)
 EVENT_FLAG_MIN_NEIGHBOURS, EVENT_FLAG_LOSS = 4, 0.25   # D95: an event = at least 4 neighbours with an outcome, 25 % of them dead or cut

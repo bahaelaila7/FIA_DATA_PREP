@@ -107,9 +107,10 @@ def _strata(pairs, column):
             for interval, part in pairs.groupby(bins, observed=True)}
 
 
-def compare(out, lines_path, runs, epoch=60, reference='d92_cft'):
+def compare(out, lines_path, runs, epoch=60, reference='d92_cft', name=None):
     """every run of `runs` that is rescored (rows102_e{epoch}.parquet), per hide: F, its paired differences against the reference lines and
-    against `reference`, the strata, and the two criteria (hide 1) -> out/d102_compare.json (an epoch other than 60: d102_e{epoch}_compare.json)"""
+    against `reference`, the strata, and the two criteria (hide 1) -> out/d102_compare.json (an epoch other than 60: d102_e{epoch}_compare.json;
+    name: that file instead, for a reading that must not replace the one of D102)"""
     lines = pd.read_parquet(lines_path)
     rng, result, losses = np.random.default_rng(0), dict(epoch=epoch, lines=LINES, margin=KNOWS_MARGIN, reference=reference, runs={}), {}
     for run in runs:
@@ -139,7 +140,7 @@ def compare(out, lines_path, runs, epoch=60, reference='d92_cft'):
             result['runs'][run][f'hide_{hide}'] = entry
     first = next(iter(losses.values()))
     result['lines_F'] = {f'hide_{hide}': {name: float(part[f'loss_{name}'].mean()) for name in LINES} for hide, part in first.groupby('hide')}
-    json.dump(result, open(f'{out}/d102_compare.json' if epoch == 60 else f'{out}/d102_e{epoch}_compare.json', 'w'), indent=1, default=float)      # another checkpoint: its own file
+    json.dump(result, open(f'{out}/{name}' if name else f'{out}/d102_compare.json' if epoch == 60 else f'{out}/d102_e{epoch}_compare.json', 'w'), indent=1, default=float)      # another checkpoint: its own file
     for run, entries in result['runs'].items():
         e = entries.get('hide_1')
         if e: print(f'{run:12s} F {e["F"]:.4f} | against B1 {e["against"]["b1"]["ratio"]:+.3f}, B2 {e["against"]["b2"]["ratio"]:+.3f} [{e["against"]["b2"]["ratio_p05"]:+.3f}, {e["against"]["b2"]["ratio_p95"]:+.3f}], '

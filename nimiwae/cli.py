@@ -4,7 +4,7 @@
                   trains (nimiwae/jax/train.py), tracks the bound on held-aside plots, scores every checkpoint; the same command resumes
     rescoring     --data DATA --rescore91 OUT/RUN     instance rows of every benchmark on all held plots, 3 scoring seeds, and the readings
                   --data DATA --rescore93 OUT/RUN     the same on the held and the VAL plots, with the design check (the D93 ruler)
-    comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98 | --compare101 --ref101 RUN | --compare102 --lines FILE --arms a,b [--ref102 RUN] | --compare103 --ref103 RUN [--arms d103_tra]
+    comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98 | --compare101 --ref101 RUN | --compare104 --ref104 RUN | --compare102 --lines FILE --arms a,b [--ref102 RUN] | --compare103 --ref103 RUN [--arms d103_tra]
     --selftest
 
 What was decided before D91 (the comparisons of D74 - D90, their rescorings, --summary) and training with the PyTorch trainer are handed,
@@ -49,21 +49,22 @@ def parser():
     flag('--d90', help='frame rule: sized closures are measurements; the graduation cutoff'); flag('--nbfate', help='frame rule: the neighbour-fate channels')
     flag('--pool', help='frame rule: the subplot level'); flag('--nohand', help='frame rule: no hand-built neighbour covariates (needs --pool)')
     flag('--plotpool', help='frame rule: the plot\'s other subplots (needs --pool)'); flag('--evyr', help='frame rule: the recorded event years (needs the d92 frame)')
+    flag('--disc', help='frame rule: the climate at the plot beside the ecoregion\'s (D104; needs the d104 frame)')
     flag('--evt', help='frame rule: the event flag (the forms cre / cfe)'); flag('--trig', help='frame rule: the recorded event features (the forms with the disturbance latent)')
     flag('--pred', help='D93: the predictive term on practice copies of microplot lineages')
     flag('--d101', help='D101: the proposal in the prior\'s coordinates, and variance limits that pass a gradient')
     # rescoring and comparisons
     p.add_argument('--rescore91'); p.add_argument('--rescore93'); p.add_argument('--compare-epoch', type=int, default=None); p.add_argument('--handle-trees', type=int, default=20000)
-    for decision in (91, 92, 93, 95, 96, 97, 98, 101, 102, 103): p.add_argument(f'--compare{decision}', action='store_true')
+    for decision in (91, 92, 93, 95, 96, 97, 98, 101, 102, 103, 104): p.add_argument(f'--compare{decision}', action='store_true')
     p.add_argument('--rescore102'); p.add_argument('--lines102', action='store_true'); p.add_argument('--lines', help='D102: the reference lines made by --lines102')
-    for option in ('--ref92', '--ref93', '--ref95', '--ref96-cr', '--ref96-cf', '--ref97-cr', '--ref97-cf', '--ref98', '--ref101', '--ref102', '--ref103', '--arms', '--cmp-name'): p.add_argument(option)
+    for option in ('--ref92', '--ref93', '--ref95', '--ref96-cr', '--ref96-cf', '--ref97-cr', '--ref97-cf', '--ref98', '--ref101', '--ref102', '--ref103', '--ref104', '--arms', '--cmp-name'): p.add_argument(option)
     p.add_argument('--selftest', action='store_true')
     return p
 
 
 def frame_of(a):
     """the frame rules of a run, as its record keeps them: only those that are on"""
-    wanted = (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr), ('plotpool', a.plotpool), ('evt', a.evt), ('trig', a.trig),
+    wanted = (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr), ('plotpool', a.plotpool), ('evt', a.evt), ('trig', a.trig), ('disc', a.disc),
               ('ceil', a.growth in CEILING_FORMS), ('hier', a.growth in TREE_PRIOR_FORMS + TREE_RATE_FORMS))        # the last two follow the form
     return {rule: True for rule, on in wanted if on}
 
@@ -337,9 +338,10 @@ def main(arguments=None):
     if a.selftest: selftest()
     elif a.rescore102: rescore102(a)
     elif a.lines102: lines102(a)
-    elif a.compare102: forecast.compare(a.out, a.lines, [run for run in (a.arms or '').split(',') if run], epoch, a.ref102 or 'd92_cft')
+    elif a.compare102: forecast.compare(a.out, a.lines, [run for run in (a.arms or '').split(',') if run], epoch, a.ref102 or 'd92_cft', a.cmp_name)
     elif a.compare103: compare.compare103(a.out, a.ref103, epoch, a.arms or None)
     elif a.compare101: compare.compare101(a.out, a.ref101, epoch)
+    elif a.compare104: compare.compare104(a.out, a.ref104, epoch)
     elif a.compare98: compare.compare98(a.out, a.ref98, epoch)
     elif a.compare97: compare.compare97(a.out, a.ref97_cr, a.ref97_cf, epoch)
     elif a.compare96: compare.compare96(a.out, a.ref96_cr, a.ref96_cf, epoch)
