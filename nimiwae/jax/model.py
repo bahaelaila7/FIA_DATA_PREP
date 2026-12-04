@@ -10,7 +10,7 @@ from .flow import CondFlow
 from .growth import make_growth, Disturbance
 from .layers import Chain, Transformer, gelu, linear
 from ..constants import (MAX_SLOTS, LATENT_DIM, COVARIATES, DAMAGE_GROUPS, N_RECORD_SUMMARIES, EVIDENCE, ABSENCE, SOIL_COLUMNS, RECORD_FEATURES,
-                         NEIGHBOUR_FATE_COLUMNS, N_EVENT_YEAR_CHANNELS, EXISTENCE_STEEPNESS, BIRTH_STEEPNESS, IMPOSSIBLE, LABEL_ERROR_MAX, ANCHOR_SD,
+                         NEIGHBOUR_FATE_COLUMNS, N_EVENT_YEAR_CHANNELS, N_DISC_NORMALS, EXISTENCE_STEEPNESS, BIRTH_STEEPNESS, IMPOSSIBLE, LABEL_ERROR_MAX, ANCHOR_SD,
                          HEIGHT_T_DF, AGE_PRIOR_DEFAULT, YEAR_CHANNEL)
 from ..model import LOG_SQRT_2PI, N_ENCODER_CHANNELS, N_ENCODER_DAMAGE, N_DECODER_OUTPUTS
 
@@ -40,18 +40,20 @@ def frozen(module):
 
 
 class Statics(nnx.Module):
-    def __init__(self, sizes, width, record_summaries, age_prior, *, rngs):
+    def __init__(self, sizes, width, record_summaries, age_prior, disc_normals=False, *, rngs):
         n_group, n_ecoregion, n_major, n_forest_type, n_species = sizes
         dims = [(n_group + 1, 8), (n_ecoregion + 1, 4), (n_major + 1, 2), (n_forest_type + 1, 4), (8, 3), (50, 3), (n_species + 1, 8)]
         self.embeddings = nnx.List([nnx.Embed(n, d, rngs=rngs) for n, d in dims])
-        self.record_summaries, self.age_prior = record_summaries, age_prior
-        self.output = linear(sum(d for _, d in dims) + 9 + len(SOIL_COLUMNS) + (N_RECORD_SUMMARIES if record_summaries else 0) + (2 if age_prior else 0), width, rngs)
+        self.record_summaries, self.age_prior, self.disc_normals = record_summaries, age_prior, disc_normals
+        self.output = linear(sum(d for _, d in dims) + 9 + len(SOIL_COLUMNS) + (N_RECORD_SUMMARIES if record_summaries else 0) + (2 if age_prior else 0)
+                             + (N_DISC_NORMALS if disc_normals else 0), width, rngs)
 
     def __call__(self, batch):
         codes = ('species_group', 'ecoregion', 'major_group', 'forest_type', 'site_class', 'physiography', 'species')
         parts = [embedding(batch[name]) for embedding, name in zip(self.embeddings, codes)] + [batch['site_numbers'], batch['soil']]
         if self.age_prior: parts.append(jnp.stack([batch['age_prior_mean'] + batch['age_prior_shift'] - AGE_PRIOR_DEFAULT[0], batch['age_prior_sd'] * batch['age_prior_sd_factor']], -1))
         if self.record_summaries: parts.append(batch['record_summaries'])
+        if self.disc_normals: parts.append(batch['disc_normals'])                # D104
         return self.output(jnp.concatenate(parts, -1))
 
 
@@ -91,14 +93,14 @@ def soft_limit(x, low, high):
 
 
 class TreeModel(nnx.Module):
-    def __init__(self, sizes, n_covariates, age, q, flow_config, height, growth, subplot_level, plot_level, width=64, prior_frame=False, soft_limits=False, *, rngs):
+    def __init__(self, sizes, n_covariates, age, q, flow_config, height, growth, subplot_level, plot_level, width=64, prior_frame=False, soft_limits=False, disc_normals=False, *, rngs):
         self.age, self.q_family, self.height, self.width = age, q, height, width
         self.prior_frame, self.soft_limits = prior_frame, soft_limits                                # D101
-        self.encoder_statics = Statics(sizes, width, True, age, rngs=rngs)
+        self.encoder_statics = Statics(sizes, width, True, age, disc_normals, rngs=rngs)
         self.reconcile_embedding, self.crown_class_embedding = nnx.Embed(10, 4, rngs=rngs), nnx.Embed(6, 3, rngs=rngs)
         self.encoder_input = linear(n_covariates + N_ENCODER_CHANNELS + 4 + 3 + N_ENCODER_DAMAGE, width, rngs)
         self.encoder, self.encoder_head = Transformer(width, rngs=rngs), linear(width, 2 * LATENT_DIM, rngs)
-        self.prior_statics = Statics(sizes, width, False, False, rngs=rngs)
+        self.prior_statics = Statics(sizes, width, False, False, disc_normals, rngs=rngs)
         self.prior_head = Chain((width, width, 2 * LATENT_DIM), rngs=rngs)
         self.decoder_covariates, self.decoder_latent = linear(n_covariates, width, rngs), linear(LATENT_DIM, width, rngs)
         self.decoder, self.decoder_head = Transformer(width, rngs=rngs), linear(width, N_DECODER_OUTPUTS, rngs)

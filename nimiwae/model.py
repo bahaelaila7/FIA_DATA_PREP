@@ -21,7 +21,7 @@ from .calibration import age_scale, repeated_miss_keep
 from .growth import make_growth, Disturbance
 from .rules import frame_rules
 from .constants import (MAX_SLOTS, LATENT_DIM, COVARIATES, DAMAGE_GROUPS, N_RECORD_SUMMARIES, EVIDENCE, ABSENCE, SOIL_COLUMNS, RECORD_FEATURES,
-                        NEIGHBOUR_FATE_COLUMNS, N_EVENT_YEAR_CHANNELS, EXISTENCE_STEEPNESS, BIRTH_STEEPNESS, IMPOSSIBLE, LABEL_ERROR_MAX, ANCHOR_SD,
+                        NEIGHBOUR_FATE_COLUMNS, N_EVENT_YEAR_CHANNELS, N_DISC_CHANNELS, N_DISC_NORMALS, EXISTENCE_STEEPNESS, BIRTH_STEEPNESS, IMPOSSIBLE, LABEL_ERROR_MAX, ANCHOR_SD,
                         HEIGHT_T_DF, AGE_PRIOR_DEFAULT, YEAR_CHANNEL, ARCHITECTURE_DEFAULT, FLOW_DEFAULT)
 
 LOG_SQRT_2PI = 0.5 * math.log(2 * math.pi)
@@ -69,15 +69,16 @@ def padding(batch, with_token=False):
 class Statics(nn.Module):
     """A tree's statics as one token: species, ecoregion, site, climate normals, soil. record_summaries: the tree's own record summaries
     (they leak its survival, D55 am. 4): the encoder only. age_prior: the age prior the model uses, so the encoder knows how close a tree
-    sits to its birth limits."""
+    sits to its birth limits. disc_normals (D104): the normals of the climate at the plot."""
 
-    def __init__(self, sizes, width, record_summaries, age_prior):
+    def __init__(self, sizes, width, record_summaries, age_prior, disc_normals=False):
         super().__init__()
         n_group, n_ecoregion, n_major, n_forest_type, n_species = sizes
-        self.record_summaries, self.age_prior = record_summaries, age_prior
+        self.record_summaries, self.age_prior, self.disc_normals = record_summaries, age_prior, disc_normals
         self.embeddings = nn.ModuleList([nn.Embedding(n_group + 1, 8), nn.Embedding(n_ecoregion + 1, 4), nn.Embedding(n_major + 1, 2), nn.Embedding(n_forest_type + 1, 4),
                                          nn.Embedding(8, 3), nn.Embedding(50, 3), nn.Embedding(n_species + 1, 8)])        # unseen codes: 0
-        self.output = nn.Linear(8 + 4 + 2 + 4 + 3 + 3 + 8 + 9 + len(SOIL_COLUMNS) + (N_RECORD_SUMMARIES if record_summaries else 0) + (2 if age_prior else 0), width)
+        self.output = nn.Linear(8 + 4 + 2 + 4 + 3 + 3 + 8 + 9 + len(SOIL_COLUMNS) + (N_RECORD_SUMMARIES if record_summaries else 0) + (2 if age_prior else 0)
+                                + (N_DISC_NORMALS if disc_normals else 0), width)
 
     def forward(self, batch):
         codes = ('species_group', 'ecoregion', 'major_group', 'forest_type', 'site_class', 'physiography', 'species')
@@ -85,6 +86,7 @@ class Statics(nn.Module):
         if self.age_prior: parts.append(torch.stack([batch['age_prior_mean'] + batch['age_prior_shift'] - AGE_PRIOR_DEFAULT[0],
                                                      batch['age_prior_sd'] * batch['age_prior_sd_factor']], -1))
         if self.record_summaries: parts.append(batch['record_summaries'])
+        if self.disc_normals: parts.append(batch['disc_normals'])
         return self.output(torch.cat(parts, -1))
 
 
@@ -145,14 +147,14 @@ class TreeModel(nn.Module):
         self.age, self.q_family, self.height, self.censor, self.growth_name, self.width = age, q, height, censor, growth, width
         self.subplot_level = rules.subplot_level
         self.event_years, self.event_year_channel = rules.event_years, len(COVARIATES) + (len(NEIGHBOUR_FATE_COLUMNS) if rules.neighbour_fates else 0)   # where the D92 channels start
-        n_covariates = self.event_year_channel + (N_EVENT_YEAR_CHANNELS if rules.event_years else 0)
+        n_covariates = self.event_year_channel + (N_EVENT_YEAR_CHANNELS if rules.event_years else 0) + (N_DISC_CHANNELS if rules.disc_climate else 0)   # D104: the last channels
         # encoder
-        self.encoder_statics = Statics(sizes, width, record_summaries=True, age_prior=age)
+        self.encoder_statics = Statics(sizes, width, record_summaries=True, age_prior=age, disc_normals=rules.disc_climate)
         self.reconcile_embedding, self.crown_class_embedding = nn.Embedding(10, 4), nn.Embedding(6, 3)
         self.encoder_input = nn.Linear(n_covariates + N_ENCODER_CHANNELS + 4 + 3 + N_ENCODER_DAMAGE, width)
         self.encoder, self.encoder_head = transformer(width, layers), nn.Linear(width, 2 * LATENT_DIM)
         # prior and decoder
-        self.prior_statics = Statics(sizes, width, record_summaries=False, age_prior=False)
+        self.prior_statics = Statics(sizes, width, record_summaries=False, age_prior=False, disc_normals=rules.disc_climate)
         self.prior_head = nn.Sequential(nn.Linear(width, width), nn.GELU(), nn.Linear(width, 2 * LATENT_DIM))
         self.decoder_covariates, self.decoder_latent = nn.Linear(n_covariates, width), nn.Linear(LATENT_DIM, width)
         self.decoder, self.decoder_head = transformer(width, layers), nn.Linear(width, N_DECODER_OUTPUTS)

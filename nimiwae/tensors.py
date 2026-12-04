@@ -9,7 +9,7 @@ import numpy as np, pandas as pd, torch
 from . import records, calibration
 from .rules import RULE_NAMES, frame_rules, check_rules
 from .constants import (MAX_SLOTS, TREE_KEY, HALF_UNIT, NORMALISED_COLUMNS, TREATMENT_CODES, DISTURBANCE_CODES, COVARIATES, HAND_BUILT_NEIGHBOUR_COVARIATES,
-                        DAMAGE_GROUPS, EVIDENCE, ABSENCE, CUT_FATES, SOIL_COLUMNS, NEIGHBOUR_FATE_GROUPS, NEIGHBOUR_FATE_COLUMNS, EVENT_YEAR_COLUMNS,
+                        DAMAGE_GROUPS, EVIDENCE, ABSENCE, CUT_FATES, SOIL_COLUMNS, NEIGHBOUR_FATE_GROUPS, NEIGHBOUR_FATE_COLUMNS, EVENT_YEAR_COLUMNS, DISC_CHANNELS, DISC_NORMAL_COLUMNS,
                         N_EVENT_FEATURES, EVENT_FLAG_MIN_NEIGHBOURS, EVENT_FLAG_LOSS, CEILING_QUANTILE, CEILING_MIN_RECORDS, AGE_PRIOR_DEFAULT,
                         YEARS_TO_BREAST_HEIGHT, KNOWN_BIAS_DIA, RATE_FLOOR, COUPLING_MIN_YEARS, YEAR_CHANNEL)
 from .records import VISIT_KEY
@@ -38,6 +38,13 @@ def neighbour_fate_channels(rows):
     """D90: per tally level (below, at or above the subplot's) the share of counted neighbours by recorded outcome, then log1p(counted) / 3"""
     shares = [_filled(rows, f'nf_{g}_{level}') / np.maximum(_filled(rows, f'nf_n_{level}'), 1.0) for level in ('s', 't') for g in NEIGHBOUR_FATE_GROUPS]
     return shares + [np.log1p(_filled(rows, f'nf_n_{level}')) / 3 for level in ('s', 't')]
+
+
+def disc_channels(rows):
+    """D104: the climate at the plot over the interval ending at the slot (a first slot: the 12 months before it): the anomalies of
+    temperature, precipitation and vapour pressure deficit, the driest year and the year of highest demand. No value (a plot off the
+    raster): NaN here, 0 in the tensor"""
+    return [rows[column].to_numpy(float) / by for column, by in DISC_CHANNELS.items()]
 
 
 def event_year_channels(rows, years):
@@ -120,6 +127,7 @@ def _make_vocabulary(rows, frame):
     vocabulary['_norm'] = {c: (float(rows[c].mean()), float(rows[c].std()) or 1.0) for c in NORMALISED_COLUMNS}
     on = {name: True for name, value in (frame or {}).items() if value}
     assert set(on) <= set(RULE_NAMES), f'unknown frame rule {on}'
+    if on.get('disc'): vocabulary['_norm'].update({c: (float(rows[c].mean()), float(rows[c].std()) or 1.0) for c in DISC_NORMAL_COLUMNS})   # D104
     if on: vocabulary['frame'] = on                    # recorded only when on: older vocabularies stay identical
     return vocabulary
 
@@ -131,6 +139,7 @@ def _check_columns(rows, rules):
     if rules.event_features: assert has(NEIGHBOUR_FATE_COLUMNS + ['trt_s10', 'dst_s10']), 'the disturbance trigger needs the d90 frame (neighbour fates) and the subplot code shares'
     if rules.event_flag: assert has(NEIGHBOUR_FATE_COLUMNS + ['trt_s10', 'dst_s10']), 'the event flag needs the d90 frame (neighbour fates) and the subplot code shares'
     if rules.event_years: assert has(EVENT_YEAR_COLUMNS), 'event years on a frame without them (nimiwae92_frame.py)'
+    if rules.disc_climate: assert has(list(DISC_CHANNELS) + list(DISC_NORMAL_COLUMNS) + ['dc_ok']), 'the climate at the plot on a frame without it (nimiwae104_frame.py)'
     if rules.subplot_level: assert records.CURRENT is not None, 'D91: set_record_table(original rows) before building with the subplot level'
 
 
@@ -256,6 +265,7 @@ def build_tensors(rows, vocabulary=None, frame=None):
     channels = [grid(np.zeros(n_rows) if rules.no_hand_inputs and c in HAND_BUILT_NEIGHBOUR_COVARIATES else covariate[c]) for c in COVARIATES]
     if rules.neighbour_fates: channels += [grid(x) for x in neighbour_fate_channels(rows)]
     if rules.event_years: channels += [grid(x) for x in event_year_channels(rows, years)]
+    if rules.disc_climate: channels += [grid(x) for x in disc_channels(rows)]          # D104: after every other channel
 
     # damage, broken top and cull class, at visible records only (D54 am. 5)
     damage_codes = np.stack([number(c) for c in ('dmg1', 'dmg2', 'dmg3')], 1)
@@ -306,6 +316,8 @@ def build_tensors(rows, vocabulary=None, frame=None):
                                    per_tree_max(damage[:, 4]), per_tree_max(damage[:, 8]), per_tree_max(broken_top), per_tree_max(has_cull_class & (cull_class > 0))], 1),
         species=code('spcd'), reconcile_code=np.nan_to_num(first_reconcile, nan=0).clip(0, 9).astype(int), first_record=first_record, last_record=last_record,
         end_cause=tree_cut, moved=tree_moved.astype(int), has_end=(end_slot >= 0).astype(int))
+    if rules.disc_climate:                                 # D104: the plot's normals, and 1 where the plot has no value
+        per_tree['disc_normals'] = np.stack([normalised(c) for c in DISC_NORMAL_COLUMNS] + [1.0 - first_rows.dc_ok.fillna(False).astype(float).to_numpy()], 1)
     if rules.reference_sizes: per_tree['log_reference_size'] = log_reference_size(vocabulary['ceil_ref'], first_rows.spcd.to_numpy(float), first_rows.spgrpcd.to_numpy(float))
     if rules.event_features: per_visit['event_features'] = np.stack([grid(x) for x in event_features(rows)], -1)
     if rules.event_flag: per_visit['event_flag'] = grid(event_flag(rows))

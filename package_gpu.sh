@@ -6,7 +6,7 @@ set -euo pipefail
 DATA=$1; OUT=$2; W=$(mktemp -d); mkdir -p "$W/nimiwae70/data"
 cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_cv_legacy.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py nimiwae98_turn.py nimiwae_golden.py nimiwae103_variant.py "$W/nimiwae70/"
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
-mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py tests/nimiwae_d103.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
+mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py tests/nimiwae_d103.py tests/nimiwae_d104.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
 md5sum "$DATA/seq.parquet" | cut -d' ' -f1 > "$W/nimiwae70/data.md5"            # the frame this bundle's code, lines and checks are made for
 if [ "${CODE_ONLY:-0}" = 1 ]; then rmdir "$W/nimiwae70/data"                    # nothing of data/ in the tar: unpacking leaves the machine's own in place
 else cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"; fi
@@ -89,6 +89,13 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  without the free departure before the first reading), tra (am. 1: before the first reading the
 #                  path runs backward from it, the population reads the subplot level) or trm (the first build): out/d103_<arm>.
 #                  D103_D101=1 adds D101's switch. The form's checks (tests/nimiwae_d103.py) run first. Resumable per epoch. Then POST=d103.
+#   PROBE=d104     DECISIONS D104 on fold 0, JAX, 60 epochs: the adopted setup (the base D104_BASE, default d92_cft: its frame rules, growth cft)
+#                  with the climate at the plot beside the ecoregion's (--disc 1), into out/d104_cft. Needs the d104 frame (this bundle's
+#                  data; the base and every earlier run read it as they read d92: the rows are the same). The rule's checks run first.
+#                  D104_SEED=1 trains the same arm once more with another seed, into out/d104_cft_s1. Resumable per epoch.
+#   POST=d104      no training: the base and out/d104_cft (and the second seed, where finished) rescored on the D91 ruler, every checkpoint
+#                  read by nimiwae98_turn.py (out/d104_turn.json), the forecasting test of these runs (out/d104_forecast.json; D102's own
+#                  file is not touched), then out/d104_compare.json: no harm, the gains, `verdict` and `adopt`.
 #   POST=d103      no training: the base and out/d103_<arm> rescored on the D91 ruler, every checkpoint read by nimiwae98_turn.py
 #                  (out/d103_<arm>_turn.json: a clean reading?), the forecasting test on every finished run (as POST=d102, with the D103
 #                  runs; paired against d92_cr), then out/d103_<arm>_compare.json: T1, T2, the accuracy bars against the base and `adopt`.
@@ -140,7 +147,7 @@ fi
 D=${1:-cuda}; Q=${Q:-gauss}; D74=${D74:-0}; D76=${D76:-0}; BK=${BACKEND:-jax}; G1R=${G1RESCORE:-}; GRR=${GRIDRESCORE:-}; POST=${POST:-}; PROBE=${PROBE:-}; XCHECK=${XCHECK:-}; DUMP=${DUMP:-}; TEST=${TEST:-}; LAYER=${LAYER:-}; P=${P:-5}; FOLDS=${FOLDS:-0 1 2 3 4}; N=$(nproc); T=$(( N / P > 0 ? N / P : 1 )); G=$(nvidia-smi -L 2>/dev/null | wc -l); G=$(( G > 0 ? G : 1 ))
 [ -n "$PROBE" ] && { Q=flow; D74=1; }                                     # D82: the probe's base is always D74 + flow (D76 from the env)
 CK=${CKPTS:-12,24,36,48,60}                                                        # scored checkpoints of new probes (D91 on); earlier probes keep their own lists
-case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91|d92|d93|d94|d95|d96|d97|d98|d101|d103) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
+case "$PROBE" in d86|d86x|d89|d90) D76=1; BK=torch;; d91|d92|d93|d94|d95|d96|d97|d98|d101|d103|d104) D76=1;; esac             # D86-D90 ran on PyTorch; D91 trains with JAX (the default since D91 am. 1)
 [ -n "$POST$LAYER$XCHECK$DUMP$TEST$G1R$GRR${RULER:-}" ] && BK=torch                          # no training in these modes: scoring is PyTorch, JAX is not needed
 case "$Q" in gauss|flow) ;; *) echo "Q must be gauss or flow, not $Q"; exit 1;; esac
 case "$D74$D76" in 00) O=out/cv72;; 10) O=out/cv74;; 11) O=out/cv76;; *) echo "D74 / D76 must be 0 or 1, and D76 needs D74=1 (got D74=$D74 D76=$D76)"; exit 1;; esac
@@ -239,8 +246,43 @@ flags_of() { python -I -c "
 import json
 q = json.load(open('out/$1/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool'), 'the base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
-print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else '') + (' --d101 1' if q.get('d101') else ''))"; }
+print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool', 'disc') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else '') + (' --d101 1' if q.get('d101') else ''))"; }
 RUNS102_ALL="d91_pool d92_cr d92_cft d95_crp d95_cfp d97_cfa d98_hir d98_hic d101b_cft d101b_hir d101b_hic d103_trm d103_tra d103_tra0 d103_trb d103_trh"   # the runs the forecasting test reads when they are there
+if [ "$PROBE" = d104 ] || [ "$POST" = d104 ]; then                       # D104: the climate at the plot beside the ecoregion's, on the base's setup
+  BASE104=${D104_BASE:-d92_cft}
+  [ -f "out/$BASE104/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE104/f0_age1/model_e60.pt (the D104 base; D104_BASE=<run folder> to name another)"; exit 1; }
+  python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'dc_tm_anom' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d104 frame (the climate at the plot: nimiwae104_frame.py)"; exit 1; }
+  FR104=$(python -I -c "
+import json
+q = json.load(open('out/$BASE104/f0_age1/q.json')); fr = q.get('frame', {})
+assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('d85') and q.get('backend') == 'jax' and q.get('growth') == 'cft' and fr.get('pool') and not any(fr.get(k) for k in ('evt', 'trig', 'ceil', 'hier', 'disc')) and not q.get('d101') and not q.get('pred') and not q.get('k'), 'the D104 base must be the adopted setup (JAX, flow, D74, D76, D85, the subplot level, growth cft, K 32) without the climate at the plot: ' + json.dumps(q)
+print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool') if fr.get(k)))") || { echo "cannot read the base run's setup (out/$BASE104/f0_age1/q.json), or it is not the adopted one"; exit 1; }
+  case "${D104_SEED:-0}" in 0) RUN104=d104_cft; SEED104="";; 1) RUN104=d104_cft_s1; SEED104="--seed 1";; *) echo "D104_SEED must be 0 or 1, not ${D104_SEED}"; exit 1;; esac
+fi
+if [ "$PROBE" = d104 ]; then
+  python -I tests/nimiwae_d104.py data . | tail -8 || { echo "the rule's checks FAILED (tests/nimiwae_d104.py)"; exit 1; }
+  echo "D104 on fold 0 (JAX): growth cft with --disc 1 on the frame rules of $BASE104 ($FR104 $SEED104), 60 epochs, into out/$RUN104"
+  python -I nimiwae70_cv.py --data data --out out/$RUN104 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts "$CK" --backend jax --device "$D" --threads "$N" --growth cft --disc 1 $FR104 $SEED104 || { echo "the run stopped or FAILED: see out/$RUN104/f0_age1/run.log; rerun PROBE=d104 (finished epochs are kept)"; exit 1; }
+  echo "done training: now POST=d104 bash run.sh $D"
+  exit 0
+fi
+if [ "$POST" = d104 ]; then
+  [ -f out/d104_cft/f0_age1/model_e60.pt ] || { echo "out/d104_cft is not finished (out/d104_cft/f0_age1/model_e60.pt): PROBE=d104 first"; exit 1; }
+  ARMS104=d104_cft; [ -f out/d104_cft_s1/f0_age1/model_e60.pt ] && ARMS104="d104_cft d104_cft_s1"      # the second seed, where it is finished
+  for r in $BASE104 $ARMS104; do                                         # the D91 ruler; runs already rescored are kept
+    python -I nimiwae70_cv.py --data data --fold 0 --rescore91 "out/$r" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d104 (finished runs are kept)"; exit 1; }
+  done
+  python -I nimiwae98_turn.py data out --runs $BASE104 $ARMS104 --plots 40 --big 512 --samples held-aside --threads "$N" --clean $ARMS104 --json out/d104_turn.json || { echo "the checkpoint readings FAILED (nimiwae98_turn.py)"; exit 1; }
+  if [ -f d102_lines.parquet ]; then                                     # R3, reported: the forecasting test, into a file of its own (out/d102_compare.json stays)
+    for r in $BASE104 $ARMS104; do
+      python -I nimiwae70_cv.py --data data --fold 0 --rescore102 "out/$r" --device "$D" --threads "$N" || { echo "the forecasting test FAILED on out/$r; rerun POST=d104 (finished runs are kept)"; exit 1; }
+    done
+    python -I nimiwae70_cv.py --out out --compare102 --lines d102_lines.parquet --arms "$(echo $BASE104 $ARMS104 | tr ' ' ',')" --ref102 "$BASE104" --cmp-name d104_forecast.json | tail -20 || { echo "the forecasting comparison FAILED"; exit 1; }
+  else echo "this bundle carries no reference lines (d102_lines.parquet): the forecasting test (reported, no bar) is left out"; fi
+  python -I nimiwae70_cv.py --out out --compare104 --ref104 "$BASE104" | tail -200 || { echo "the D104 comparison FAILED"; exit 1; }
+  echo "done: out/d104_compare.json and out/d104_turn.json (the watcher serves them), out/d104_forecast.json"
+  exit 0
+fi
 if [ "$PROBE" = d103 ] || [ "$POST" = d103 ]; then                       # D103: a tree's rate through the measurements, on the base's frame rules
   BASE103=${D103_BASE:-d92_cft}
   [ -f "out/$BASE103/f0_age1/model_e60.pt" ] || { echo "missing out/$BASE103/f0_age1/model_e60.pt (the D103 base; D103_BASE=<run folder> to name another)"; exit 1; }
