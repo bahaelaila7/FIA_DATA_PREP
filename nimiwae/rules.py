@@ -2,7 +2,7 @@
 with it under vocabulary['frame'], so every later build of that run follows the same rules."""
 from typing import NamedTuple
 
-RULE_NAMES = ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool', 'evt', 'trig', 'ceil', 'hier', 'disc')   # as saved and as on the command line
+RULE_NAMES = ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'plotpool', 'evt', 'trig', 'ceil', 'hier', 'disc', 'stand')   # as saved and as on the command line
 
 
 class FrameRules(NamedTuple):
@@ -17,6 +17,7 @@ class FrameRules(NamedTuple):
     reference_sizes: bool   # ceil (D97): every tree carries its species' reference size
     tree_prior: bool        # hier (D98): the forms with a prior over trees
     disc_climate: bool      # disc (D104): the climate at the plot joins the covariates and the statics, beside the ecoregion's
+    stand_inputs: bool      # stand (D105): what the stand shows at a visit joins the covariates: seedlings, the stand's age and size classes, the small trees
 
     @property
     def event_features(self):

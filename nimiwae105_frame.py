@@ -9,7 +9,8 @@ what the open test nimiwae105_open.py reads and what the frame `d105` adds to `d
              (Georgia 1997: 20 %; every other state and year: 51 % or more).
   stand      COND.STDAGE (2.5.18: the field's stand age; 0 on nonstocked land) as the mean over the subplot's forest conditions weighted
              by their share of the subplot, STDSZCD and FLDSZCD (2.5.19, 2.5.20: 1 large, 2 medium, 3 small, 5 nonstocked) of the
-             forest condition with the largest share: the frame's own weights (nimiwae_prep.py)
+             forest condition with the largest share (two with the same share: the larger code; 23 subplot visits of R4): the frame's
+             own weights (nimiwae_prep.py)
   small      the frame's measured records under 5 in at the visit, the tree's own left out: on its subplot, and on the plot's others
 
   st_seed_same_own, st_seed_all_own   seedlings of the tree's species / of all species on its own subplot's microplot
@@ -21,6 +22,8 @@ what the open test nimiwae105_open.py reads and what the frame `d105` adds to `d
 
   python -I nimiwae105_frame.py FRAME_IN TRUTH.duckdb FRAME_OUT     FRAME_IN's seq.parquet with the columns; every row, the order of the
                                                                    rows and every column of FRAME_IN unchanged; the other files copied
+  python -I nimiwae105_frame.py --check FRAME TRUTH.duckdb [N]      N rows of FRAME (default 3000) recomputed by another route (SQL on
+                                                                   the truth database and on the frame's own records), every column
   python -I nimiwae105_frame.py --selftest"""
 import json, os, shutil, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -152,9 +155,58 @@ def selftest():
     print(f'selftest: seedlings (the cap, the conditions summed, a microplot without forest, a year without counts), the stand (weights, the larger share), the small trees (own left out, same species, the other subplots): {sum(len(w) for _, w in checks)} values PASS')
 
 
+def check(frame, truth, n=3000):
+    """n rows of the frame's seq.parquet recomputed by another route than stand_columns: one SQL statement per quantity, straight from
+    the truth database's tables and the frame's own live records, no table of this module"""
+    import duckdb
+    con = duckdb.connect(); con.execute('SET threads = 2'); con.execute(f"ATTACH '{truth}' AS t (READ_ONLY)")
+    seq, sv, pv = f"read_parquet('{frame}/seq.parquet')", 'statecd, unitcd, countycd, plot, subp, invyr', 'statecd, unitcd, countycd, plot, invyr'
+    raw = 'STATECD statecd, UNITCD unitcd, COUNTYCD countycd, PLOT plot, SUBP subp, INVYR invyr'
+    con.execute(f"CREATE TEMP TABLE s AS SELECT row_number() OVER () - 1 AS i, statecd, unitcd, countycd, plot, subp, tree, invyr, spcd, {', '.join(COLUMNS)} FROM {seq} USING SAMPLE reservoir({int(n)} ROWS) REPEATABLE (105)")
+    con.execute(f"CREATE TEMP TABLE small AS SELECT statecd, unitcd, countycd, plot, subp, tree, invyr, spcd, dia FROM {seq} WHERE slot_kind = 'real' AND dia < {SMALL_IN}")
+    con.execute(f"CREATE TEMP TABLE cond AS SELECT {raw}, COND_STATUS_CD cs, coalesce(SUBPCOND_PROP, 0) sp, coalesce(MICRCOND_PROP, 0) mp, STDAGE, STDSZCD, FLDSZCD FROM t.main.base_subplot_cond WHERE SUBP <= 4")
+    con.execute(f"CREATE TEMP TABLE seed AS SELECT {raw}, SPCD spcd, least(TREECOUNT_CALC, {SEED_CAP}) c FROM t.main.SEEDLING WHERE TREECOUNT_CALC IS NOT NULL AND SUBP <= 4")
+    # a microplot is counted: it has forest, and in its state and inventory year at least 40 % of the microplots with forest carry a seedling record
+    con.execute(f"CREATE TEMP TABLE forest AS SELECT {sv} FROM cond GROUP BY {sv} HAVING sum(CASE WHEN cs = 1 THEN mp ELSE 0 END) > 0")
+    con.execute(f"CREATE TEMP TABLE seeded AS SELECT DISTINCT {sv}, 1 AS has_record FROM seed")
+    con.execute(f"CREATE TEMP TABLE year_share AS SELECT f.statecd, f.invyr, avg(CASE WHEN d.has_record IS NOT NULL THEN 1.0 ELSE 0.0 END) with_record FROM forest f LEFT JOIN seeded d USING ({sv}) GROUP BY f.statecd, f.invyr")
+    con.execute(f"CREATE TEMP TABLE counted AS SELECT f.* FROM forest f JOIN year_share y USING (statecd, invyr) WHERE y.with_record >= {SEED_YEAR_SHARE}")
+    at = lambda alias, key: ' AND '.join(f'{alias}.{c.strip()} = s.{c.strip()}' for c in key.split(','))
+    seedlings = lambda species, where: f"(SELECT coalesce(sum(g.c), 0) FROM seed g JOIN counted c USING ({sv}) WHERE {at('g', pv)} AND {where}{' AND g.spcd = s.spcd' if species else ''})"
+    trees = lambda what, species, where: f"(SELECT {what} FROM small m WHERE {at('m', pv)} AND {where}{' AND m.spcd = s.spcd' if species else ''})"
+    klass = lambda column: f"(SELECT {column} FROM cond b WHERE {at('b', sv)} AND b.cs = 1 AND b.{column} IS NOT NULL ORDER BY b.sp DESC, b.{column} DESC LIMIT 1)"
+    want = con.execute(f"""SELECT s.i,
+        (SELECT count(*) FROM counted c WHERE {at('c', sv)}) own_counted,
+        (SELECT count(*) FROM counted c WHERE {at('c', pv)} AND c.subp <> s.subp) st_micro_oth,
+        {seedlings(True, 'g.subp = s.subp')} same_own, {seedlings(False, 'g.subp = s.subp')} all_own, {seedlings(True, 'g.subp <> s.subp')} same_oth, {seedlings(False, 'g.subp <> s.subp')} all_oth,
+        (SELECT sum(b.sp * b.STDAGE) / nullif(sum(b.sp), 0) FROM cond b WHERE {at('b', sv)} AND b.cs = 1 AND b.STDAGE IS NOT NULL) st_age, {klass('STDSZCD')} st_stdsz, {klass('FLDSZCD')} st_fldsz,
+        {trees('count(*)', False, 'm.subp = s.subp AND m.tree <> s.tree')} st_small_n_sub, {trees('avg(m.dia)', False, 'm.subp = s.subp AND m.tree <> s.tree')} st_small_dia_sub,
+        {trees('count(*)', True, 'm.subp = s.subp AND m.tree <> s.tree')} st_small_same_n_sub, {trees('avg(m.dia)', True, 'm.subp = s.subp AND m.tree <> s.tree')} st_small_same_dia_sub,
+        {trees('count(*)', False, 'm.subp <> s.subp')} st_small_n_oth, {trees('avg(m.dia)', False, 'm.subp <> s.subp')} st_small_dia_oth,
+        {trees('count(*)', True, 'm.subp <> s.subp')} st_small_same_n_oth, {trees('avg(m.dia)', True, 'm.subp <> s.subp')} st_small_same_dia_oth
+        FROM s ORDER BY s.i""").fetchdf()
+    got = con.execute('SELECT * FROM s ORDER BY i').fetchdf()
+    assert len(got) == len(want) == int(n) and (got.i.to_numpy() == want.i.to_numpy()).all()
+    own, others = want.own_counted.to_numpy() > 0, want.st_micro_oth.to_numpy(float)
+    for which in ('same', 'all'):
+        want[f'st_seed_{which}_own'] = np.where(own, want[f'{which}_own'].to_numpy(float), np.nan)
+        want[f'st_seed_{which}_oth'] = np.where(others > 0, want[f'{which}_oth'].to_numpy(float) / np.maximum(others, 1), np.nan)
+    bad = {}
+    for column in COLUMNS:
+        a, b = got[column].to_numpy(float), want[column].to_numpy(float)
+        differ = ~((np.isnan(a) & np.isnan(b)) | np.isclose(a, b, rtol=1e-9, atol=1e-9, equal_nan=False))
+        if differ.any(): bad[column] = int(differ.sum())
+        print(f'  {column:24s} known in {int((~np.isnan(a)).sum()):5d} of {len(a)} rows, {int(differ.sum())} differ')
+    print(f'check: {len(got)} rows of {frame} recomputed by SQL, {len(COLUMNS)} columns:', 'all equal' if not bad else f'DIFFER {bad}')
+    return not bad
+
+
 def main():
     arguments = sys.argv[1:]
     if '--selftest' in arguments: return selftest()
+    if '--check' in arguments:
+        rest = [a for a in arguments if a != '--check']
+        sys.exit(0 if check(rest[0], rest[1], int(rest[2]) if len(rest) > 2 else 3000) else 1)
     import pyarrow as pa, pyarrow.parquet as pq
     source, truth, target = arguments[:3]
     start = time.time()

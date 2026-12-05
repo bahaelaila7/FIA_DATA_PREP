@@ -9,7 +9,7 @@ import numpy as np, pandas as pd, torch
 from . import records, calibration
 from .rules import RULE_NAMES, frame_rules, check_rules
 from .constants import (MAX_SLOTS, TREE_KEY, HALF_UNIT, NORMALISED_COLUMNS, TREATMENT_CODES, DISTURBANCE_CODES, COVARIATES, HAND_BUILT_NEIGHBOUR_COVARIATES,
-                        DAMAGE_GROUPS, EVIDENCE, ABSENCE, CUT_FATES, SOIL_COLUMNS, NEIGHBOUR_FATE_GROUPS, NEIGHBOUR_FATE_COLUMNS, EVENT_YEAR_COLUMNS, DISC_CHANNELS, DISC_NORMAL_COLUMNS,
+                        DAMAGE_GROUPS, EVIDENCE, ABSENCE, CUT_FATES, SOIL_COLUMNS, NEIGHBOUR_FATE_GROUPS, NEIGHBOUR_FATE_COLUMNS, EVENT_YEAR_COLUMNS, DISC_CHANNELS, DISC_NORMAL_COLUMNS, STAND_SEEDLINGS, STAND_SIZE_CLASSES, STAND_SMALL_COUNTS, STAND_SMALL_DIAMETERS, STAND_COLUMNS,
                         N_EVENT_FEATURES, EVENT_FLAG_MIN_NEIGHBOURS, EVENT_FLAG_LOSS, CEILING_QUANTILE, CEILING_MIN_RECORDS, AGE_PRIOR_DEFAULT,
                         YEARS_TO_BREAST_HEIGHT, KNOWN_BIAS_DIA, RATE_FLOOR, COUPLING_MIN_YEARS, YEAR_CHANNEL)
 from .records import VISIT_KEY
@@ -45,6 +45,22 @@ def disc_channels(rows):
     temperature, precipitation and vapour pressure deficit, the driest year and the year of highest demand. No value (a plot off the
     raster): NaN here, 0 in the tensor"""
     return [rows[column].to_numpy(float) / by for column, by in DISC_CHANNELS.items()]
+
+
+def stand_channels(rows):
+    """D105: what the stand shows at the slot's visit, in the order of the constants. Not known: 0, and the flag beside it 1"""
+    value = lambda column: rows[column].to_numpy(float)
+    unknown = lambda x: np.isnan(x).astype(float)
+    seedlings, age = [value(c) for c in STAND_SEEDLINGS], value('st_age')
+    assert all((np.isnan(x) == np.isnan(seedlings[0])).all() for x in seedlings) and not np.isnan(value('st_micro_oth')).any(), 'the seedling columns are not known together'
+    channels = [np.log1p(np.nan_to_num(x, nan=0.0)) for x in seedlings] + [unknown(seedlings[0]), value('st_micro_oth') / 3, np.log1p(np.nan_to_num(age, nan=0.0)) / 5, unknown(age)]
+    for column, codes in STAND_SIZE_CLASSES.items():
+        x = value(column)
+        assert np.isin(x[~np.isnan(x)], codes).all(), f'{column}: a class outside {codes}'
+        channels += [(x == code).astype(float) for code in codes] + [unknown(x)]
+    counts, diameters = [value(c) for c in STAND_SMALL_COUNTS], [value(c) for c in STAND_SMALL_DIAMETERS]
+    assert all(not np.isnan(n).any() and (np.isnan(d) == (n == 0)).all() for n, d in zip(counts, diameters)), 'a mean diameter of the small trees is missing exactly where there is none'
+    return channels + [np.log1p(n) for n in counts] + [np.nan_to_num(d, nan=0.0) / 5 for d in diameters]
 
 
 def event_year_channels(rows, years):
@@ -140,6 +156,7 @@ def _check_columns(rows, rules):
     if rules.event_flag: assert has(NEIGHBOUR_FATE_COLUMNS + ['trt_s10', 'dst_s10']), 'the event flag needs the d90 frame (neighbour fates) and the subplot code shares'
     if rules.event_years: assert has(EVENT_YEAR_COLUMNS), 'event years on a frame without them (nimiwae92_frame.py)'
     if rules.disc_climate: assert has(list(DISC_CHANNELS) + list(DISC_NORMAL_COLUMNS) + ['dc_ok']), 'the climate at the plot on a frame without it (nimiwae104_frame.py)'
+    if rules.stand_inputs: assert has(STAND_COLUMNS), 'what the stand shows on a frame without it (nimiwae105_frame.py)'
     if rules.subplot_level: assert records.CURRENT is not None, 'D91: set_record_table(original rows) before building with the subplot level'
 
 
@@ -266,6 +283,7 @@ def build_tensors(rows, vocabulary=None, frame=None):
     if rules.neighbour_fates: channels += [grid(x) for x in neighbour_fate_channels(rows)]
     if rules.event_years: channels += [grid(x) for x in event_year_channels(rows, years)]
     if rules.disc_climate: channels += [grid(x) for x in disc_channels(rows)]          # D104: after every other channel
+    if rules.stand_inputs: channels += [grid(x) for x in stand_channels(rows)]         # D105: after those
 
     # damage, broken top and cull class, at visible records only (D54 am. 5)
     damage_codes = np.stack([number(c) for c in ('dmg1', 'dmg2', 'dmg3')], 1)
