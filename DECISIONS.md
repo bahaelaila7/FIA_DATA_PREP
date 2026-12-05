@@ -2105,6 +2105,56 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D108 — An audit of the model for values and gradients that are not finite (user, 2026-12-05, on `d93_pnw`'s losses: "that means there is an issue with the gradient flows or semantics. thoroughly check the models"; recorded with the findings, before any change to the model)
+**What was read, line by line.** The configuration that trains: `nimiwae/jax/model.py` (the joint density and its DReG twin), `jax/flow.py`, `jax/growth.py` (`TimeCell` and its helpers), `jax/layers.py`, `jax/train.py` (the step, the predictive score, the optimiser), with the PyTorch twins for the meaning. Not read: the growth forms that are not candidates, and the scoring code (no gradient passes there).
+
+**How it was checked** (two committed scripts on the code as it is, and the checkpoints already read on the machine):
+- `tests/nimiwae_flow_stress.py`: the flow's spline and the model's flow in float32 against float64.
+- `tests/nimiwae_gradient_fuzz.py`: one training step on the small frame with the parameters pushed to extremes: which of the three gradients (the bound's, DReG's, the predictive score's) stops being finite.
+- `out/d93_pred_turn.json`, `out/d93_pp_pred_turn.json`, `out/d104_turn.json` (`nimiwae98_turn.py`, full frame): where the prior and the proposal sit, by checkpoint.
+
+**Findings.**
+1. **Nothing pins the latent's place, and the predictive term makes it run away.** Known since D98 am. 3 and D101 as a slow drift of the base; new here is its size with the term:
+
+| run | epoch | largest prior mean over the 16 dimensions | flow dimensions (of 15) wholly outside the flow's box of +-5 | dimensions with the prior's sd at its hard limit on more than half the trees | effective draws of 32 |
+|---|---|---|---|---|---|
+| `d92_cft` (base) | 12 / 24 / 36 / 48 / 60 | 3.1 / 6.2 / 8.4 / 10.1 / 12.5 | 0 / 0 / 0 / 0 / 1 | 0 / 0 / 0 / 0 / 0 | 8.6 / 9.2 / 9.7 / 10.1 / 10.2 |
+| `d104_cft` | 12 / 24 / 36 / 48 / 60 | 5.1 / 7.8 / 10.3 / 12.6 / 13.9 | 0 / 0 / 0 / 1 / 1 | 0 / 0 / 0 / 0 / 0 | 8.4 / 9.0 / 9.5 / 9.9 / 10.2 |
+| `d93_pred` | 12 / 24 / 36 / 48 / 60 | 45 / 231 / 410 / 417 / 659 | 7 / 8 / 8 / 9 / 10 | 1 / 2 / 4 / 4 / 8 | 7.3 / 7.5 / 7.1 / 3.0 / 2.0 |
+| `d93_pp_pred` | 12 / 24 / 36 | 69 / 442 / 863 | 10 / 13 / 11 | 1 / 4 / 12 | 6.9 / 5.8 / 2.7 |
+
+   The prior p(z | statics) and the proposal can move together at no cost to the bound, and the decoder reads z through a linear layer that can absorb the move. A hard limit on a log variance passes no gradient once reached (D101). At 60 epochs of `d93_pred` three dimensions of the proposal sit at their limit too (sd 7.39).
+2. **The flow is not safe in float32 once its conditioner is fed such values, and the proposal's gradient is where it breaks.** The proposal's gradient (DReG) needs log q(z) at fixed parameters as a function of z, and gets it by inverting the flow (`model.log_q_fixed`): a quadratic root per point, with a square root of a difference of products.
+   - One spline, 200,000 points, parameters normal with the sd given (`nimiwae_flow_stress.py`, part A):
+
+| sd of the spline's parameters | forward: not finite (value, log slope, gradient) | inverse: log slope not finite | inverse: gradient not finite (also at a draw of weight 0) | inverse(forward(x)) - x, float32: p99 / largest | the same in float64, largest |
+|---|---|---|---|---|---|
+| 1 | 0 | 0 | 0 | 2.6e-5 / 0.003 | 7e-12 |
+| 3 | 0 | 0 | 0 | 0.075 / 0.99 | 2e-9 |
+| 10 | 0 | 167 | 59 | 1.1 / 3.7 | 9e-9 |
+| 30 | 0 | 493 | 168 | 3.3 / 6.5 | 3e-8 |
+| 100 | 0 | 1,406 | 1,168 | 6.4 / 8.6 | 1e-7 |
+| 300 | 0 | 4,032 | 2,427 | 8.3 / 9.7 | 3e-7 |
+
+     The forward pass is finite at every size (values and gradient). The inverse is wrong by up to the width of the box (10) from a size of 3 and its gradient is not finite from a size of 10; at a draw of weight 0 the gradient is 0 x inf = nan.
+   - The model's flow, 6 layers, with the last layer of each conditioner drawn at random (part B; a stress, not what a training gives): at a last-layer sd of 0.1 the conditioner gives spline parameters of sd 0.7 (largest 6.3), the smallest slope of one coordinate in one layer is 6e-5, and the inverse pass returns its input within 7e-9 in float64 but within 2.7 in float32. At 0.2 float64 fails as well (8.4): a layer may squeeze a coordinate by 1e-6 and more, and six layers multiply. The limits on bins and slopes (1e-3 of the box, 1e-3) allow it.
+   - The conditioner of a coordinate inside the box reads the other coordinates as they are: at prior means of hundreds (finding 1) its inputs are a hundred times those it was started with. Not measured: its outputs on the real checkpoints.
+   - One step on the small frame (`nimiwae_gradient_fuzz.py`; K 16, 256 trees, 64 copies; norms before the clip): with the flow at the identity every gradient stays finite, however far the other parameters are moved (every array x 2 and x 5; the generative arrays + noise of sd 0.3, 1, 3): PASS. With the flow's last layers moved, only DReG's gradient changes: norm 1.3e4 (sd 0.1), 2.0e4 (0.3), 1.6e10 (1), not finite in all 107 arrays of the proposal (3). The bound's gradient and the score's stay finite in every line.
+3. **One entry that is not finite ends the run in one step.** The three gradients are summed and clipped by their joint norm (5): a norm that is not finite makes every parameter nan. The same clip ties the three while they are finite: at the start of a training the norms are 1.8e4 (bound), 1.0e4 (DReG), 28 (score), and whichever is largest at a step decides how much of the others is applied.
+4. **The trainer goes on after a loss that is not finite** and saves its state after every epoch: `d93_pnw` trained five more epochs on nan, the last finite state was overwritten, and the scoring at the next checkpoint crashed. That the step of finding 2 is the one that ended `d93_pnw` is therefore **not shown**; why that run fails so much faster than the score as built is not shown either.
+5. **The predictive score has two sides that do not share an objective** (a reading, not measured): the score is taken on the proposal's draws and weights at the practice copies, but the proposal's parameters receive DReG of the bound alone, and the copies are never in the bound. The generative side is pushed by bound + weight x score, the proposal by the bound on other inputs: there is no one quantity that both go up on.
+6. **What holds** (read and fuzzed): the densities use `log_sigmoid`, `logaddexp`, `expm1` / `log1p` and a limit before every logarithm; the predictive variance is a sum of squares, not a difference; `IMPOSSIBLE` is -1e4, finite; padded slots multiply finite values by 0; the growth cell is a convex mix of values in (-1, 1). The observation scales (log sd of DIA, HT, crown ratio) have no limit: the fuzz reaches a gradient that is not finite only at a log sd of -40, out of reach of a training.
+
+**The paper the user pointed to** (Yang et al., arXiv 2611.30835, "The KL Divergence Is Never Negative, Except in PyTorch"): closed-form KL values and gradients in float32 are noise where two distributions are close, because a second-order quantity is put together from first-order terms that cancel; its remedy is to write the quantity as a sum of non-negative terms, to compute from the parameters and not from rounded intermediates, and to code the gradient. The model calls no closed-form KL (searched). Its instance of the same failure is finding 2: the inverse recomputes from the rounded z what is known exactly (the e the draw came from), through a difference of products. The paper's remark that Adam turns a spurious gradient into a full-size step bears on finding 1: along a direction the bound does not see, any small persistent push is taken at full speed.
+
+**Remedies, and which need a decision.**
+- R1, no change to the model: the trainer stops at the first step whose loss or gradient is not finite, keeps the state of before that step, and writes what was not finite (which gradient, which arrays, where the latent and the flow's parameters were); a first training asks the came-apart rule before it trains (am. 10 of D93). To build.
+- R2, the same estimator computed soundly: DReG's fixed density at the draw's known origin, with no spline inverted: per layer, x_b(y) = x_b + [(y_b - sg y_b) - (g(x_b; theta(y_a)) - sg g)] / g'(x_b), log |dx/dy| = -log g'(x_b(y); theta(y_a)), g the forward spline. Tried in the scratchpad: the value is the known input exactly and its gradient equals the analytic inverse's within 5e-14 in float64 on a well-conditioned flow. It does not rescue a flow that squeezes by 1e-6 a layer: there the gradient itself is of the order of 1e17 and beyond. It changes the last digits of every training: a new reference under D99.
+- R3, a change of the proposal (an arm): limits on the flow so that one layer cannot squeeze beyond what float32 carries, and a conditioner that reads standardised coordinates. D101 does the second.
+- R4, a change of the model (an arm): pin the latent. D101 (the proposal in the prior's coordinates, limits that pass a gradient) with the predictive term is training now (`d93_pd101`); a prior fixed at N(0, 1), with the statics read by the decoder alone, is the other form.
+- R5, a change of the training (an arm): the proposal's gradient and the generative one clipped apart.
+**Decision.** R1 and R2 are built next (no change of what the model states). R3 to R5 wait for the reading of `d93_pd101`, which says whether D101 holds the latent with the predictive term on; they are the user's to choose.
+
 ## D107 — Two trainings per arm: a difference counts when it is beyond what two trainings of one setup differ by (user, 2026-12-05: "yes to both: two seeds and diagnose the predictive score")
 
 **Why.** D93 am. 5: the base's own setup trained with another seed differs from the base by 6.3 % on the size error (the no-harm bar is +1 %) and by +0.0009 Brier on E1 (bar +0.002). The plot bootstrap of a comparison holds the plots' sampling, not the training's, so one training against one called "harm" inside what trainings differ by (D104, D101).
