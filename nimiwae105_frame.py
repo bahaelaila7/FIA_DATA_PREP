@@ -20,9 +20,9 @@ what the open test nimiwae105_open.py reads and what the frame `d105` adds to `d
   st_small_n_oth, st_small_dia_oth, st_small_same_n_oth, st_small_same_dia_oth     the same on the plot's other subplots
 
   python -I nimiwae105_frame.py FRAME_IN TRUTH.duckdb FRAME_OUT     FRAME_IN's seq.parquet with the columns; every row, the order of the
-                                                                   rows and every column of FRAME_IN unchanged; the other files linked
+                                                                   rows and every column of FRAME_IN unchanged; the other files copied
   python -I nimiwae105_frame.py --selftest"""
-import json, os, sys, time
+import json, os, shutil, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import numpy as np, pandas as pd
 
@@ -167,8 +167,8 @@ def main():
     for column in COLUMNS: table = table.append_column(column, pa.array(new[column].to_numpy(float), from_pandas=True))
     os.makedirs(target, exist_ok=True)
     pq.write_table(table, f'{target}/seq.parquet.tmp'); os.replace(f'{target}/seq.parquet.tmp', f'{target}/seq.parquet')
-    for name in sorted(os.listdir(source)):                                # the frame's other files are the source's
-        if name != 'seq.parquet' and not os.path.exists(f'{target}/{name}'): os.link(os.path.realpath(f'{source}/{name}'), f'{target}/{name}')
+    for name in sorted(os.listdir(source)):                                # the frame's other files are the source's, copied (as nimiwae104_frame.py)
+        if name != 'seq.parquet' and (name.endswith('.parquet') or name.endswith('.json')): shutil.copy2(f'{source}/{name}', f'{target}/{name}')
     fit = new[(rows.split == 'train').to_numpy()]
     facts = dict(rows=int(table.num_rows), seconds=round(time.time() - start, 1), frame=os.path.basename(os.path.normpath(source)), truth=os.path.basename(truth),
                  subplot_visits=int(len(visits)), counted_microplots=int(visits.counted.sum()), uncounted_state_years=sorted({(int(s), int(y)) for s, y in visits.loc[(visits.micro_forest > 0) & ~visits.counted, ['statecd', 'invyr']].drop_duplicates().to_numpy()}),

@@ -86,7 +86,9 @@ def collect(out, epochs):
     for p in sorted(glob.glob(f'{out}/d*_turn.json')):                     # the per-checkpoint readings of nimiwae98_turn.py (D101), in full (data.json: 'turn')
         try: turn[os.path.basename(p)] = json.load(open(p))
         except (OSError, ValueError): continue
-    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra, compare=full, turn=turn)
+    try: queue = json.load(open(f'{out}/queue_status.json'))                 # queue.sh: the step that is running, the steps done and failed
+    except (OSError, ValueError): queue = None
+    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra, compare=full, turn=turn, queue=queue)
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -154,7 +156,7 @@ function chart(host, title, note, series, opt) {
 async function load() {
   let D; try { D = await (await fetch('data.json', {cache: 'no-store'})).json(); } catch (e) { document.getElementById('meta').textContent = 'cannot read the server: ' + e; return; }
   const arms = D.arms, short = a => a.name.split('/')[0].replace(/^d\d+_/, ''), f = v => v == null ? '–' : (+v).toFixed(4);
-  document.getElementById('meta').textContent = `${D.out} · ${arms.length} run${arms.length == 1 ? '' : 's'} · read ${new Date(D.now * 1000).toLocaleTimeString()} · refreshes every 30 s`;
+  document.getElementById('meta').textContent = `${D.out} · ${arms.length} run${arms.length == 1 ? '' : 's'} · read ${new Date(D.now * 1000).toLocaleTimeString()} · refreshes every 30 s` + (D.queue ? ` · queue ${D.queue.state}${D.queue.step ? ' (' + D.queue.step + ')' : ''}: ${D.queue.done.length} done${D.queue.failed.length ? ', FAILED: ' + D.queue.failed.join(', ') : ''}` : '');
   const runs = document.getElementById('runs'); runs.innerHTML = '';
   arms.forEach((a, i) => { const c = css(C[i % C.length]); a.c = c; a.short = short(a);
     const stale = !a.done && a.typical_epoch_s && a.age_s > Math.max(900, 4 * a.typical_epoch_s);
