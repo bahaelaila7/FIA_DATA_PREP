@@ -192,11 +192,17 @@ load(); setInterval(load, 30000);
 </script></body></html>"""
 
 
+def strict_json(data):
+    """the data as JSON a browser reads: a number that is not finite (the NaN loss of a run that came apart) becomes null. Python writes
+    such a number as a bare word (NaN, Infinity), which the page's JSON.parse refuses: it then showed only 'cannot read the server'"""
+    return json.dumps(json.loads(json.dumps(data, default=float), parse_constant=lambda word: None), allow_nan=False)
+
+
 def serve(a):
     class H(BaseHTTPRequestHandler):
         def do_GET(s):
             if s.path.split('?')[0] in ('/', '/index.html'): body, ct = PAGE.encode(), 'text/html; charset=utf-8'
-            elif s.path.split('?')[0] == '/data.json': body, ct = json.dumps(collect(a.out, a.epochs), default=float).encode(), 'application/json'
+            elif s.path.split('?')[0] == '/data.json': body, ct = strict_json(collect(a.out, a.epochs)).encode(), 'application/json'
             else: s.send_error(404); return
             s.send_response(200); s.send_header('Content-Type', ct); s.send_header('Content-Length', str(len(body))); s.send_header('Cache-Control', 'no-store'); s.end_headers(); s.wfile.write(body)
         def log_message(s, *x): pass
@@ -210,4 +216,4 @@ if __name__ == '__main__':
     ap = argparse.ArgumentParser(); ap.add_argument('--out', default='out'); ap.add_argument('--host', default='127.0.0.1'); ap.add_argument('--port', type=int, default=8090)
     ap.add_argument('--epochs', type=int, default=60, help='planned epochs per run (for progress and time left)'); ap.add_argument('--dump', action='store_true', help='print the data once and exit')
     a = ap.parse_args()
-    print(json.dumps(collect(a.out, a.epochs), default=float)[:3000]) if a.dump else serve(a)
+    print(strict_json(collect(a.out, a.epochs))[:3000]) if a.dump else serve(a)
