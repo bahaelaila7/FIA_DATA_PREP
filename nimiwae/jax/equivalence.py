@@ -113,11 +113,13 @@ def _double_precision():
         torch.set_default_dtype(torch.float32)
 
 
-def _predictive_torch(torch_model, copies, K, seed):
-    """D93: the predictive score of practice copies from PyTorch's joint and its gradient to the generative parameters: (score, {name: gradient})"""
+def _predictive_torch(torch_model, copies, K, seed, weights_gradient=True):
+    """D93: the predictive score of practice copies from PyTorch's joint and its gradient to the generative parameters: (score, {name: gradient}).
+    weights_gradient=False (D93 am. 8): with no gradient through the draws' weights"""
     torch.manual_seed(seed)
     out = torch_model.joint(copies, K, dreg=True)
     w = torch.softmax(out['log_weight'], 0)[..., None]
+    if not weights_gradient: w = w.detach()
     log_dia = torch.log(out['dia'].clamp(min=1e-3))
     mean = (w * log_dia).sum(0)
     squared = (log_dia - mean[None]) ** 2
@@ -147,7 +149,7 @@ def _gradient_difference(ours, theirs):
 PREDICTIVE_DRAWS = 12       # D105 am. 2: the noise draws a predictive check is judged over when its first draw misses the bar
 
 
-def _predictive_once(torch_model, copies, K, seed):
+def _predictive_once(torch_model, copies, K, seed, weights_gradient=True):
     """one noise draw: JAX against PyTorch in float64 (same weights and noise), and PyTorch's own float32 gradient against that value.
     The model is not changed: every pass runs on a copy (a model keeps tensors of its last pass)"""
     torch_model = copy.deepcopy(torch_model).eval()
@@ -155,19 +157,19 @@ def _predictive_once(torch_model, copies, K, seed):
     noise = _noise(torch_model, n, K, seed)
     reference = copy.deepcopy(torch_model).double()                  # before any pass of the model
     with _double_precision():
-        score, theirs = _predictive_torch(reference, {name: t.double() if torch.is_tensor(t) and t.is_floating_point() else t for name, t in copies.items()}, K, seed)
-    _, single = _predictive_torch(torch_model, copies, K, seed)
+        score, theirs = _predictive_torch(reference, {name: t.double() if torch.is_tensor(t) and t.is_floating_point() else t for name, t in copies.items()}, K, seed, weights_gradient)
+    _, single = _predictive_torch(torch_model, copies, K, seed, weights_gradient)
     on_device, tables = train.to_device(copies), train.record_tables(torch_model)
     graph, parameters, rest = nnx.split(model, nnx.Param, ...)
     ours_score = train.predictive_score(model, on_device, noise, tables)
-    gradient = jax.grad(lambda p: train.predictive_score(nnx.merge(graph, p, rest), on_device, noise, tables).mean())(parameters)
+    gradient = jax.grad(lambda p: train.predictive_score(nnx.merge(graph, p, rest), on_device, noise, tables, weights_gradient=weights_gradient).mean())(parameters)
     ours = weights.torch_layout(nnx.merge(graph, gradient, rest), torch_model)
     worst, worst_name = _gradient_difference(ours, theirs)
     return dict(score=_relative(ours_score, score), grad=worst, grad_worst=worst_name, grad_torch32=_gradient_difference(single, theirs)[0], mean_score=float(np.asarray(ours_score).mean()),
                 hidden_sizes=int(copies['hidden_dia_mask'].sum()), hidden_existence=int(copies['hidden_existence_mask'].sum()))
 
 
-def check_predictive(torch_model, copies, K=4, seed=0, log=print):
+def check_predictive(torch_model, copies, K=4, seed=0, log=print, weights_gradient=True):
     """D93: the predictive score of practice copies and its gradient to the generative parameters, JAX against PyTorch (from its joint).
     D104 am. 3: the reference is PyTorch in float64, same weights and noise. PyTorch's own float32 gradient is off that value by up to
     the bar under this measure (grad_torch32 reports it: the conditioning of the test point), so two float32 values could not be told
@@ -179,10 +181,10 @@ def check_predictive(torch_model, copies, K=4, seed=0, log=print):
     the gradient at a quarter of the draws or more (its lower quartile over the draws is under the bar). Rounding meets the bar at
     most draws (measured: lower quartile 0.0001 to 0.0003); a difference of the code misses it at every draw (0.15 and more at each of
     8 draws with weights 2 % apart)"""
-    result = _predictive_once(torch_model, copies, K, seed)
+    result = _predictive_once(torch_model, copies, K, seed, weights_gradient)
     result['pass'] = bool(result['score'] < 2e-4 and result['grad'] < 5e-3)
     if not result['pass']:
-        draws = [result] + [_predictive_once(torch_model, copies, K, seed + i) for i in range(1, PREDICTIVE_DRAWS)]
+        draws = [result] + [_predictive_once(torch_model, copies, K, seed + i, weights_gradient) for i in range(1, PREDICTIVE_DRAWS)]
         quartile = sorted(d['grad'] for d in draws)[len(draws) // 4 - 1]                # the gradient meets the bar at a quarter of the draws or more
         result.update(draws=len(draws), score_draws=[d['score'] for d in draws], grad_draws=[d['grad'] for d in draws], grad_torch32_draws=[d['grad_torch32'] for d in draws],
                       score_largest=max(d['score'] for d in draws), grad_lower_quartile=quartile, draws_under_the_bar=sum(d['grad'] < 5e-3 for d in draws))
@@ -268,15 +270,16 @@ def main(data, only=None):
                 b, v = built(rule)
                 run(f'growth cft, q flow + {label} ({b["covariates"].shape[-1]} covariates)', v, b, growth='cft', q='flow')
         for label, (b, v), form, options in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd', {}), ('with the plot level', built(dict(P, plotpool=True)), 'flex', {}),
-                                             ('with D101 (cft)', built(P), 'cft', D101), ('with growth trm', built(dict(P, hier=True)), 'trm', {}), ('with growth tra', built(dict(P, hier=True)), 'tra', {}), ('with growth trb', built(dict(P, hier=True)), 'trb', {}), ('with growth trh', built(dict(P, hier=True)), 'trh', {})) + ((('with what the stand shows and the plot level (cft)', built(dict(P, stand=True, plotpool=True)), 'cft', {}),) if stand else ()):
+                                             ('with D101 (cft)', built(P), 'cft', D101), ('with no gradient through the draws\' weights (cft)', built(P), 'cft', dict(weights_gradient=False)), ('with growth trm', built(dict(P, hier=True)), 'trm', {}), ('with growth tra', built(dict(P, hier=True)), 'tra', {}), ('with growth trb', built(dict(P, hier=True)), 'trb', {}), ('with growth trh', built(dict(P, hier=True)), 'trh', {})) + ((('with what the stand shows and the plot level (cft)', built(dict(P, stand=True, plotpool=True)), 'cft', {}),) if stand else ()):
             if only and only not in label: continue
+            options = dict(options); through_weights = options.pop('weights_gradient', True)      # D93 am. 8: a form of the score, not of the model
             copies = practice_tensors(full, v, log=lambda *x: None)
             torch.manual_seed(0)
             print(f'predictive score {label}, {copies["valid"].shape[0]} practice copies:', end=' ')
             model = perturbed(make_model(v, age=True, q='flow', height='t', growth=form, **options))
             if form == 'trb':             # D104 am. 3: for this score the tree effects' posterior weights at a tenth of the noise, as trh's correction (D103 am. 3): at the full
                 with torch.no_grad(): model.growth.effect_posterior.weight.mul_(0.1)     # noise the inverted step puts 15 % of the hidden sizes at the 1 in floor, and the
-            passed = check_predictive(model, copies)['pass']                             # score (about -1,585 a copy) is compared in float32's noise
+            passed = check_predictive(model, copies, weights_gradient=through_weights)['pass']                             # score (about -1,585 a copy) is compared in float32's noise
             ok &= passed
             if not passed: failed.append('predictive score ' + label)
     print('equivalence', 'PASS' if ok else 'FAIL: ' + '; '.join(failed))               # the bundle's gate shows this line only: it names what failed

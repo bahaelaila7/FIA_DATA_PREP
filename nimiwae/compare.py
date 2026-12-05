@@ -254,6 +254,55 @@ def compare107(out, bases, arms, epoch=60, name=None):
     runs.write(result, name or 'd107_compare.json')
 
 
+APART_FALL = 0.25      # D93 am. 8: nats per tree the monitor bound at the last epoch may be under its own largest value
+
+
+def training_state(folder, epoch=60):
+    """D93 am. 8, rule 1: has the training in `folder` (a run's fold folder) come apart? From its own files: curve.json (the bound on the
+    monitor plots, which the run never fits) and the epoch lines of run.log (the loss). `came_apart`: a loss or a monitor bound that is
+    not finite at any epoch, or, trained to `epoch`, the monitor bound there more than APART_FALL under its largest value. `held`:
+    trained to `epoch` (the model of that epoch is saved) and neither. `unfinished`: not trained to `epoch` and nothing not finite so far
+    (no reading yet). `absent`: no run.log."""
+    if not os.path.exists(f'{folder}/run.log'): return dict(state='absent')
+    finite = lambda x: isinstance(x, (int, float)) and x == x and abs(x) != float('inf')
+    losses = []
+    for line in open(f'{folder}/run.log', errors='replace'):
+        if line.startswith('{"epoch"') and '"loss"' in line:
+            try: record = json.loads(line[:line.rindex('}') + 1])
+            except ValueError: continue
+            losses.append((record['epoch'] + 1, record['loss']))
+    curve = [(c['epoch'], c['monitor_bound']) for c in json.load(open(f'{folder}/curve.json'))] if os.path.exists(f'{folder}/curve.json') else []
+    not_finite = sorted({e for e, x in losses if not finite(x)} | {e for e, x in curve if not finite(x)})
+    good = [(e, x) for e, x in curve if finite(x)]
+    result = dict(epochs_logged=max((e for e, _ in losses), default=0), not_finite_epochs=not_finite, finished=os.path.exists(f'{folder}/model_e{epoch}.pt'))
+    if good:
+        largest_epoch, largest = max(good, key=lambda p: (p[1], -p[0]))
+        result.update(largest=largest, largest_epoch=largest_epoch, last=good[-1][1], last_epoch=good[-1][0], fall=largest - good[-1][1])
+    if not_finite: return dict(result, state='came_apart', why=f'not finite at epoch {not_finite[0]}')
+    if not result['finished']: return dict(result, state='unfinished')
+    assert good and good[-1][0] == epoch, f'{folder}: trained to epoch {epoch}, and curve.json has no monitor bound at that epoch'
+    if result['fall'] > APART_FALL: return dict(result, state='came_apart', why=f'the monitor bound at epoch {epoch} is {result["fall"]:.3f} under its largest value (epoch {largest_epoch}); the bar is {APART_FALL}')
+    return dict(result, state='held')
+
+
+def came_apart(out, arms, epoch=60, name=None, fold='f0_age1'):
+    """D93 am. 8, the rule for an arm trained up to twice (run folders ARM and ARM_s1): what comes next for each arm.
+    `not_adopted`: a training of it came apart (rule 1 at seed 0: no second training; rule 2 at seed 1). `train_seed_0` / `train_seed_1`:
+    that training is not there or not finished. `compare107`: both held, D107's rule decides. arms: 'ARM,ARM,..'"""
+    arms = [arm for arm in (arms or '').split(',') if arm]
+    assert arms and len(set(arms)) == len(arms) and not any(arm.endswith('_s1') for arm in arms), '--apart --arms ARM[,ARM..]: the seed-0 run folders (ARM_s1 is read beside each)'
+    result = dict(epoch=epoch, fall_bar=APART_FALL, arms={})
+    for arm in arms:
+        seeds = [training_state(f'{out}/{run}/{fold}', epoch) for run in (arm, arm + '_s1')]
+        states = [s['state'] for s in seeds]
+        following = ('not_adopted' if 'came_apart' in states else 'train_seed_0' if states[0] != 'held' else 'train_seed_1' if states[1] != 'held' else 'compare107')
+        result['arms'][arm] = dict(seed_0=seeds[0], seed_1=seeds[1], next=following,
+                                   **({'verdict': 'not_adopted', 'why': f'the training with seed {states.index("came_apart")} came apart: ' + seeds[states.index('came_apart')]['why']} if following == 'not_adopted' else {}))
+    json.dump(result, open(f'{out}/{name or "d93_remedy_apart_compare.json"}', 'w'), indent=1, default=float)
+    print(json.dumps(result, indent=1, default=float))
+    return result
+
+
 def compare95(out, base, epoch=60):
     """D95: the constrained forms crp, cfp, cre, cfe against the base and control (d92_cft). No harm is the bar (a gain is not required:
     the constraint is the aim); walked in that order; none without harm: the base stays. `winner` is the run D94 goes on with."""

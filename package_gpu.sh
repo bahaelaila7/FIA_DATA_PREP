@@ -6,7 +6,7 @@ set -euo pipefail
 DATA=$1; OUT=$2; W=$(mktemp -d); mkdir -p "$W/nimiwae70/data"
 cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_cv_legacy.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py nimiwae98_turn.py nimiwae93_diag.py nimiwae_golden.py nimiwae103_variant.py "$W/nimiwae70/"
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
-mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py tests/nimiwae_d103.py tests/nimiwae_d104.py tests/nimiwae_d105.py tests/nimiwae_d107.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
+mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py tests/nimiwae_d103.py tests/nimiwae_d104.py tests/nimiwae_d105.py tests/nimiwae_d107.py tests/nimiwae_d93_apart.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
 md5sum "$DATA/seq.parquet" | cut -d' ' -f1 > "$W/nimiwae70/data.md5"            # the frame this bundle's code, lines and checks are made for
 if [ "${CODE_ONLY:-0}" = 1 ]; then rmdir "$W/nimiwae70/data"                    # nothing of data/ in the tar: unpacking leaves the machine's own in place
 else cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"; fi
@@ -119,14 +119,25 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   POST=d107      DECISIONS D107, no training: an arm trained twice against the base trained twice. D107_BASES (default d92_cft,d93_s1) and
 #                  D107_ARMS (default d105_stand,d105_stand_s1), each "SEED0,SEED1" run folders under out: the four on the D93 ruler (runs
 #                  already scored are kept), then the two-seed reading (out/d107_<arm>_compare.json; tests/nimiwae_d107.py runs first).
+#                  D107_APART="ARM,ARM.." (D93 am. 8): the came-apart rule on these arms first; an arm of which a training came apart is
+#                  not_adopted without a comparison (out/d93_remedy_apart_compare.json says why) and the step ends there.
 #   POST=d93diag   DECISIONS D93 am. 6, no training, CPU: why the training with the predictive score comes apart. nimiwae93_diag.py on every
 #                  saved checkpoint of d92_cft (the control), d93_pred and d93_pp_pred (out/d93_diag_turn.json, the lines in
 #                  out/d93_diag.log), then nimiwae98_turn.py on the same runs (out/d93_pred_turn.json, out/d93_pp_pred_turn.json).
+#   POST=d93r      DECISIONS D93 am. 8, no training: the first look at the remedy's arms (D93R_ARMS, default "pnw pd101"; seed 0). The rule
+#                  for a training that came apart (out/d93_remedy_apart_compare.json; tests/nimiwae_d93_apart.py runs first), the D93
+#                  ruler and D93's one-seed table on the arms trained to the end (out/d93_remedy_compare.json: a reading, D107 decides),
+#                  nimiwae98_turn.py on every arm (out/d93_<arm>_turn.json) and nimiwae93_diag.py on the arms that held
+#                  (out/d93_remedy_diag_turn.json). Then PROBE=d93 with D93_ARMS="pnw_s1" / "pd101_s1" and POST=d107.
 #   PROBE=d93      DECISIONS D93 on fold 0, JAX, 60 epochs: plot-level pooling (pp), the predictive score on practice copies of microplot
 #                  lineages (pred) and both (pp_pred), on the setup of the base run: D93_BASE=<run folder under out>, default the D92 verdict
 #                  (out/d92_compare.json) or, without one, d91_pool. The base's rules and growth law are read from its own q.json. D93_ARMS picks.
 #                  D93_ARMS="pp pred pp_pred s1" adds s1 (am. 4): the base's own setup once more with another seed, into out/d93_s1.
 #                  POST=d93 with D93_ARMS=finished compares the arms that are trained to the end (the queue's step).
+#                  D93_ARMS="pnw" / "pd101" (am. 8, the remedy's arms): the predictive score with no gradient through the draws' weights
+#                  (--pred 1 --prednw 1), and the score as built with D101's switch (--pred 1 --d101 1), into out/d93_pnw, out/d93_pd101.
+#                  D93_ARMS="pnw_s1" / "pd101_s1": the same once more with --seed 1, only where the first training held (am. 8, rule 1:
+#                  an arm that came apart gets no second training; the step then ends without one).
 #   POST=d93       no training: the base run and the D93 arms scored with the D93 ruler (the fold's held plots AND the VAL plots, 3 scoring
 #                  seeds, the design check, sharpness), then the bars (out/d93_compare.json). RULER=<run folder> applies the ruler to one run.
 #                  Where out/d93_s1 is finished: the same ruler on it, and what it differs by from the base (out/d93_seed_compare.json).
@@ -262,7 +273,16 @@ flags_of() { python -I -c "
 import json
 q = json.load(open('out/$1/f0_age1/q.json')); fr = q.get('frame', {})
 assert q.get('q') == 'flow' and q.get('d74') and q.get('d76') and q.get('backend') == 'jax' and fr.get('pool'), 'the base must be a JAX flow run with D74, D76 and the subplot level: ' + json.dumps(q)
-print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool', 'disc', 'stand') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else '') + (' --d101 1' if q.get('d101') else ''))"; }
+print(' '.join(f'--{k} 1' for k in ('d90', 'nbfate', 'pool', 'nohand', 'evyr', 'evt', 'trig', 'plotpool', 'disc', 'stand') if fr.get(k)) + (' --growth ' + q['growth'] if q.get('growth') else '') + (' --pred 1' if q.get('pred') else '') + (' --prednw 1' if q.get('prednw') else '') + (' --d101 1' if q.get('d101') else ''))"; }
+finite_checkpoints() { python -I -c "
+import os, sys, torch
+keep = []
+for e in sys.argv[2].split(','):
+    p = f'out/{sys.argv[1]}/f0_age1/model_e{e}.pt'
+    if os.path.exists(p) and all(bool(torch.isfinite(t).all()) for t in torch.load(p, map_location='cpu', weights_only=False)['state'].values() if torch.is_tensor(t) and t.is_floating_point()): keep.append(e)
+print(','.join(keep))" "$1" "$2"; }                                        # RUN EPOCHS -> the epochs whose saved model is there and finite
+next_of() { python -I nimiwae70_cv.py --out out --apart --arms "$1" --compare-epoch "$3" > /dev/null || return 1    # ARMS ARM EPOCH -> what comes next for ARM (D93 am. 8) | why
+  python -I -c "import json, sys; a = json.load(open('out/d93_remedy_apart_compare.json'))['arms'][sys.argv[1]]; print(a['next'], '|', a.get('why', ''))" "$2"; }
 RUNS102_ALL="d91_pool d92_cr d92_cft d95_crp d95_cfp d97_cfa d98_hir d98_hic d101b_cft d101b_hir d101b_hic d103_trm d103_tra d103_tra0 d103_trb d103_trh"   # the runs the forecasting test reads when they are there
 if [ "$PROBE" = d104 ] || [ "$POST" = d104 ]; then                       # D104: the climate at the plot beside the ecoregion's, on the base's setup
   BASE104=${D104_BASE:-d92_cft}
@@ -531,7 +551,7 @@ if [ "$POST" = d94 ]; then
   echo "done: copy out/d94_* (the arm folders, d94_compare.json, d94_noise.json) and out/$BASE94/f0_age1/{rows93,design93}_e60.parquet, ruler93_e60.json back"
   exit 0
 fi
-if [ "$PROBE" = d93 ] || [ "$POST" = d93 ]; then                         # D93: the base run (its rules, growth law and K from its own record)
+if [ "$PROBE" = d93 ] || [ "$POST" = d93 ] || [ "$POST" = d93r ]; then   # D93: the base run (its rules, growth law and K from its own record)
   # the base: what D94 accepted (its arm, at that arm's last epoch), else what D92 adopted, else d91_pool
   BASE93=${D93_BASE:-$(python -I -c "
 import json, os
@@ -556,7 +576,15 @@ if [ "$PROBE" = d93 ]; then
   echo "D93 on fold 0 (JAX): arms $ARMS93 on the setup of $BASE93 ($BF93), $EP93 epochs (checkpoints $CK93); ${P93:=${P_D93:-1}} at a time"
   for x in $ARMS93; do case "$x" in pp) echo "pp --plotpool 1 $BF93";; pred) echo "pred --pred 1 $BF93";; pp_pred) echo "pp_pred --plotpool 1 --pred 1 $BF93";;
     s1) echo "s1 --seed 1 $BF93";;                                        # am. 4: the base's own setup once more, another seed (not an arm of the walk)
-    *) echo "unknown D93 arm $x (pp, pred, pp_pred, s1)" >&2; exit 1;; esac; done > out/.d93_arms || exit 1
+    pnw) echo "pnw --pred 1 --prednw 1 $BF93";; pd101) echo "pd101 --pred 1 --d101 1 $BF93";;      # am. 8: the remedy's arms
+    pnw_s1|pd101_s1) a=${x%_s1}                                           # am. 8: once more with another seed, only where the first training held
+      nx=$(next_of "d93_pnw,d93_pd101" "d93_$a" "$EP93") || { echo "cannot read the state of out/d93_$a (nimiwae70_cv.py --apart)" >&2; exit 1; }
+      case "$nx" in train_seed_1*) if [ "$a" = pnw ]; then echo "$x --pred 1 --prednw 1 --seed 1 $BF93"; else echo "$x --pred 1 --d101 1 --seed 1 $BF93"; fi;;
+        not_adopted*) echo "D93 am. 8: d93_$a is not_adopted, no second training:${nx#*|}" >&2;;
+        compare107*) echo "out/d93_$x is trained to the end already" >&2;;
+        *) echo "out/d93_$a is not trained to the end: PROBE=d93 with D93_ARMS=\"$a\" first" >&2; exit 1;; esac;;
+    *) echo "unknown D93 arm $x (pp, pred, pp_pred, s1, pnw, pd101, pnw_s1, pd101_s1)" >&2; exit 1;; esac; done > out/.d93_arms || exit 1
+  [ -s out/.d93_arms ] || { echo "nothing to train"; exit 0; }
   cat out/.d93_arms | xargs -P "$P93" -L 1 --process-slot-var=SLOT bash -c \
     'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d93_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts '"$CK93"' --backend jax --device '"$D"' --threads '"$N"' "$@"' \
     || { echo "an arm stopped or FAILED: see out/d93_*/f0_age1/run.log; rerun PROBE=d93 (finished epochs are kept)"; exit 1; }
@@ -579,9 +607,44 @@ if [ "$POST" = d93 ]; then
   echo "done: copy out/d93_* (the arm folders, out/d93_compare.json, out/d93_seed_compare.json) and out/$BASE93/f0_age1/{rows93,design93}_e60.parquet, ruler93_e60.json back"
   exit 0
 fi
+if [ "$POST" = d93r ]; then                                               # D93 am. 8: the first look at the remedy's arms (their first training), no training here
+  ARMS93R=${D93R_ARMS:-pnw pd101}; LIST93R=$(for x in $ARMS93R; do printf 'd93_%s\n' "$x"; done | paste -sd, -)
+  python -I tests/nimiwae_d93_apart.py . | tail -12 || { echo "the checks of the came-apart rule FAILED (tests/nimiwae_d93_apart.py)"; exit 1; }
+  python -I nimiwae70_cv.py --out out --apart --arms "$LIST93R" --compare-epoch "$EP93" | tail -120 || { echo "the came-apart rule FAILED (nimiwae70_cv.py --apart)"; exit 1; }
+  FIN93R=""; HELD93R=""; READ93R=""; PENDING93R=""
+  for x in $ARMS93R; do
+    st=$(python -I -c "import json, sys; print(json.load(open('out/d93_remedy_apart_compare.json'))['arms'][sys.argv[1]]['seed_0']['state'])" "d93_$x") || { echo "cannot read out/d93_remedy_apart_compare.json"; exit 1; }
+    case "$st" in held) HELD93R="$HELD93R d93_$x"; FIN93R="$FIN93R d93_$x"; READ93R="$READ93R d93_$x";;
+      came_apart) READ93R="$READ93R d93_$x"; [ -f "out/d93_$x/f0_age1/model_e$EP93.pt" ] && FIN93R="$FIN93R d93_$x";;
+      *) PENDING93R="$PENDING93R d93_$x($st)";; esac; done
+  echo "D93 am. 8, the first look: held:${HELD93R:- none}; trained to the end:${FIN93R:- none}; no reading yet:${PENDING93R:- none}"
+  if [ -n "$FIN93R" ]; then                                               # the D93 ruler and D93's one-seed table: a reading (D107 decides, with two trainings a side)
+    for r in $BASE93 $FIN93R; do
+      python -I nimiwae70_cv.py --data data --fold 0 --rescore93 "out/$r" --compare-epoch "$EP93" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d93r (finished runs are kept)"; exit 1; }
+    done
+    python -I nimiwae70_cv.py --out out --compare93 --ref93 "$BASE93" --arms "$(echo $FIN93R | tr ' ' ',')" --compare-epoch "$EP93" --cmp-name d93_remedy_compare.json | tail -150 || { echo "the one-seed table FAILED"; exit 1; }
+  fi
+  for r in $READ93R; do                                                   # the latent's place and the bound at every saved, finite checkpoint, beside the base
+    E=$(finite_checkpoints "$r" "$CK93") || { echo "cannot read the checkpoints of out/$r"; exit 1; }
+    [ -n "$E" ] || { echo "out/$r: no saved, finite checkpoint among $CK93: not read"; continue; }
+    python -I nimiwae98_turn.py data out --runs "$BASE93" "$r" --epochs "$E" --plots 40 --big 512 --samples held-aside --threads "$N" --json "out/${r}_turn.json" || { echo "the checkpoint readings FAILED on out/$r (nimiwae98_turn.py)"; exit 1; }
+  done
+  if [ -n "$HELD93R" ]; then                                              # the diagnosis of am. 6 once more, on the arms that held (the base was read at POST=d93diag, on the same samples)
+    set -- $HELD93R; set -o pipefail
+    python -I nimiwae93_diag.py data out --runs $HELD93R --epochs "$CK93" --weight-from "$1" --threads "$N" ${D93DIAG_ARGS:-} --json out/d93_remedy_diag_turn.json 2>&1 | tee out/d93_remedy_diag.log || { echo "the diagnosis FAILED (nimiwae93_diag.py): see out/d93_remedy_diag.log"; exit 1; }
+  fi
+  [ -z "$PENDING93R" ] || { echo "not trained to the end, no reading:$PENDING93R: PROBE=d93 with D93_ARMS=\"...\" first, then POST=d93r again"; exit 1; }
+  echo "done: out/d93_remedy_apart_compare.json, out/d93_remedy_compare.json, out/d93_<arm>_turn.json, out/d93_remedy_diag_turn.json (the watcher serves them)"
+  exit 0
+fi
 if [ "$POST" = d107 ]; then                                               # D107: an arm trained twice against the base trained twice, on the D93 ruler
   BASES107=${D107_BASES:-d92_cft,d93_s1}; ARMS107=${D107_ARMS:-d105_stand,d105_stand_s1}; EP107=${D107_EPOCHS:-60}
   NAME107=${D107_NAME:-d107_${ARMS107%%,*}_compare.json}
+  if [ -n "${D107_APART:-}" ]; then                                       # D93 am. 8: an arm of which a training came apart is not compared (rules 1 and 2)
+    NX107=$(next_of "$D107_APART" "${ARMS107%%,*}" "$EP107") || { echo "the came-apart rule FAILED (nimiwae70_cv.py --apart)"; exit 1; }
+    case "$NX107" in not_adopted*) echo "D93 am. 8: ${ARMS107%%,*} is not_adopted without a comparison:${NX107#*|} (out/d93_remedy_apart_compare.json)"; exit 0;;
+      compare107*) ;; *) echo "${ARMS107%%,*}: ${NX107%% *} first (a training is not finished)"; exit 1;; esac
+  fi
   python -I tests/nimiwae_d107.py . | tail -10 || { echo "the checks of the two-seed reading FAILED (tests/nimiwae_d107.py)"; exit 1; }
   for r in $(echo "$BASES107,$ARMS107" | tr ',' ' '); do                  # one at a time; runs already scored are kept
     [ -f "out/$r/f0_age1/model_e$EP107.pt" ] || { echo "missing out/$r/f0_age1/model_e$EP107.pt (D107_BASES / D107_ARMS: \"SEED0,SEED1\" run folders that are trained to the end)"; exit 1; }
@@ -599,13 +662,7 @@ if [ "$POST" = d93diag ]; then                                            # D93 
   python -I nimiwae93_diag.py data out --runs $RUNS93D --epochs "$EPS93D" --weight-from "$FROM93D" --threads "$N" ${D93DIAG_ARGS:-} --json out/d93_diag_turn.json 2>&1 | tee out/d93_diag.log || { echo "the diagnosis FAILED (nimiwae93_diag.py): see out/d93_diag.log"; exit 1; }
   for r in $RUNS93D; do                                                   # the latent's scale and the bound of every checkpoint that is saved and finite (D98 am. 3's reading)
     [ "$r" = "${RUNS93D%% *}" ] && continue                               # the first run is the control: it is read beside each of the others
-    E=$(python -I -c "
-import os, sys, torch
-keep = []
-for e in sys.argv[2].split(','):
-    p = f'out/{sys.argv[1]}/f0_age1/model_e{e}.pt'
-    if os.path.exists(p) and all(bool(torch.isfinite(t).all()) for t in torch.load(p, map_location='cpu', weights_only=False)['state'].values() if torch.is_tensor(t) and t.is_floating_point()): keep.append(e)
-print(','.join(keep))" "$r" "$EPS93D") || { echo "cannot read the checkpoints of out/$r"; exit 1; }
+    E=$(finite_checkpoints "$r" "$EPS93D") || { echo "cannot read the checkpoints of out/$r"; exit 1; }
     [ -n "$E" ] || { echo "out/$r: no saved, finite checkpoint among $EPS93D: not read"; continue; }
     python -I nimiwae98_turn.py data out --runs ${RUNS93D%% *} $r --epochs "$E" --plots 40 --big 512 --samples held-aside --threads "$N" --json "out/${r}_turn.json" || { echo "the checkpoint readings FAILED on out/$r (nimiwae98_turn.py)"; exit 1; }
   done
@@ -942,6 +999,20 @@ d107_stand    | POST=d107
 #    (touch out/QUEUE_STOP ends the wait). A queue started from the first D105 bundle takes this list at batch_c and goes on at step 5
 batch_c       | @unpack ../nimiwae70_gpu_next.tar
 batch_d       | @unpack ../nimiwae70_gpu_next2.tar
+# 10. (in the bundle of 2026-12-05 evening) D93 am. 8, the remedy for the predictive score's training: the score with no gradient through
+#     the draws' weights (pnw), and the score as built with D101's switch (pd101); then the first look (has a training come apart; the
+#     D93 ruler; the latent's place by checkpoint; the diagnosis on what held)
+d93_pnw       | D93_BASE=d92_cft D93_ARMS="pnw" PROBE=d93
+d93_pd101     | D93_BASE=d92_cft D93_ARMS="pd101" PROBE=d93
+d93_remedy    | D93_BASE=d92_cft POST=d93r
+# 11. an arm that held is trained once more with another seed (one that came apart is not: the step ends without a training), then its two
+#     trainings against the base's two (D107)
+d93_pnw_s1    | D93_BASE=d92_cft D93_ARMS="pnw_s1" PROBE=d93
+d93_pd101_s1  | D93_BASE=d92_cft D93_ARMS="pd101_s1" PROBE=d93
+d107_pnw      | D107_ARMS=d93_pnw,d93_pnw_s1 D107_APART=d93_pnw,d93_pd101 POST=d107
+d107_pd101    | D107_ARMS=d93_pd101,d93_pd101_s1 D107_APART=d93_pnw,d93_pd101 POST=d107
+# 12. the bundle after this one
+batch_e       | @unpack ../nimiwae70_gpu_next3.tar
 R
 tar -cf "$OUT" -C "$W" nimiwae70
 mkdir -p "$W/end/nimiwae70"; date -u '+%F %T' > "$W/end/nimiwae70/bundle.end"; tar -rf "$OUT" -C "$W/end" nimiwae70/bundle.end   # the LAST member: a copy that holds it is whole (queue.sh's @unpack step looks for it)
