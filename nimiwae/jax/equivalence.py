@@ -3,7 +3,7 @@ log weights, the draws and both gradient sets (bound -> generative side, DReG ->
 round trip. Also the predictive score (D93).
 
     python -I nimiwae_jax/equivalence.py DATA      a real batch from the frame, every configuration the cross-validation trains"""
-import json, math, sys
+import contextlib, copy, json, math, sys
 import numpy as np, pandas as pd, torch
 import jax, jax.numpy as jnp
 from flax import nnx
@@ -96,11 +96,25 @@ def perturbed(torch_model, seed=1):
     return torch_model
 
 
-def check_predictive(torch_model, copies, K=4, seed=0, log=print):
-    """D93: the predictive score of practice copies and its gradient to the generative parameters, PyTorch (from its joint) against JAX"""
-    torch_model.eval()
-    model, n = weights.from_torch(torch_model), copies['valid'].shape[0]
-    noise = _noise(torch_model, n, K, seed)
+@contextlib.contextmanager
+def _double_precision():
+    """PyTorch in float64, for a reference without rounding of its own (D104 am. 3): the default type, the casts the model writes as
+    .float(), every layer's inputs, and the noise as the float32 values JAX is given. Everything is put back on leaving"""
+    randn, randn_like, to_float = torch.randn, torch.randn_like, torch.Tensor.float
+    torch.set_default_dtype(torch.float64)
+    torch.randn = lambda *size, **options: randn(*size, **{**options, 'dtype': torch.float32}).double()
+    torch.randn_like = lambda like, **options: randn_like(like.to(torch.float32), **options).to(like.dtype)
+    torch.Tensor.float = lambda tensor: tensor.double()
+    hook = torch.nn.modules.module.register_module_forward_pre_hook(lambda module, inputs: tuple(x.double() if torch.is_tensor(x) and x.is_floating_point() else x for x in inputs))
+    try: yield
+    finally:
+        hook.remove()
+        torch.randn, torch.randn_like, torch.Tensor.float = randn, randn_like, to_float
+        torch.set_default_dtype(torch.float32)
+
+
+def _predictive_torch(torch_model, copies, K, seed):
+    """D93: the predictive score of practice copies from PyTorch's joint and its gradient to the generative parameters: (score, {name: gradient})"""
     torch.manual_seed(seed)
     out = torch_model.joint(copies, K, dreg=True)
     w = torch.softmax(out['log_weight'], 0)[..., None]
@@ -113,21 +127,42 @@ def check_predictive(torch_model, copies, K=4, seed=0, log=print):
     existence = (copies['hidden_existence'] * torch.log(p_exists) + (1 - copies['hidden_existence']) * torch.log1p(-p_exists)) * copies['hidden_existence_mask']
     score = (size + existence).sum(-1)
     generative, _ = _split_parameters(torch_model)
-    theirs = dict(zip([n_ for n_, _ in generative], torch.autograd.grad(score.mean(), [p for _, p in generative], allow_unused=True)))
+    gradient = torch.autograd.grad(score.mean(), [p for _, p in generative], allow_unused=True)
+    return score.detach().numpy(), {name: None if g is None else g.double().numpy() for (name, _), g in zip(generative, gradient)}
+
+
+def _gradient_difference(ours, theirs):
+    """the largest difference of the gradients `ours` from the reference `theirs` (name -> array), and the parameter it is at. A gradient
+    agrees when its relative difference is small, or its absolute difference is below the float32 floor of this sum (1e-5 of the largest
+    gradient entry): parameters whose contributions cancel have gradients near 0 and no stable relative error"""
+    largest = max(float(np.abs(g).max()) for g in theirs.values() if g is not None)
+    worst, worst_name = 0.0, None
+    for name, g in theirs.items():
+        if g is None or ours.get(name) is None: continue
+        difference = min(_relative(ours[name], g), float(np.abs(np.asarray(ours[name], np.float64) - g).max()) / (1e-5 * largest) * 5e-3)
+        if difference > worst: worst, worst_name = difference, name
+    return worst, worst_name
+
+
+def check_predictive(torch_model, copies, K=4, seed=0, log=print):
+    """D93: the predictive score of practice copies and its gradient to the generative parameters, JAX against PyTorch (from its joint).
+    D104 am. 3: the reference is PyTorch in float64, same weights and noise. PyTorch's own float32 gradient is off that value by up to
+    the bar under this measure (grad_torch32 reports it: the conditioning of the test point), so two float32 values could not be told
+    apart from rounding"""
+    torch_model.eval()
+    model, n = weights.from_torch(torch_model), copies['valid'].shape[0]
+    noise = _noise(torch_model, n, K, seed)
+    reference = copy.deepcopy(torch_model).double()                  # before any pass of the model: it keeps tensors of its last pass
+    with _double_precision():
+        score, theirs = _predictive_torch(reference, {name: t.double() if torch.is_tensor(t) and t.is_floating_point() else t for name, t in copies.items()}, K, seed)
+    _, single = _predictive_torch(torch_model, copies, K, seed)
     on_device, tables = train.to_device(copies), train.record_tables(torch_model)
     graph, parameters, rest = nnx.split(model, nnx.Param, ...)
     ours_score = train.predictive_score(model, on_device, noise, tables)
     gradient = jax.grad(lambda p: train.predictive_score(nnx.merge(graph, p, rest), on_device, noise, tables).mean())(parameters)
     ours = weights.torch_layout(nnx.merge(graph, gradient, rest), torch_model)
-    # a gradient agrees when its relative difference is small, or its absolute difference is below the float32 floor of this sum (1e-5 of
-    # the largest gradient entry): parameters whose contributions cancel have gradients near 0 and no stable relative error
-    largest = max(float(g.abs().max()) for g in theirs.values() if g is not None)
-    worst, worst_name = 0.0, None
-    for name, g in theirs.items():
-        if name not in ours or g is None: continue
-        difference = min(_relative(ours[name], g.numpy()), float(np.abs(np.asarray(ours[name], np.float64) - g.numpy()).max()) / (1e-5 * largest) * 5e-3)
-        if difference > worst: worst, worst_name = difference, name
-    result = dict(score=_relative(ours_score, score.detach()), grad=worst, grad_worst=worst_name, mean_score=float(np.asarray(ours_score).mean()),
+    worst, worst_name = _gradient_difference(ours, theirs)
+    result = dict(score=_relative(ours_score, score), grad=worst, grad_worst=worst_name, grad_torch32=_gradient_difference(single, theirs)[0], mean_score=float(np.asarray(ours_score).mean()),
                   hidden_sizes=int(copies['hidden_dia_mask'].sum()), hidden_existence=int(copies['hidden_existence_mask'].sum()))
     result['pass'] = bool(result['score'] < 2e-4 and result['grad'] < 5e-3)
     log(json.dumps(result))
@@ -144,7 +179,7 @@ def main(data, only=None):
     sample = full.merge(site[VISIT + ['a_obs']].rename(columns={'a_obs': 'anc_agedia'}), on=VISIT, how='left')
     sample = sample.merge(sample[TREE_KEY].drop_duplicates().sample(n=300, random_state=0), on=TREE_KEY)
     records.set_record_table(full)
-    ok = True
+    ok, failed = True, []
 
     def built(frame=None, constants=CONSTANTS):
         """the batch and the vocabulary under frame rules, with the calibrated constants applied through the vocabulary"""
@@ -157,7 +192,9 @@ def main(data, only=None):
         if only and only not in label: return
         torch.manual_seed(0)
         print(label + ':', end=' ')
-        ok &= check(perturbed(make_model(vocabulary, **{'age': True, 'q': 'flow', 'height': 't', **options})), batch)['pass']
+        passed = check(perturbed(make_model(vocabulary, **{'age': True, 'q': 'flow', 'height': 't', **options})), batch)['pass']
+        ok &= passed
+        if not passed: failed.append(label)
     batch, vocabulary = built(constants=dict(age_coupling=COUPLING, miss_eps=0.05))
     print(f'batch: {batch["valid"].shape[0]} trees, {int(batch["has_anchor"].sum())} anchors, {int((batch["age_prior_shift"] != 0).sum())} coupled, '
           f'{int((batch["height_method"] == 1).sum())} visual heights, {int((batch["miss_keep"] < 1).sum())} crew-miss slots')
@@ -208,8 +245,13 @@ def main(data, only=None):
             copies = practice_tensors(full, v, log=lambda *x: None)
             torch.manual_seed(0)
             print(f'predictive score {label}, {copies["valid"].shape[0]} practice copies:', end=' ')
-            ok &= check_predictive(perturbed(make_model(v, age=True, q='flow', height='t', growth=form, **options)), copies)['pass']
-    print('equivalence', 'PASS' if ok else 'FAIL')
+            model = perturbed(make_model(v, age=True, q='flow', height='t', growth=form, **options))
+            if form == 'trb':             # D104 am. 3: for this score the tree effects' posterior weights at a tenth of the noise, as trh's correction (D103 am. 3): at the full
+                with torch.no_grad(): model.growth.effect_posterior.weight.mul_(0.1)     # noise the inverted step puts 15 % of the hidden sizes at the 1 in floor, and the
+            passed = check_predictive(model, copies)['pass']                             # score (about -1,585 a copy) is compared in float32's noise
+            ok &= passed
+            if not passed: failed.append('predictive score ' + label)
+    print('equivalence', 'PASS' if ok else 'FAIL: ' + '; '.join(failed))               # the bundle's gate shows this line only: it names what failed
     return ok
 
 
