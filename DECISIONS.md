@@ -2148,6 +2148,28 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Taken by the machine's queue 2026-12-05 13:21** (08:21 on its clock): `batch_b` unpacked the rebuilt bundle and `d93_diag` started.
 - **The watcher's page, found then (user: "cannot read the server: SyntaxError: JSON.parse"):** `data.json` carried the NaN losses of `d93_pp_pred` (from epoch 45) as the bare word `NaN`, which Python writes and reads and a browser refuses, so the page showed nothing. No run and no reading is touched (the readings of this file by script were never affected). Fixed in `nimiwae_watch.py` (`strict_json`: a number that is not finite becomes null; the page already skips a missing point); tested on the machine's own `data.json` of that minute and on the trial folder. It reaches the machine with the next bundle, or by copying the one file; either way the watcher has to be started again to use it.
 
+**Am. 2 (2026-12-05; MEASURED on the GPU machine through the queue: `out/d107_d105_stand_compare.json`, epoch 60; the first use of the rule, on D105's `stand`).**
+- **The runs:** bases `d92_cft` (seed 0), `d93_s1` (seed 1); arm `d105_stand`, `d105_stand_s1`. Both trainings of the arm held (monitor bound 2.166 and 2.083 at epoch 60, each its largest value). 535,620 of 535,620 instances are scored by all four.
+- **The readings** (arm less base; averaged with its 5th to 95th percentile over plots; the spread of the base's two and of the arm's two):
+
+| measure | seed 0 | seed 1 | averaged | spread, base / arm | shown |
+|---|---|---|---|---|---|
+| E1 (Brier) | −0.00117 | −0.00124 | −0.00121 (−0.00182 to −0.00059), −2.6 % | 0.00092 / 0.00085 | yes: better |
+| E2 (Brier) | −0.00077 | −0.00086 | −0.00081 (−0.00093 to −0.00069), −1.0 % | 0.00003 / 0.00006 | yes: better |
+| E3 (Brier) | +0.00026 | −0.00015 | +0.00006 (−0.00008 to +0.00020) | 0.00024 / 0.00016 | no |
+| size error | +0.3 % | −6.1 % | −3.0 % (−3.8 % to −2.3 %) | 6.3 % / 0.4 % | no |
+| G1 (yr) | −0.0006 | −0.0005 | −0.0005 (−0.0017 to +0.0004) | 0.0002 / 0.0003 | no |
+
+- **By the rule:** no harm (nothing shown worse); a gain shown on E1. **Verdict `adopt`: `d105_stand`, the user's to accept.**
+- **What the numbers carry, said plainly:**
+  - *E1:* the two seeds give nearly the same difference, each with an interval under 0; the averaged gain is 1.3 times the spread. It is small: 0.0456 to 0.0444.
+  - *E2:* shown by a wide margin (13 times the spread); a gain is not registered on E2, so it does not enter the verdict.
+  - *Size:* nothing is shown. The arm's two trainings agree (0.1277, 0.1271) and so does the base at seed 0 (0.1273); the base at seed 1 stands apart (0.1354), and the averaged −3.0 % is that one training. Three of the four trainings sit at 0.127.
+  - *The spread is one pair a side.* A third seed a side (two trainings, about 3 hours) would say more on E1; the rule as registered does not ask for it.
+- **By checkpoint, the arm at seed 1** (its own scores, one scoring seed; epochs 12 to 60): E1 0.0471, 0.0456, 0.0444, 0.0430, 0.0425; size 0.1440, 0.1334, 0.1301, 0.1261, 0.1270 (the other three runs: D105 am. 3).
+- **If accepted:** the base of later arms is `d92_cft`'s setup with `--stand 1` on the frame `d105`. The arms already registered against `d92_cft` (D93 am. 8) stay as registered. Owed before any product from it: the layer's port to the package (D99), and the production choice, which is still the user's.
+- **The queue after it:** took `batch_c` at 17:48 and waits at `batch_d` for `../nimiwae70_gpu_next2.tar` (the bundle of D93 am. 9, handed over at 15:35 under both names).
+
 ## D105 — Before a tree's first record: what the stand shows at that visit as plain inputs, measured in the open first (user, 2026-12-05: "Revise the model (semantically) thoroughly, and let me know what we can improve to make the prediction better (fixing loose variables). Especially when it comes to pre-debut."; on the report: "yes start with step 1, and prepare the D93 arms"; then "prepare all the proposed fixes to run one after another"; recorded before the open test is run on the real frame and before any model code)
 
 **What the review found** (a reading of `nimiwae/constants.py`, `model.py`, `growth.py`, `tensors.py`, `benchmarks.py`, `posterior.py` and of D86, D93, D101 to D103; no run).
@@ -2261,6 +2283,8 @@ K5: K4 with `age`, `seed`, `stand`, `small`. Beside the size lines: **the bare f
 - **By checkpoint** (each run's own scores, one scoring seed; epochs 12, 24, 36, 48, 60). E1: arm 0.0495, 0.0471, 0.0443, 0.0435, 0.0419; base 0.0493, 0.0461, 0.0448, 0.0441, 0.0427; base at seed 1 0.0498, 0.0451, 0.0446, 0.0447, 0.0442. Size: arm 0.1436, 0.1350, 0.1311, 0.1313, 0.1286; base 0.1394, 0.1330, 0.1310, 0.1294, 0.1292; base at seed 1 0.1435, 0.1391, 0.1359, 0.1339, 0.1350.
 - **What stands:** `d92_cft`. The reading agrees with what the open test foretold (am. 1: the rule can matter on existence, hardly on size), and one training cannot show it. Next: `d105_stand_s1` and `out/d107_d105_stand_compare.json` (D107's rule, registered before this arm trained).
 - **`d105_all` was not run** (marked done on the machine): it carries the predictive term whose training comes apart (D93 am. 5); no reading.
+
+**Am. 4 (2026-12-05; the two-seed reading is in: D107 am. 2).** Verdict by D107's rule: `adopt` for `d105_stand` (a gain shown on E1: −0.0012 Brier, −2.6 %, at both seeds; E2 −0.0008; nothing shown on size, E3 or G1; no harm). The user's to accept; until then `d92_cft` stands.
 
 ## D104 — The climate at the plot (PRISM rasters over a half-mile disc) beside the ecoregion's (user, 2026-12-04: "hmm, I think we need to redo NIMIWAE with this climate data (adding it, not replacing the current)"; then: "prepare a new bundle for NIMIWAE that incorporates this disc data."; recorded before any code)
 
