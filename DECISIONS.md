@@ -2105,6 +2105,26 @@ User: anchors as joint-likelihood observations (the D70 design, "constrain each 
 - **Read and found right:** the sort order of the record table (subplot, visit, tree number); the end record is the first slot on or after the end date and never a live slot; own-record exclusion and counts; the only id-changing copy is the end benchmark's, which keeps its original number; `compare91`'s subsets, joins and adoption rule; the JAX trainer's calibration order and fingerprint.
 - **Checks after the changes:** verify 125 / 125; equivalence PASS in all 14 configurations.
 
+## D107 — Two trainings per arm: a difference counts when it is beyond what two trainings of one setup differ by (user, 2026-12-05: "yes to both: two seeds and diagnose the predictive score")
+
+**Why.** D93 am. 5: the base's own setup trained with another seed differs from the base by 6.3 % on the size error (the no-harm bar is +1 %) and by +0.0009 Brier on E1 (bar +0.002). The plot bootstrap of a comparison holds the plots' sampling, not the training's, so one training against one called "harm" inside what trainings differ by (D104, D101).
+
+**What is trained.** An arm that matters is trained twice, seed 0 (as always) and seed 1 (`--seed 1`, folder `<arm>_s1`), and read against the base's two: `d92_cft` (seed 0) and `d93_s1` (seed 1). First use: D105's `d105_stand` and `d105_stand_s1`.
+
+**Readings** (the D93 ruler, held + VAL plots, the instances all four runs score, plot bootstrap 5 to 95 %), for each of E1, E2, E3 (Brier), the size error (a ratio) and G1 (yr):
+- *seed by seed:* arm less base at seed 0, and at seed 1;
+- *averaged:* the mean of the arm's two less the mean of the base's two, instance by instance, with its interval;
+- *the spread:* the larger of |base at seed 1 less base at seed 0| and |arm at seed 1 less arm at seed 0|.
+- A difference is **shown** when the two seed-by-seed differences have the same sign, the averaged difference is larger in size than the spread, and its interval excludes 0.
+
+**Rule.** Harm: a worsening that is shown on E1, E2, E3, the size error or G1 and whose averaged 95th percentile is above the D91 bar (+0.002 Brier, +1 % size, +0.05 yr). Gain: an improvement that is shown on E1 or the size error. `adopt`: no harm and a gain (the user's to accept, as before); `no_gain`: neither; `not_adopted`: harm.
+
+**What it cannot do, said before any run.** With two trainings a side, the averaged difference still carries about what one training varies by (on the size error, of the order of 5 %). A harm or a gain smaller than the spread cannot be shown: the +1 % size bar is not decidable at two seeds, and this rule does not pretend it is. On E1 the spread seen so far (0.0009) is under the bar (0.002). A measure that matters at 1 % needs more seeds: 1.7 h of GPU a training, the user's call where a reading is close.
+
+**Options.** (1) This rule: taken. (2) Keep one training against one with the registered bars: rejected, it called harm inside the noise (D93 am. 5). (3) Four or more seeds a side from the start: not now (7 h and more an arm); taken up where a reading is close. (4) Bars scaled by an estimated variance of trainings: rejected, one pair gives no usable variance.
+
+**Not changed:** past verdicts, D93's bars for its own arms, the ruler, the base.
+
 ## D105 — Before a tree's first record: what the stand shows at that visit as plain inputs, measured in the open first (user, 2026-12-05: "Revise the model (semantically) thoroughly, and let me know what we can improve to make the prediction better (fixing loose variables). Especially when it comes to pre-debut."; on the report: "yes start with step 1, and prepare the D93 arms"; then "prepare all the proposed fixes to run one after another"; recorded before the open test is run on the real frame and before any model code)
 
 **What the review found** (a reading of `nimiwae/constants.py`, `model.py`, `growth.py`, `tensors.py`, `benchmarks.py`, `posterior.py` and of D86, D93, D101 to D103; no run).
@@ -3141,6 +3161,21 @@ What it says:
 
 **Runs (fold 0, JAX, 60 epochs), on the setup adopted when they start (the D92 verdict, else `d91_pool`), read from that run's own record:** arms `pp` (2), `pred` (1), `pp_pred` (both); reference: the adopted run.
 **Bars** (the ruler above): no harm as D91 (95th percentile of arm - reference at most +0.002 Brier on E1, E2, E3, +1 % size, +0.05 yr G1 from the checkpoint's age rows); gain: 5th percentile of the gain above 0 on E1 or size. **Adoption:** walk `pp`, `pred`, `pp_pred`; the first that passes is the incumbent; a later passing arm replaces it only if it beats it (5th percentile above 0 on E1 or size). The design check and the sharpness are readings this time: an arm that passes while its P(exists) leaves the microplot range where the reference's does not is flagged for the user and not adopted by the script.
+
+**D93 amendment 6 (2026-12-05; user: "diagnose the predictive score"; registered before its script; nothing is trained).**
+- **What is read** (`nimiwae93_diag.py`, PyTorch on the CPU, and `nimiwae98_turn.py` beside it) on the saved checkpoints of `d93_pred` (12 to 60), of `d93_pp_pred` (12 to 36) and, as the control, of `d92_cft` (12 to 60: what the term would pull on a model it never trained). One fixed sample of practice copies from fitting plots and one from held plots, K = 32 as in training, fixed noise:
+  1. the score a copy (its size part and its existence part), fit against held; the hidden sizes' error, the parts of the predictive variance, the copies' effective draws;
+  2. the score's gradient to the generative parameters, split in two: through the draws' weights (the predictions held fixed) and through the predictions (the weights held fixed). For each part its norm, its cosine with the bound's gradient on a sample of fitting trees, and the pull: the term's weight x |score gradient| over |bound gradient|;
+  3. a step along each part (three sizes): what it does to the fit score, the held score, the held bound and the effective draws;
+  4. `nimiwae98_turn.py`'s readings (the latent's scale, draws outside the box, the bound at 32 and at 512 draws, which part of the log weight pays);
+  5. from `run.log`, the training's own mean score by epoch.
+- **What each outcome would mean, said before the reading:**
+  - *H1, the weights.* The part through the weights is the larger, it opposes the bound (cosine under 0), and a step along it raises the fit score while the held bound and the effective draws fall and the held score does not follow; the part through the predictions does none of this. Remedy to register then: no gradient through the weights (the score teaches the predictions at the draws; the weights stay the bound's).
+  - *H2, the pull.* Both parts behave, and the pull grows through training (the bound's gradient shrinks as the fit settles, the score's does not). Remedy: the term's weight tied to the bound's gradient, or the term switched off after a set epoch.
+  - *H3, the latent's scale* (as D98 am. 3 and `trh`): the proposal's scale runs away (draws outside the box, the drawn sd of the first diameter) where the base's does not. Remedy: D101's switch for this arm.
+  - *H4, the copies learned by heart.* The fit score keeps rising while the held score falls with the bound intact. Remedy: more lineages a step, or a lower weight.
+  - *None of these:* reported as such. No remedy is built on a guess.
+- **A reading, no bar.** A remedy is registered after it with its arm and its bars (D107's rule: two seeds).
 
 **D93 amendment 5 (2026-12-05; MEASURED on the GPU machine through the queue of am. 4: `out/d93_compare.json`, `out/d93_seed_compare.json` and the runs' curves, read from the watcher; 60 epochs, the D93 ruler on held + VAL plots, base `d92_cft`).**
 - **Verdict by the registered walk: no arm passes; `d92_cft` stays.**
