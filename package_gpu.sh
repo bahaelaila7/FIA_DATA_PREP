@@ -4,9 +4,9 @@
 # unpacked over that folder, run.sh checks that data/seq.parquet is the frame the bundle was made for (data.md5) and stops if it is not.
 set -euo pipefail
 DATA=$1; OUT=$2; W=$(mktemp -d); mkdir -p "$W/nimiwae70/data"
-cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_cv_legacy.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py nimiwae98_turn.py nimiwae_golden.py nimiwae103_variant.py "$W/nimiwae70/"
+cp nimiwae56.py nimiwae_flow.py nimiwae70.py nimiwae70_score.py nimiwae70_cv.py nimiwae70_cv_legacy.py nimiwae70_verify.py nimiwae70_flowcheck.py nimiwae70_gatepull.py nimiwae70_d85test.py nimiwae70_layer.py nimiwae90_check.py nimiwae_watch.py nimiwae98_turn.py nimiwae93_diag.py nimiwae_golden.py nimiwae103_variant.py "$W/nimiwae70/"
 mkdir -p "$W/nimiwae70/nimiwae_jax" && cp nimiwae_jax/*.py "$W/nimiwae70/nimiwae_jax/"
-mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py tests/nimiwae_d103.py tests/nimiwae_d104.py tests/nimiwae_d105.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
+mkdir -p "$W/nimiwae70/nimiwae/jax" "$W/nimiwae70/tests" && cp nimiwae/*.py "$W/nimiwae70/nimiwae/" && cp nimiwae/jax/*.py "$W/nimiwae70/nimiwae/jax/" && cp tests/nimiwae_port_*.py tests/nimiwae_equivalence.py tests/nimiwae_d103.py tests/nimiwae_d104.py tests/nimiwae_d105.py tests/nimiwae_d107.py "$W/nimiwae70/tests/"   # D99: the package the command runs, and its checks against the code of before
 md5sum "$DATA/seq.parquet" | cut -d' ' -f1 > "$W/nimiwae70/data.md5"            # the frame this bundle's code, lines and checks are made for
 if [ "${CODE_ONLY:-0}" = 1 ]; then rmdir "$W/nimiwae70/data"                    # nothing of data/ in the tar: unpacking leaves the machine's own in place
 else cp "$DATA/seq.parquet" "$DATA/site_refs.parquet" "$DATA/site_refs_d70.parquet" "$DATA/planted_refs.parquet" "$DATA/ht_refs.parquet" "$W/nimiwae70/data/"; fi
@@ -115,6 +115,13 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #                  must be the d105 frame (nimiwae105_frame.py); the rule's checks (tests/nimiwae_d105.py) run first. Resumable per epoch.
 #   POST=d105      no training: the base and the arms on the D93 ruler, then D93's bars (out/d105_compare.json). D105_ARMS=finished compares the
 #                  arms that are trained to the end (the queue's step).
+#                  D105_ARMS="stand_s1" (D107): the arm stand once more with another seed (--seed 1), into out/d105_stand_s1.
+#   POST=d107      DECISIONS D107, no training: an arm trained twice against the base trained twice. D107_BASES (default d92_cft,d93_s1) and
+#                  D107_ARMS (default d105_stand,d105_stand_s1), each "SEED0,SEED1" run folders under out: the four on the D93 ruler (runs
+#                  already scored are kept), then the two-seed reading (out/d107_<arm>_compare.json; tests/nimiwae_d107.py runs first).
+#   POST=d93diag   DECISIONS D93 am. 6, no training, CPU: why the training with the predictive score comes apart. nimiwae93_diag.py on every
+#                  saved checkpoint of d92_cft (the control), d93_pred and d93_pp_pred (out/d93_diag_turn.json, the lines in
+#                  out/d93_diag.log), then nimiwae98_turn.py on the same runs (out/d93_pred_turn.json, out/d93_pp_pred_turn.json).
 #   PROBE=d93      DECISIONS D93 on fold 0, JAX, 60 epochs: plot-level pooling (pp), the predictive score on practice copies of microplot
 #                  lineages (pred) and both (pp_pred), on the setup of the base run: D93_BASE=<run folder under out>, default the D92 verdict
 #                  (out/d92_compare.json) or, without one, d91_pool. The base's rules and growth law are read from its own q.json. D93_ARMS picks.
@@ -572,6 +579,39 @@ if [ "$POST" = d93 ]; then
   echo "done: copy out/d93_* (the arm folders, out/d93_compare.json, out/d93_seed_compare.json) and out/$BASE93/f0_age1/{rows93,design93}_e60.parquet, ruler93_e60.json back"
   exit 0
 fi
+if [ "$POST" = d107 ]; then                                               # D107: an arm trained twice against the base trained twice, on the D93 ruler
+  BASES107=${D107_BASES:-d92_cft,d93_s1}; ARMS107=${D107_ARMS:-d105_stand,d105_stand_s1}; EP107=${D107_EPOCHS:-60}
+  NAME107=${D107_NAME:-d107_${ARMS107%%,*}_compare.json}
+  python -I tests/nimiwae_d107.py . | tail -10 || { echo "the checks of the two-seed reading FAILED (tests/nimiwae_d107.py)"; exit 1; }
+  for r in $(echo "$BASES107,$ARMS107" | tr ',' ' '); do                  # one at a time; runs already scored are kept
+    [ -f "out/$r/f0_age1/model_e$EP107.pt" ] || { echo "missing out/$r/f0_age1/model_e$EP107.pt (D107_BASES / D107_ARMS: \"SEED0,SEED1\" run folders that are trained to the end)"; exit 1; }
+    python -I nimiwae70_cv.py --data data --fold 0 --rescore93 "out/$r" --compare-epoch "$EP107" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d107 (finished runs are kept)"; exit 1; }
+  done
+  python -I nimiwae70_cv.py --out out --compare107 --bases "$BASES107" --arms "$ARMS107" --compare-epoch "$EP107" --cmp-name "$NAME107" | tail -150 || { echo "the D107 comparison FAILED"; exit 1; }
+  echo "done: out/$NAME107 (the watcher serves it)"
+  exit 0
+fi
+if [ "$POST" = d93diag ]; then                                            # D93 am. 6: why the training with the predictive score comes apart (CPU, saved checkpoints only)
+  RUNS93D=${D93DIAG_RUNS:-d92_cft d93_pred d93_pp_pred}; EPS93D=${D93DIAG_EPOCHS:-12,24,36,48,60}; FROM93D=${D93DIAG_WEIGHT:-d93_pred}
+  [ -f "out/$FROM93D/f0_age1/run.log" ] || { echo "missing out/$FROM93D/f0_age1/run.log (the run trained with the predictive score; D93DIAG_WEIGHT=<run folder> to name another)"; exit 1; }
+  python -I nimiwae93_diag.py --selftest || { echo "the self-test of nimiwae93_diag.py FAILED"; exit 1; }
+  set -o pipefail
+  python -I nimiwae93_diag.py data out --runs $RUNS93D --epochs "$EPS93D" --weight-from "$FROM93D" --threads "$N" ${D93DIAG_ARGS:-} --json out/d93_diag_turn.json 2>&1 | tee out/d93_diag.log || { echo "the diagnosis FAILED (nimiwae93_diag.py): see out/d93_diag.log"; exit 1; }
+  for r in $RUNS93D; do                                                   # the latent's scale and the bound of every checkpoint that is saved and finite (D98 am. 3's reading)
+    [ "$r" = "${RUNS93D%% *}" ] && continue                               # the first run is the control: it is read beside each of the others
+    E=$(python -I -c "
+import os, sys, torch
+keep = []
+for e in sys.argv[2].split(','):
+    p = f'out/{sys.argv[1]}/f0_age1/model_e{e}.pt'
+    if os.path.exists(p) and all(bool(torch.isfinite(t).all()) for t in torch.load(p, map_location='cpu', weights_only=False)['state'].values() if torch.is_tensor(t) and t.is_floating_point()): keep.append(e)
+print(','.join(keep))" "$r" "$EPS93D") || { echo "cannot read the checkpoints of out/$r"; exit 1; }
+    [ -n "$E" ] || { echo "out/$r: no saved, finite checkpoint among $EPS93D: not read"; continue; }
+    python -I nimiwae98_turn.py data out --runs ${RUNS93D%% *} $r --epochs "$E" --plots 40 --big 512 --samples held-aside --threads "$N" --json "out/${r}_turn.json" || { echo "the checkpoint readings FAILED on out/$r (nimiwae98_turn.py)"; exit 1; }
+  done
+  echo "done: out/d93_diag_turn.json, out/d93_diag.log and out/<run>_turn.json (the watcher serves the JSON files)"
+  exit 0
+fi
 if [ "$PROBE" = d105 ] || [ "$POST" = d105 ]; then                       # D105: what the stand shows at a visit as plain inputs of every slot, on the base's setup
   BASE105=${D105_BASE:-d92_cft}
   EP105=${D105_EPOCHS:-60}                                                # 60 as every run since D91; another number only for a short trial, with CKPTS
@@ -588,7 +628,8 @@ fi
 if [ "$PROBE" = d105 ]; then
   python -I tests/nimiwae_d105.py data . | tail -8 || { echo "the rule's checks FAILED (tests/nimiwae_d105.py)"; exit 1; }
   for x in $ARMS105; do                                                   # one at a time
-    case "$x" in stand) A105="--stand 1";; all) A105="--stand 1 --plotpool 1 --pred 1";; *) echo "unknown D105 arm $x (stand, all)"; exit 1;; esac
+    case "$x" in stand) A105="--stand 1";; all) A105="--stand 1 --plotpool 1 --pred 1";; stand_s1) A105="--stand 1 --seed 1";;   # stand_s1 (D107): the arm stand, another seed
+      *) echo "unknown D105 arm $x (stand, all, stand_s1)"; exit 1;; esac
     echo "D105 on fold 0 (JAX): the setup of $BASE105 ($BF105) with $A105, $EP105 epochs, into out/d105_$x"
     python -I nimiwae70_cv.py --data data --out out/d105_$x --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts "$CK" --backend jax --device "$D" --threads "$N" $A105 $BF105 || { echo "the run stopped or FAILED: see out/d105_$x/f0_age1/run.log; rerun PROBE=d105 (finished epochs are kept)"; exit 1; }
   done
@@ -883,16 +924,24 @@ d104_score  | POST=d104
 # 4. the next bundle (D105: new inputs, a new frame): the queue waits here until the file is copied beside this folder, unpacks it and
 #    goes on with the steps its queue.txt names
 batch_b     | @unpack ../nimiwae70_gpu_d105.tar
-# 5. D105 (in the bundle of step 4: these steps run on its frame): what the stand shows at a visit as plain inputs, alone and with D93's
-#    two levers; then the D93 ruler on the base and on every arm that finished, and D93's bars (out/d105_compare.json)
-d105_stand  | D105_ARMS="stand" PROBE=d105
-d105_all    | D105_ARMS="all" PROBE=d105
-d105_score  | D105_ARMS=finished POST=d105
-# 6. D93's comparison once more: an arm of step 1 that failed is tried again when the queue starts anew after step 4, and step 2 is done
+# 5. (in the bundle of step 4, as rebuilt for D107 and D93 am. 6) D93 am. 6: why the training with the predictive score comes apart, read
+#    from the saved checkpoints of d92_cft, d93_pred and d93_pp_pred (CPU, no training; first, because the next arm is built on its answer)
+d93_diag      | POST=d93diag
+# 6. D105 (these steps run on the frame of step 4's bundle): what the stand shows at a visit as plain inputs, alone and with D93's two
+#    levers; then the D93 ruler on the base and on every arm that finished, and D93's bars (out/d105_compare.json)
+d105_stand    | D105_ARMS="stand" PROBE=d105
+d105_all      | D105_ARMS="all" PROBE=d105
+d105_score    | D105_ARMS=finished POST=d105
+# 7. D93's comparison once more: an arm of step 1 that failed is tried again when the queue starts anew after step 4, and step 2 is done
 #    by then (with nothing new this step rewrites the same file)
-d93_score2  | D93_BASE=d92_cft D93_ARMS=finished POST=d93
-# 7. a bundle after this one, if one is made: the queue waits for it when nothing else is left (touch out/QUEUE_STOP ends the wait)
-batch_c     | @unpack ../nimiwae70_gpu_next.tar
+d93_score2    | D93_BASE=d92_cft D93_ARMS=finished POST=d93
+# 8. D107: the arm stand once more with another seed, then its two trainings against the base's two (d92_cft, d93_s1)
+d105_stand_s1 | D105_ARMS="stand_s1" PROBE=d105
+d107_stand    | POST=d107
+# 9. later bundles (code only: the frame stays): the queue waits for the first that it has not taken, when nothing else is left
+#    (touch out/QUEUE_STOP ends the wait). A queue started from the first D105 bundle takes this list at batch_c and goes on at step 5
+batch_c       | @unpack ../nimiwae70_gpu_next.tar
+batch_d       | @unpack ../nimiwae70_gpu_next2.tar
 R
 tar -cf "$OUT" -C "$W" nimiwae70
 mkdir -p "$W/end/nimiwae70"; date -u '+%F %T' > "$W/end/nimiwae70/bundle.end"; tar -rf "$OUT" -C "$W/end" nimiwae70/bundle.end   # the LAST member: a copy that holds it is whole (queue.sh's @unpack step looks for it)

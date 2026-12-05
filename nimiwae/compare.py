@@ -207,6 +207,53 @@ def compare93(out, reference, arms=None, epoch=60, name=None):
     runs.write(result, name or 'd93_compare.json')
 
 
+def shown_difference(seed_0, seed_1, averaged, low, high, spread):
+    """D107: a difference is shown when the two seed-by-seed differences agree in sign, the averaged one is larger in size than what two
+    trainings of one setup differ by (spread), and its interval excludes 0"""
+    return bool(seed_0 * seed_1 > 0 and abs(averaged) > spread and (low > 0 or high < 0))
+
+
+def compare107(out, bases, arms, epoch=60, name=None):
+    """D107: an arm trained twice (seed 0, seed 1) against the base trained twice, on the D93 ruler (rows93: held and VAL plots). For each
+    of E1, E2, E3 (Brier), the size error (a ratio) and G1 (yr): the two seed-by-seed differences, the averaged difference (the mean of
+    the arm's two less the mean of the base's two, instance by instance, plot bootstrap) and the spread (the larger of what the base's two
+    and the arm's two differ by). Harm: a worsening that is shown and whose averaged 95th percentile is above the D91 bar. Gain: an
+    improvement that is shown on E1 or the size error. bases, arms: 'SEED0,SEED1' run folder names."""
+    bases, arms = (bases or '').split(','), (arms or '').split(',')
+    assert len(bases) == 2 and len(arms) == 2 and all(bases + arms) and len(set(bases + arms)) == 4, '--bases BASE,BASE_S1 --arms ARM,ARM_S1 (seed 0 then seed 1 of each, four different runs)'
+    runs = Runs(out, epoch, rows='rows93', also=dict(val=('val', 'first')))
+    missing = [run for run in bases + arms if not runs.has(run)]
+    assert not missing, f'not rescored on the D93 ruler (rows93_e{epoch}.parquet): {missing}'
+    measure = lambda a, b: runs.measures(a, b, runs.against(a, b), order=('G1',))
+    by_seed, spread_base, spread_arm = [measure(bases[seed], arms[seed]) for seed in (0, 1)], measure(bases[0], bases[1]), measure(arms[0], arms[1])
+
+    def mean_of_two(pair, rows_of, on):
+        """the mean loss of the two runs at the instances both score"""
+        x = rows_of(pair[0])[on + ['loss']].merge(rows_of(pair[1])[on + ['loss']], on=on, suffixes=('_0', '_1'), validate='one_to_one')
+        return x.assign(loss=(x.loss_0 + x.loss_1) / 2)[on + ['loss']]
+    x = paired(mean_of_two(bases, runs.rows, INSTANCE), mean_of_two(arms, runs.rows, INSTANCE))
+    assert len(x) >= 0.995 * len(runs.rows(bases[0])), f'only {len(x)} of the base\'s {len(runs.rows(bases[0]))} instances are scored by all four runs'
+    averaged = runs.benchmarks(x)
+    averaged['G1'] = runs.boot(paired(mean_of_two(bases, runs.ages, VISIT), mean_of_two(arms, runs.ages, VISIT), VISIT))
+    readings = {}
+    for b in BAR_OF:
+        key = 'ratio' if b == 'size' else 'diff'
+        r = dict(unit='ratio' if b == 'size' else 'Brier' if b != 'G1' else 'yr', seed_0=by_seed[0][b][key], seed_1=by_seed[1][b][key], averaged=averaged[b][key],
+                 averaged_p05=averaged[b][key + '_p05'], averaged_p95=averaged[b][key + '_p95'], spread_base=abs(spread_base[b][key]), spread_arm=abs(spread_arm[b][key]), bar=BAR_OF[b])
+        r['spread'] = max(r['spread_base'], r['spread_arm'])
+        r['shown'] = shown_difference(r['seed_0'], r['seed_1'], r['averaged'], r['averaged_p05'], r['averaged_p95'], r['spread'])
+        r['worse'], r['better'] = bool(r['shown'] and r['averaged'] > 0), bool(r['shown'] and r['averaged'] < 0)
+        r['harm'] = bool(r['worse'] and r['averaged_p95'] > r['bar'])
+        readings[b] = r
+    harm, gains = sorted(b for b in BAR_OF if readings[b]['harm']), sorted(b for b in ('E1', 'size') if readings[b]['better'])
+    verdict = 'not_adopted' if harm else 'adopt' if gains else 'no_gain'
+    result = dict(epoch=epoch, bars=BARS, bases=bases, arm_runs=arms, readings=readings, harm=harm, gains=gains, verdict=verdict, adopt=arms[0] if verdict == 'adopt' else bases[0],
+                  note='a harm or a gain smaller than the spread cannot be shown with two trainings a side (D107); an adoption is the user\'s to accept',
+                  seed_by_seed=by_seed, averaged=averaged, base_seed_1_against_seed_0=spread_base, arm_seed_1_against_seed_0=spread_arm,
+                  instances_all_four=int(len(x)), instances_base=int(len(runs.rows(bases[0]))))
+    runs.write(result, name or 'd107_compare.json')
+
+
 def compare95(out, base, epoch=60):
     """D95: the constrained forms crp, cfp, cre, cfe against the base and control (d92_cft). No harm is the bar (a gain is not required:
     the constraint is the aim); walked in that order; none without harm: the base stays. `winner` is the run D94 goes on with."""
