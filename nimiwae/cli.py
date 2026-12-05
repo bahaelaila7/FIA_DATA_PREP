@@ -5,6 +5,7 @@
     rescoring     --data DATA --rescore91 OUT/RUN     instance rows of every benchmark on all held plots, 3 scoring seeds, and the readings
                   --data DATA --rescore93 OUT/RUN     the same on the held and the VAL plots, with the design check (the D93 ruler)
     comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98 | --compare101 --ref101 RUN | --compare104 --ref104 RUN | --compare102 --lines FILE --arms a,b [--ref102 RUN] | --compare103 --ref103 RUN [--arms d103_tra]
+                  --out OUT --compare107 --bases BASE,BASE_S1 --arms ARM,ARM_S1     D107: an arm trained twice against the base trained twice (seed 0, seed 1)
     --selftest
 
 What was decided before D91 (the comparisons of D74 - D90, their rescorings, --summary) and training with the PyTorch trainer are handed,
@@ -56,9 +57,9 @@ def parser():
     flag('--d101', help='D101: the proposal in the prior\'s coordinates, and variance limits that pass a gradient')
     # rescoring and comparisons
     p.add_argument('--rescore91'); p.add_argument('--rescore93'); p.add_argument('--compare-epoch', type=int, default=None); p.add_argument('--handle-trees', type=int, default=20000)
-    for decision in (91, 92, 93, 95, 96, 97, 98, 101, 102, 103, 104): p.add_argument(f'--compare{decision}', action='store_true')
+    for decision in (91, 92, 93, 95, 96, 97, 98, 101, 102, 103, 104, 107): p.add_argument(f'--compare{decision}', action='store_true')
     p.add_argument('--rescore102'); p.add_argument('--lines102', action='store_true'); p.add_argument('--lines', help='D102: the reference lines made by --lines102')
-    for option in ('--ref92', '--ref93', '--ref95', '--ref96-cr', '--ref96-cf', '--ref97-cr', '--ref97-cf', '--ref98', '--ref101', '--ref102', '--ref103', '--ref104', '--arms', '--cmp-name'): p.add_argument(option)
+    for option in ('--ref92', '--ref93', '--ref95', '--ref96-cr', '--ref96-cf', '--ref97-cr', '--ref97-cf', '--ref98', '--ref101', '--ref102', '--ref103', '--ref104', '--arms', '--bases', '--cmp-name'): p.add_argument(option)
     p.add_argument('--selftest', action='store_true')
     return p
 
@@ -349,6 +350,7 @@ def main(arguments=None):
     elif a.compare95: compare.compare95(a.out, a.ref95, epoch)
     elif a.rescore93: rescore93(a)
     elif a.compare93: compare.compare93(a.out, a.ref93, a.arms, epoch, a.cmp_name)
+    elif a.compare107: compare.compare107(a.out, a.bases, a.arms, epoch, a.cmp_name)
     elif a.compare92: compare.compare92(a.out, a.ref92, epoch)
     elif a.rescore91: rescore91(a)
     elif a.compare91: compare.compare91(a.out, epoch)
