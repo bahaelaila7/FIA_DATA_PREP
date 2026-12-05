@@ -2243,6 +2243,25 @@ K5: K4 with `age`, `seed`, `stand`, `small`. Beside the size lines: **the bare f
 - **Bundle (full: it brings the frame):** `nimiwae_r8/nimiwae70_gpu_d105.tar`, built from this commit with `LINES102=../nimiwae_r8/out_d102/d102_lines.parquet bash package_gpu.sh ../nimiwae_r8/d105 ../nimiwae_r8/nimiwae70_gpu_d105.tar`. Handing over is one copy: the file beside the `nimiwae70` folder on the GPU machine; the queue started from the first bundle takes it after its own steps. Built 2026-12-05 04:48 from commit `8272cfe`: 296.6 MB, 70 files; its 58 code files equal that commit; `run.sh`, `queue.sh`, `queue.txt` and `requirements.txt` are the script's own (the last one byte for byte the first queue bundle's); `data.md5` and the md5 of `data/seq.parquet` inside the tar are the frame's; besides the data, the only file the first queue's bundle did not have is `tests/nimiwae_d105.py`; the last member is `nimiwae70/bundle.end`.
 - **Not built, as am. 1 says:** D106. *Height from the diameter* and *the latent's scale*: as registered.
 
+**Am. 3 (2026-12-05; MEASURED on the GPU machine through the queue, one training against one: `out/d105_compare.json`, epoch 60. No verdict here: D107 names this arm as its first use, and its two-seed reading decides).**
+- **The training held:** the monitor bound rises to the end (2.166 at epoch 60, its largest value; `d92_cft` 2.089, `d93_s1` 1.973). The bound on 20,000 trees at K 100: 2.073 against the base's 2.004.
+- **The table** (the D93 ruler, held + VAL plots, 535,620 of 535,620 instances; arm less base, 5th to 95th percentile over plots; the held plots alone beside it):
+
+| measure | `d92_cft` | `d105_stand` | difference | held plots alone |
+|---|---|---|---|---|
+| E1 (Brier) | 0.0451 | 0.0439 | −0.0012 (−0.0020 to −0.0004), −2.6 % | −0.0015 (−0.0029 to −0.0002) |
+| E2 (Brier) | 0.0823 | 0.0816 | −0.0008 (−0.0009 to −0.0006) | −0.0007 (−0.0009 to −0.0005) |
+| E3 (Brier) | 0.0240 | 0.0243 | +0.0003 (+0.0001 to +0.0004) | +0.0002 (−0.0000 to +0.0005) |
+| size error | 0.1273 | 0.1277 | +0.3 % (−0.7 % to +1.2 %) | +0.2 % (−1.2 % to +1.6 %) |
+| G1 (yr) | 8.427 | 8.427 | −0.001 (−0.003 to +0.001) | |
+
+- **By the registered one-seed bars** (the file's `passes`: false): a gain on E1 (its interval is under 0); no harm on E1, E2, E3 and G1 (E3's 95th percentile +0.0004 against the bar +0.002); the size error's 95th percentile is +1.24 %, above the +1 % bar.
+- **Beside what two trainings of one setup differ by** (D93 am. 5, `d93_s1` less `d92_cft`: size +6.3 %, E1 +0.0009, E3 +0.0002, E2 +0.00003): the size difference (+0.3 %) is a twentieth of that, so the miss of the size bar says nothing, as D107 said before any run; the E1 difference (−0.0012) is of the size of the spread and is not shown by one training; E3's (+0.0003) equals the spread; E2's (−0.0008) is far beyond the base's spread on E2, and E2 is not a measure a gain is registered on.
+- **Readings:** sharpness −1.2 % (−1.7 to −0.7), width +1.6 % (+1.3 to +1.9). Design check: no class of years since the last record leaves the microplot range where the base is inside it (the class under 6.5 yr is outside for both: 0.955 against the base's 0.957, range 0.991 to 1.000).
+- **By checkpoint** (each run's own scores, one scoring seed; epochs 12, 24, 36, 48, 60). E1: arm 0.0495, 0.0471, 0.0443, 0.0435, 0.0419; base 0.0493, 0.0461, 0.0448, 0.0441, 0.0427; base at seed 1 0.0498, 0.0451, 0.0446, 0.0447, 0.0442. Size: arm 0.1436, 0.1350, 0.1311, 0.1313, 0.1286; base 0.1394, 0.1330, 0.1310, 0.1294, 0.1292; base at seed 1 0.1435, 0.1391, 0.1359, 0.1339, 0.1350.
+- **What stands:** `d92_cft`. The reading agrees with what the open test foretold (am. 1: the rule can matter on existence, hardly on size), and one training cannot show it. Next: `d105_stand_s1` and `out/d107_d105_stand_compare.json` (D107's rule, registered before this arm trained).
+- **`d105_all` was not run** (marked done on the machine): it carries the predictive term whose training comes apart (D93 am. 5); no reading.
+
 ## D104 — The climate at the plot (PRISM rasters over a half-mile disc) beside the ecoregion's (user, 2026-12-04: "hmm, I think we need to redo NIMIWAE with this climate data (adding it, not replacing the current)"; then: "prepare a new bundle for NIMIWAE that incorporates this disc data."; recorded before any code)
 
 **Why.** The model's climate is its L4 ecoregion's (D51): three anomalies per slot and three normals per tree, from yearly ecoregion means. The monthly PRISM rasters are now read at every plot (CONV C20: mean over the half-mile disc around the public coordinates, `prism_at_plots.duckdb`, extraction version 4). CONV C22 measured how much of the disc's variance the ecoregion carries: interval anomalies 0.89 (precipitation), 0.88 to 0.90 (temperature), 0.69 to 0.73 (vapour pressure deficit); normals 0.84 to 0.90 (temperature), 0.57 to 0.66 (precipitation). What the disc adds lies in the normals inside an ecoregion and in the vapour demand of an interval. The user's ruling: added beside the ecoregion's inputs, which stay as they are.
