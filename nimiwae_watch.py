@@ -1,5 +1,6 @@
 """nimiwae_watch.py — a read-only web page that follows the training runs under an `out` folder. No dependencies beyond Python
 (the rescoring table needs pandas to read the instance rows; without it the page only says that a run was rescored).
+The page says what every score means (its last section, and a hover text on each column's name).
 
   python -I nimiwae_watch.py --out out                    # http://127.0.0.1:8090 on the training machine
   python -I nimiwae_watch.py --out out --host 0.0.0.0     # reachable from other machines (no login: anyone on the network can read it)
@@ -60,7 +61,7 @@ def read_arm(d, epochs):
     ck = {}
     for ep, s in scores.items():
         c = s.get('completion', {})
-        ck[ep] = {k: c.get(k) for k in ('E1', 'E2', 'E3', 'mae_lD', 'E2_fire', 'E3_nbgone')}
+        ck[ep] = {k: c.get(k) for k in ('E1', 'E2', 'E3', 'mae_lD', 'E2_fire', 'E3_nbgone', 'E1_base')}
         ck[ep]['G1'] = (s.get('G1') or {}).get('mae_joint'); ck[ep]['G5'] = (s.get('G5') or {}).get('cover80')
     return dict(name=os.path.basename(os.path.dirname(d)) + '/' + os.path.basename(d),
                 epochs_done=n, epochs=epochs, done=done, stopped=bool(stopped and not done), last_update=last, age_s=time.time() - last if last else None,
@@ -71,6 +72,10 @@ def read_arm(d, epochs):
                 monitor=[[c['epoch'], c['monitor_bound']] for c in curve], fit=[[c['epoch'], c['fit_bound']] for c in curve], checkpoints=ck, rescore=read_rescore(d))
 
 
+NEXT_SAYS = {'not_adopted': 'not adopted: a training came apart', 'train_seed_0': 'first training not finished', 'train_seed_1': 'first training held, the second to come',
+             'compare107': 'both trainings held'}
+
+
 def collect(out, epochs):
     arms = [read_arm(os.path.dirname(p), epochs) for p in sorted(glob.glob(f'{out}/*/f*_age*/run.log'))]
     extra, full = {}, {}
@@ -78,7 +83,11 @@ def collect(out, epochs):
         try: c = json.load(open(p))
         except (OSError, ValueError): continue                             # being written
         full[os.path.basename(p)] = c
-        if isinstance(c.get('arms'), dict):
+        if isinstance(c.get('arms'), dict) and c['arms'] and all(isinstance(v, dict) and 'next' in v for v in c['arms'].values()):      # D93 am. 8 (--apart): has a training come apart, what comes next
+            extra[os.path.basename(p)] = dict(kind='state', arms={k: NEXT_SAYS.get(v['next'], str(v['next'])) for k, v in c['arms'].items()})
+        elif isinstance(c.get('verdict'), str) and isinstance(c.get('gains'), list) and isinstance(c.get('harm'), list):                   # D107: two trainings a side
+            extra[os.path.basename(p)] = dict(kind='two_seed', verdict=c['verdict'], gains=[str(x) for x in c['gains']], harm=[str(x) for x in c['harm']])
+        elif isinstance(c.get('arms'), dict):
             extra[os.path.basename(p)] = dict(adopt=c.get('adopt'), **{k: c[k] for k in ('undecided', 'inconclusive_bars') if c.get(k)},
                                               arms={k: v.get('status', 'pass' if v.get('passes') else 'fail') for k, v in c['arms'].items()})
         else: extra[os.path.basename(p)] = c.get('adopt', c.get('verdict'))
@@ -117,13 +126,39 @@ svg { display:block; width:100%; height:auto; } .ax { stroke:var(--line); } .gr 
 .tw { overflow-x:auto; background:var(--surface); border:1px solid var(--line); border-radius:8px; } table { border-collapse:collapse; width:100%; font-size:13px; font-variant-numeric:tabular-nums; }
 th,td { text-align:right; padding:6px 10px; border-bottom:1px solid var(--line); white-space:nowrap; } th:first-child,td:first-child { text-align:left; } th { font:600 11px var(--m); color:var(--ink2); }
 .legend { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:13px; color:var(--ink2); } .legend span { display:inline-flex; gap:6px; align-items:center; }
+.gl th, .gl td { white-space:normal; text-align:left; vertical-align:top; } .gl td:first-child { white-space:nowrap; font-weight:600; } .gl td { min-width:120px; }
+.what p { margin:8px 0 0; font-size:13px; max-width:100ch; } .what summary { font-weight:600; cursor:pointer; margin-bottom:6px; } a { color:var(--s1); } th[title] { cursor:help; }
 </style></head><body><div class="wrap">
 <header><h1>NIMIWAE training</h1><div class="sub" id="meta">loading…</div></header>
 <section class="runs" id="runs"></section>
 <div class="legend" id="legend"></div>
 <section class="charts" id="charts"></section>
 <section><h2>Rescoring and comparison</h2><div class="sub">After training (POST): each run's 60-epoch model scored on all held plots with three scoring seeds. A run appears here when its rescoring is finished; the comparison appears when every run is done. Lower is better.</div><div class="tw"><table id="rs"></table></div><div class="sub" id="cmp" style="margin-top:8px"></div></section>
-<section><h2>Checkpoint scores</h2><div class="sub">Lower is better except G5 (target 0.75–0.85). E1–E3 are Brier scores, size is the mean |log DIA error|, G1 is age MAE in years.</div><div class="tw"><table id="ck"></table></div></section>
+<section><h2>Checkpoint scores</h2><div class="sub">Lower is better except G5 (target 0.75–0.85). E1–E3 are Brier scores, size is the mean |log DIA error|, G1 is age MAE in years. Hover a column's name, or read <a href="#what">what the scores mean</a>.</div><div class="tw"><table id="ck"></table></div></section>
+<section class="what" id="what"><details open><summary>What the scores mean</summary>
+<div class="sub">Every score is taken on plots the model did not fit. In each test a part of what was really recorded is hidden, the model fills it in, and the fill is compared with the record.
+A Brier score is the mean squared gap between a predicted probability and what happened (0 or 1): 0 is perfect, 0.25 is a coin toss, lower is better.</div>
+<div class="tw"><table class="gl">
+<tr><th>score</th><th>what is hidden</th><th>what is compared</th><th>how to read it</th></tr>
+<tr><td>size</td><td>Trees first tallied as saplings on the microplot that later reached the subplot's limit (5 in): their records below the limit are hidden, so each looks like a tree first seen at 5 in or more.</td><td>The model's diameter at each hidden record against the measured one: the mean absolute error of the log diameter.</td><td>Lower is better. 0.13 is roughly 13 % off in diameter.</td></tr>
+<tr><td>E1</td><td>The same trees, with the same records hidden.</td><td>P(the tree exists) at each visit before its first visible record. The truth is 1 at a hidden sapling record (it was there) and 0 at a visit of a fully forested microplot before the tree was ever tallied (it was not). Brier score.</td><td>Lower is better.<span id="e1ref"></span></td></tr>
+<tr><td>E2</td><td>A tree's own records, its end and its codes from one visit on, as for a tree whose record simply stops. Every interval with a known outcome is one case.</td><td>P(the tree is alive at that visit) against what happened: a record (alive), or a recorded death or cut (gone). Brier score.</td><td>Lower is better.</td></tr>
+<tr><td>E3</td><td>The same cases, those where the tree was gone.</td><td>Of the model's probability that the tree is gone, the share it gives to cut rather than died, against what was recorded. Brier score.</td><td>Lower is better.</td></tr>
+<tr><td>E2 fire</td><td colspan="2">E2 on the cases whose subplot carries a fire code at that visit.</td><td>Lower is better.</td></tr>
+<tr><td>E3 nb gone</td><td colspan="2">E3 on the cases where at least half of the tree's counted neighbours were recorded dead or cut at that visit.</td><td>Lower is better.</td></tr>
+<tr><td>G1 yr</td><td>Nothing: site trees, whose age was measured in the field.</td><td>The model's median age against the measured age: the mean absolute error, in years.</td><td>Lower is better.</td></tr>
+<tr><td>G5</td><td>The same site trees.</td><td>The share of the measured ages that fall inside the model's 80 % interval.</td><td>0.80 is right (0.75 to 0.85 counts as fine). Lower: the intervals are too narrow. Higher: too wide.</td></tr>
+</table></div>
+<p><b>The curves.</b> <i>Held-out bound</i>: a bound on the log-probability the model gives to a tree's whole record (importance-weighted over the run's draws), in nats per tree, on monitor plots the run never fits. Higher is better. It says how well the whole model fits, not how well it does one of the tests above.
+<i>Fit bound</i>: the same on a sample of fitted plots; a fit bound that rises while the held-out bound falls is overfitting.
+<i>Training loss</i>: what the optimizer lowers, minus that bound per fitted tree with the age anchors' terms the two bounds leave out. Lower is better; alone it says nothing about plots the model did not fit.</p>
+<p><b>Where the numbers come from.</b> <i>Checkpoint scores</i>: during training, at each saved checkpoint, on the fold's held plots with one scoring seed.
+<i>Comparison lines</i> (under "Rescoring and comparison"): after training, the same tests on the held and the validation plots together with three scoring seeds, each arm paired with its reference tree by tree; the intervals are over plots. So their values differ a little from the checkpoint table.</p>
+<p><b>The words on a comparison line.</b> <i>pass / fail</i> (one training against one): pass is no harm and a gain. No harm: the 95th percentile of arm less reference stays under +0.002 Brier on E1, E2 and E3, +1 % on size and +0.05 yr on G1. Gain: the whole interval is an improvement on E1 or on size.
+One training against one cannot tell a small difference from chance: two trainings of the base's own setup were measured to differ by 6 % on size and by 0.0009 on E1.
+<i>adopt / no_gain / not_adopted</i> (two trainings a side): a difference counts as shown only when both seeds give it the same sign, the average is larger than what two trainings of one setup differ by, and its interval excludes 0. adopt: a gain shown on E1 or size and no harm shown (yours to accept). no_gain: neither. not_adopted: a harm shown beyond the bars above.
+<i>held / came apart</i> (a training): it came apart when the held-out bound at the last epoch is more than 0.25 under its own highest value, or a loss is not finite; a run that came apart is not adopted.</p>
+</details></section>
 </div>
 <script>
 const C = ['--s1','--s2','--s3','--s4','--s5','--s6'], css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
@@ -174,18 +209,30 @@ async function load() {
   chart(ch, 'Fit bound', 'The same bound on a sample of fitted plots.', S('fit'), {});
   chart(ch, 'Training loss', 'Mean loss per epoch (the first epochs are off the scale so the later ones can be read).', S('loss'), {robust: 'lo'});
   chart(ch, 'Seconds per epoch', 'Wall time; the first epoch includes compilation.', S('seconds'), {robust: 'lo'});
-  const eps = [...new Set(arms.flatMap(a => Object.keys(a.checkpoints)))].sort((x, y) => x - y), cols = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['mae_lD', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone'], ['G1', 'G1 yr'], ['G5', 'G5']];
+  const eps = [...new Set(arms.flatMap(a => Object.keys(a.checkpoints)))].sort((x, y) => x - y);
+  const TIP = {E1: "Was the tree there before its first visible record? Brier score of P(exists); lower is better", E2: "Is the tree still alive after its records stop? Brier score of P(alive); lower is better",
+    E3: "When a tree is gone: cut or died? Brier score of the cut share; lower is better", size: "Mean absolute error of the log diameter at hidden sapling records; lower is better (0.13 is roughly 13 % off)",
+    E2_fire: "E2 where the subplot carries a fire code at that visit", E3_nbgone: "E3 where at least half of the tree's neighbours were recorded dead or cut",
+    G1: "Mean absolute error of the model's median age at site trees with a measured age, in years; lower is better", G5: "Share of measured site-tree ages inside the model's 80 % interval; 0.80 is right"};
+  TIP.mae_lD = TIP.size;
+  const cols = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['mae_lD', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone'], ['G1', 'G1 yr'], ['G5', 'G5']];
   const rc = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['size', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone']], rs = arms.filter(a => a.rescore);
-  document.getElementById('rs').innerHTML = '<tr><th>run</th><th>epoch</th><th>seeds</th>' + rc.map(c => `<th>${c[1]}</th>`).join('') + '<th>written</th></tr>' +
+  const base = arms.flatMap(a => Object.values(a.checkpoints).map(c => c.E1_base)).find(b => b != null);
+  document.getElementById('e1ref').textContent = base == null ? '' : ` Always answering the observed share (the tree was there at ${(base * 100).toFixed(0)} % of these visits) would score ${(base * (1 - base)).toFixed(3)}.`;
+  document.getElementById('rs').innerHTML = '<tr><th>run</th><th>epoch</th><th>seeds</th>' + rc.map(c => `<th title="${TIP[c[0]]}">${c[1]}</th>`).join('') + '<th>written</th></tr>' +
     (rs.length ? rs.map(a => { const r = a.rescore; return `<tr><td><i class="sw" style="display:inline-block;background:${a.c}"></i> ${a.name}</td><td>${r.epoch}</td><td>${r.seeds ?? '–'}</td>` +
       (r.mean ? rc.map(c => `<td title="sd across seeds ${r.seed_sd && r.seed_sd[c[0]] != null ? r.seed_sd[c[0]].toFixed(4) : '–'}; ${r.n && r.n[c[0]] != null ? r.n[c[0]] : '–'} instances">${f(r.mean[c[0]])}</td>`).join('') : `<td colspan="${rc.length}">rescored (${r.unread || 'values not read'})</td>`) +
       `<td>${new Date(r.written * 1000).toLocaleTimeString()}</td></tr>`; }).join('') : `<tr><td colspan="${rc.length + 4}">no run rescored yet</td></tr>`) ;
   const esc = t => String(t).replace(/[&<>]/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[ch]));
-  document.getElementById('cmp').innerHTML = Object.entries(D.verdicts).map(([k, v]) => v && typeof v === 'object' && v.arms
+  document.getElementById('cmp').innerHTML = Object.entries(D.verdicts).map(([k, v]) => v && v.kind === 'state'
+    ? `<b>${esc(k)}</b>: ` + Object.entries(v.arms).map(([n, s]) => `${esc(n)} <span class="pill ${s.startsWith('not adopted') ? 'cr' : s.startsWith('both') ? 'ok' : 'wn'}">${esc(s)}</span>`).join(' · ')
+    : v && v.kind === 'two_seed'
+    ? `<b>${esc(k)}</b>: two trainings a side <span class="pill ${v.verdict === 'adopt' ? 'ok' : v.verdict === 'not_adopted' ? 'cr' : 'wn'}">${esc(v.verdict)}</span> · gain shown on: ${esc(v.gains.join(', ') || 'nothing')} · harm shown on: ${esc(v.harm.join(', ') || 'nothing')}`
+    : v && typeof v === 'object' && v.arms
     ? `<b>${esc(k)}</b>: ` + Object.entries(v.arms).map(([n, s]) => `${esc(n)} <span class="pill ${s === 'pass' ? 'ok' : s === 'fail' ? 'cr' : 'wn'}">${esc(s)}</span>`).join(' · ') +
       ` · adopted: <b>${esc(v.adopt ?? 'none')}</b>` + (v.undecided ? ` · undecided (your call): ${esc(v.undecided.join(', '))}` : '') + (v.inconclusive_bars ? ` · inconclusive bars: ${esc(v.inconclusive_bars.join(', '))}` : '')
     : `<b>${esc(k)}</b>: ${esc(JSON.stringify(v))}`).join('<br>') || 'no comparison written yet';
-  document.getElementById('ck').innerHTML = '<tr><th>run</th><th>epoch</th>' + cols.map(c => `<th>${c[1]}</th>`).join('') + '</tr>' +
+  document.getElementById('ck').innerHTML = '<tr><th>run</th><th>epoch</th>' + cols.map(c => `<th title="${TIP[c[0]]}">${c[1]}</th>`).join('') + '</tr>' +
     (eps.length ? eps.flatMap(e => arms.filter(a => a.checkpoints[e]).map(a => `<tr><td><i class="sw" style="display:inline-block;background:${a.c}"></i> ${a.name}</td><td>${e}</td>` + cols.map(c => `<td>${f(a.checkpoints[e][c[0]])}</td>`).join('') + '</tr>')).join('') : '<tr><td colspan="10">no checkpoint scored yet</td></tr>');
 }
 load(); setInterval(load, 30000);
