@@ -112,8 +112,11 @@ cat > "$W/nimiwae70/run.sh" <<'R'
 #   PROBE=d93      DECISIONS D93 on fold 0, JAX, 60 epochs: plot-level pooling (pp), the predictive score on practice copies of microplot
 #                  lineages (pred) and both (pp_pred), on the setup of the base run: D93_BASE=<run folder under out>, default the D92 verdict
 #                  (out/d92_compare.json) or, without one, d91_pool. The base's rules and growth law are read from its own q.json. D93_ARMS picks.
+#                  D93_ARMS="pp pred pp_pred s1" adds s1 (am. 4): the base's own setup once more with another seed, into out/d93_s1.
+#                  POST=d93 with D93_ARMS=finished compares the arms that are trained to the end (the queue's step).
 #   POST=d93       no training: the base run and the D93 arms scored with the D93 ruler (the fold's held plots AND the VAL plots, 3 scoring
 #                  seeds, the design check, sharpness), then the bars (out/d93_compare.json). RULER=<run folder> applies the ruler to one run.
+#                  Where out/d93_s1 is finished: the same ruler on it, and what it differs by from the base (out/d93_seed_compare.json).
 #   POST=d92       no training: out/d92_cr, out/d92_cfc and the D91 base run rescored (all held plots, 3 scoring seeds), then the bars
 #                  (out/d92_compare.json).
 #   PROBE=d90      DECISIONS D90 on fold 0, D86's setup (Q=flow D74 D76 D85, every fit tree, default network, PyTorch), 60 epochs (checkpoints
@@ -532,13 +535,15 @@ print(c.get('arm_epochs', {}).get('$BASE93', 60))")}
   BF93=$(flags_of "$BASE93") || { echo "cannot read the base run's setup (out/$BASE93/f0_age1/q.json)"; exit 1; }
   BF93="$BF93 --k $K93"
   ARMS93=${D93_ARMS:-pp pred pp_pred}
+  [ "$ARMS93" != finished ] || ARMS93="- $(for x in pp pred pp_pred; do [ -f "out/d93_$x/f0_age1/model_e$EP93.pt" ] && printf '%s ' $x; done)"   # am. 4, for POST: the arms that are trained to the end (none: the base's ruler and the second seed alone)
   case "$BF93" in *"--plotpool 1"*|*"--pred 1"*) echo "the base run $BASE93 already has a D93 change ($BF93): name a base without one (D93_BASE)"; exit 1;; esac
 fi
 if [ "$PROBE" = d93 ]; then
   python -I -c "import sys, pyarrow.parquet as pq; sys.exit(0 if 'd90_cut' in pq.read_schema('data/seq.parquet').names else 1)" || { echo "this bundle's data is not the d90 / d92 frame"; exit 1; }
   echo "D93 on fold 0 (JAX): arms $ARMS93 on the setup of $BASE93 ($BF93), $EP93 epochs (checkpoints $CK93); ${P93:=${P_D93:-1}} at a time"
   for x in $ARMS93; do case "$x" in pp) echo "pp --plotpool 1 $BF93";; pred) echo "pred --pred 1 $BF93";; pp_pred) echo "pp_pred --plotpool 1 --pred 1 $BF93";;
-    *) echo "unknown D93 arm $x (pp, pred, pp_pred)" >&2; exit 1;; esac; done > out/.d93_arms || exit 1
+    s1) echo "s1 --seed 1 $BF93";;                                        # am. 4: the base's own setup once more, another seed (not an arm of the walk)
+    *) echo "unknown D93 arm $x (pp, pred, pp_pred, s1)" >&2; exit 1;; esac; done > out/.d93_arms || exit 1
   cat out/.d93_arms | xargs -P "$P93" -L 1 --process-slot-var=SLOT bash -c \
     'CUDA_VISIBLE_DEVICES=$((SLOT % '"$G"')) python -I nimiwae70_cv.py --data data --out out/d93_$0 --fold 0 --age 1 --q flow --d74 1 --d76 1 --d85 1 --trees 0 --ckpts '"$CK93"' --backend jax --device '"$D"' --threads '"$N"' "$@"' \
     || { echo "an arm stopped or FAILED: see out/d93_*/f0_age1/run.log; rerun PROBE=d93 (finished epochs are kept)"; exit 1; }
@@ -551,8 +556,14 @@ if [ "$POST" = d93 ]; then
   for r in out/$BASE93 $RUNS93; do                                       # one at a time
     python -I nimiwae70_cv.py --data data --fold 0 --rescore93 "$r" --compare-epoch "$EP93" --device "$D" --threads "$N" || { echo "a rescore FAILED; rerun POST=d93 (finished runs are kept)"; exit 1; }
   done
-  python -I nimiwae70_cv.py --out out --compare93 --ref93 "$BASE93" --arms "$SPEC93" --compare-epoch "$EP93" | tail -150 || { echo "the D93 comparison FAILED"; exit 1; }
-  echo "done: copy out/d93_* (the arm folders and out/d93_compare.json) and out/$BASE93/f0_age1/{rows93,design93}_e60.parquet, ruler93_e60.json back"
+  if [ -n "$SPEC93" ]; then
+    python -I nimiwae70_cv.py --out out --compare93 --ref93 "$BASE93" --arms "$SPEC93" --compare-epoch "$EP93" | tail -150 || { echo "the D93 comparison FAILED"; exit 1; }
+  fi
+  if [ -f "out/d93_s1/f0_age1/model_e$EP93.pt" ]; then                    # am. 4: the base trained once more with another seed, on the same ruler: what two trainings differ by
+    python -I nimiwae70_cv.py --data data --fold 0 --rescore93 out/d93_s1 --compare-epoch "$EP93" --device "$D" --threads "$N" || { echo "the rescore of out/d93_s1 FAILED; rerun POST=d93 (finished runs are kept)"; exit 1; }
+    python -I nimiwae70_cv.py --out out --compare93 --ref93 "$BASE93" --arms d93_s1 --compare-epoch "$EP93" --cmp-name d93_seed_compare.json | tail -60 || { echo "the comparison of the second seed FAILED"; exit 1; }
+  fi
+  echo "done: copy out/d93_* (the arm folders, out/d93_compare.json, out/d93_seed_compare.json) and out/$BASE93/f0_age1/{rows93,design93}_e60.parquet, ruler93_e60.json back"
   exit 0
 fi
 if [ "$PROBE" = d92 ] || [ "$POST" = d92 ]; then                         # D92: the base = the arm D91 adopted (its frame rules and its run as the reference)
@@ -741,4 +752,98 @@ rc=$?
 python -I nimiwae70_cv.py --out "$O" --summary --data data | tail -60
 [ "$rc" -eq 0 ] || echo "SOME RUNS FAILED: rerun this script, finished runs are skipped. See $O/*/run.log"
 R
-tar -cf "$OUT" -C "$W" nimiwae70; rm -rf "$W"; tar -tvf "$OUT" | awk '{printf "%8.1f MB  %s\n", $3/1048576, $NF}'
+cat > "$W/nimiwae70/queue.sh" <<'R'
+#!/usr/bin/env bash
+# The steps of queue.txt one after another, unattended. Usage, from this folder:
+#     nohup bash queue.sh cuda > queue.out 2>&1 &          (follow it: tail -f queue.out; the trainings also show in the watcher)
+# queue.txt: one step a line, "NAME | what goes before `bash run.sh DEVICE`" (lines starting with # and empty lines are skipped).
+#   - It first waits until no other run of these scripts is working on the machine (a run.sh started by hand): QUEUE_NOWAIT=1 skips that.
+#   - A step that ends with exit 0 is written to out/queue_done.txt and skipped by a later start. A step that fails is written to
+#     out/queue_failed.txt and the queue GOES ON with the next step (a step that needs a failed one stops by itself: it names the file
+#     it misses). Starting the queue again tries the failed steps again; trainings resume at their last finished epoch.
+#   - Every step's full output: out/queue_<NAME>.log. The state for the watcher: out/queue_status.json.
+#   - queue.txt is read again before every step, so lines may be added to its end while the queue runs.
+#   - A step "NAME | @unpack FILE.tar" is done by the queue itself: it waits until FILE.tar is there and whole (its size has not changed
+#     for a minute, it lists without error and its last member is the bundle's end mark), unpacks it over this folder (code, data, run.sh, queue.sh, queue.txt; out/ is not in a
+#     bundle and stays) and starts again with the new queue.txt, which names the further steps. So a later bundle only has to be copied
+#     to that place, at any time, also while a step runs; never unpack one by hand while a step runs. A bundle that is not there yet
+#     does not hold up the steps after its line: they run first, and the queue waits for the bundle when nothing else is left.
+#   - `touch out/QUEUE_STOP`: the queue ends after the step that is running (or ends a wait for a bundle). `touch out/STOP` stops a
+#     running training cleanly (the step then counts as failed and resumes at the next start).
+set -uo pipefail
+main() {                                                                  # one function, read whole before anything runs: a bundle unpacked over this file cannot change a queue that is running
+D=${1:-cuda}; mkdir -p out; touch out/queue_done.txt out/queue_failed.txt; rm -f out/QUEUE_STOP
+[ -f queue.txt ] || { echo "no queue.txt here"; exit 1; }
+status() { python -I -c "
+import json, sys, time
+lines = lambda p: [l.strip() for l in open(p) if l.strip()]
+json.dump(dict(now=time.time(), state=sys.argv[1], step=sys.argv[2], done=lines('out/queue_done.txt'), failed=lines('out/queue_failed.txt')), open('out/queue_status.json', 'w'))" "$1" "$2" 2>/dev/null || true; }
+if [ "${QUEUE_NOWAIT:-0}" != 1 ]; then
+  n=0; clear=0; while [ $clear -lt 2 ]; do                               # clear twice in a row: a chain of two commands has a moment between them
+    if pgrep -f 'nimiwae70_cv\.py|nimiwae98_turn\.py|bash run\.sh' > /dev/null; then clear=0
+      [ $((n % 10)) -eq 0 ] && echo "$(date '+%F %T') waiting: another run of these scripts is working (QUEUE_NOWAIT=1 skips the wait)"; status waiting ""; n=$((n + 1)); sleep 60
+    else clear=$((clear + 1)); sleep 20; fi; done
+fi
+: > out/queue_failed.txt                                                  # a new start tries the failed steps again
+n=0; seen=""; size=-1
+while :; do
+  # the first step that is neither done nor failed; a bundle that is not there yet does not hold up the steps after it
+  next=""; what=""; wait_step=""; wait_file=""; while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue;; esac
+    name=$(echo "${line%%|*}" | tr -d ' '); rest=${line#*|}
+    grep -qxF "$name" out/queue_done.txt && continue; grep -qxF "$name" out/queue_failed.txt && continue
+    case "$rest" in *'@unpack '*) f=$(echo "${rest#*@unpack }" | tr -d ' ')
+      [ -f "$f" ] || { [ -n "$wait_step" ] || { wait_step=$name; wait_file=$f; }; continue; };; esac
+    next=$name; what=$rest; break
+  done < queue.txt
+  [ -n "$next" ] || [ -n "$wait_step" ] || break
+  [ -f out/QUEUE_STOP ] && { echo "$(date '+%F %T') out/QUEUE_STOP: the queue ends here; the next step would have been ${next:-$wait_step}"; rm -f out/QUEUE_STOP; status stopped "${next:-$wait_step}"; exit 0; }
+  if [ -z "$next" ]; then                                                  # only a bundle is left to wait for
+    [ $((n % 30)) -eq 0 ] && echo "$(date '+%F %T') step $wait_step: waiting for $wait_file (copy it there; the queue takes it by itself)"
+    status "waiting for $wait_file" "$wait_step"; n=$((n + 1)); sleep ${QUEUE_POLL:-60}; continue
+  fi
+  case "$what" in *'@unpack '*)
+    tarfile=$(echo "${what#*@unpack }" | tr -d ' '); now=$(stat -c %s "$tarfile" 2>/dev/null || echo -1)
+    last=$(tar -tf "$tarfile" 2>/dev/null | tail -1) || last=""           # whole: the same size at two looks, it lists without error, and its last member is the end mark package_gpu.sh writes (a cut copy can list cleanly)
+    if [ "$seen" != "$tarfile" ] || [ "$now" != "$size" ] || [ "$last" != "nimiwae70/bundle.end" ]; then
+      [ "$seen" = "$tarfile" ] && [ "$now" = "$size" ] && [ $((n % 30)) -eq 0 ] && echo "$(date '+%F %T') step $next: $tarfile is there but not whole (no end mark as its last member): still being copied, or not a bundle of package_gpu.sh"
+      seen=$tarfile; size=$now; status "waiting for $tarfile (it is being copied)" "$next"; n=$((n + 1)); sleep ${QUEUE_POLL:-60}; continue
+    fi
+    echo "$(date '+%F %T') step $next: unpacking $tarfile over this folder"; status running "$next"
+    if tar --strip-components=1 -xf "$tarfile" -C . > "out/queue_$next.log" 2>&1; then
+      echo "$next" >> out/queue_done.txt; echo "$(date '+%F %T') step $next: done; starting again with the new queue.txt"
+      QUEUE_NOWAIT=1 exec bash queue.sh "$D"
+    else echo "$next" >> out/queue_failed.txt; echo "$(date '+%F %T') step $next: FAILED to unpack; the queue STOPS here (the folder may be half new: unpack $tarfile by hand, then start the queue again):"
+      tail -5 "out/queue_$next.log" | cut -c1-300; status "stopped: unpacking failed" "$next"; exit 1; fi;;
+  esac
+  echo "$(date '+%F %T') step $next:$what bash run.sh $D"; status running "$next"
+  bash -c "$what bash run.sh $D" > "out/queue_$next.log" 2>&1; rc=$?
+  if [ $rc -eq 0 ]; then echo "$next" >> out/queue_done.txt; echo "$(date '+%F %T') step $next: done"
+  else echo "$next" >> out/queue_failed.txt; echo "$(date '+%F %T') step $next: FAILED (exit $rc); the last lines of out/queue_$next.log:"; tail -5 "out/queue_$next.log" | cut -c1-300; fi
+done
+status finished ""
+echo "$(date '+%F %T') the queue is through: done $(grep -c . out/queue_done.txt), failed $(grep -c . out/queue_failed.txt)$( [ -s out/queue_failed.txt ] && echo " ($(tr '\n' ' ' < out/queue_failed.txt))")"
+[ -s out/queue_failed.txt ] && exit 1 || exit 0
+}
+main "$@"
+R
+cat > "$W/nimiwae70/queue.txt" <<'R'
+# The queue of 2026-12-05 (DECISIONS D93 am. 4): what is built and has not been measured on the adopted setup. One step a line.
+# 1. D93's three arms on d92_cft (plot-level pooling, the predictive score on practice copies, both) and the base once more with another
+#    seed; one arm a step, so that an arm that fails does not take the others with it
+d93_pp      | D93_BASE=d92_cft D93_ARMS="pp" PROBE=d93
+d93_pred    | D93_BASE=d92_cft D93_ARMS="pred" PROBE=d93
+d93_pp_pred | D93_BASE=d92_cft D93_ARMS="pp_pred" PROBE=d93
+d93_s1      | D93_BASE=d92_cft D93_ARMS="s1" PROBE=d93
+# 2. the D93 ruler on the base and on every arm that finished, the bars, and what the second seed differs by
+d93_score   | D93_BASE=d92_cft D93_ARMS=finished POST=d93
+# 3. D104's arm once more with another seed, then D104's comparison again with both seeds
+d104_seed1  | D104_SEED=1 PROBE=d104
+d104_score  | POST=d104
+# 4. the next bundle (the builds of D105 / D106: new inputs, a new frame): the queue waits here until the file is copied beside this
+#    folder, unpacks it and goes on with the steps its queue.txt names
+batch_b     | @unpack ../nimiwae70_gpu_d105.tar
+R
+tar -cf "$OUT" -C "$W" nimiwae70
+mkdir -p "$W/end/nimiwae70"; date -u '+%F %T' > "$W/end/nimiwae70/bundle.end"; tar -rf "$OUT" -C "$W/end" nimiwae70/bundle.end   # the LAST member: a copy that holds it is whole (queue.sh's @unpack step looks for it)
+rm -rf "$W"; tar -tvf "$OUT" | awk '{printf "%8.1f MB  %s\n", $3/1048576, $NF}'
