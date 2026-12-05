@@ -54,13 +54,16 @@ def make_optimizer(model, learning_rate, warmup, weight_decay=1e-5, clip=5.0):
     return nnx.Optimizer(model, transform, wrt=nnx.Param)
 
 
-def predictive_score(model, practice, noise, tables=None):
+def predictive_score(model, practice, noise, tables=None, weights_gradient=True):
     """D93 am. 1: per practice lineage, the score of what its copy hid, on the draws given the copy's visible evidence with their normalised
     weights w: the Gaussian log score of each hidden record's log DIA (mean sum w log D; variance: the weighted variance of log D, plus the
     spread of all draws in proportion to sum w^2 (few effective draws understate it, am. 3), FIA's measurement variance and the learned
-    discrepancy, which carries no gradient here), and the Bernoulli log score of each hidden existence under sum w P(exists)."""
+    discrepancy, which carries no gradient here), and the Bernoulli log score of each hidden existence under sum w P(exists).
+    weights_gradient=False (D93 am. 8): the same score with no gradient through the draws' weights: it teaches the predictions at the
+    draws, and the weights are the bound's alone."""
     log_weight, _, _, log_dia, log_exists = model.joint(practice, noise, tables, aux=True)
     w = jax.nn.softmax(log_weight, 0)[..., None]
+    if not weights_gradient: w = jax.lax.stop_gradient(w)
     mean = (w * log_dia).sum(0)
     squared = (log_dia - mean[None]) ** 2
     variance = (w * squared).sum(0) + (w ** 2).sum(0) * squared.mean(0) + practice['hidden_dia_variance'] + jax.lax.stop_gradient(jnp.exp(2 * model.log_sd_dia[...]))
@@ -83,12 +86,14 @@ def filled(trees, size):
 
 
 @nnx.jit
-def train_step(model, optimizer, frame, trees, share, key, short, short_noise, tables=None, practice=None, practice_trees=None, practice_weight=0.0):
+def train_step(model, optimizer, frame, trees, share, key, short, short_noise, tables=None, practice=None, practice_trees=None, practice_weight=0.0, practice_fixed_weights=None):
     """one step on the trees `trees` of the device-resident frame, each with its weight in the batch mean (see filled); updates model and
     optimizer in place -> (loss, log weights, the mean predictive score). The noise (K, trees, noise_dim) is drawn here from `key`; in a
     short batch (`short`) `short_noise` takes its place: the draw made for the real trees alone, as before D100, with the copies' places
     filled. (Handing the noise in at every step would change the compiled arithmetic and with it the last digits: D100 am. 1.)
-    practice (D93): its score times practice_weight is added for the generative parameters."""
+    practice (D93): its score times practice_weight is added for the generative parameters. practice_fixed_weights (D93 am. 8): None, or
+    () for the score with no gradient through the draws' weights (not an array: the choice is made when the step is compiled, as
+    `practice is None` is)."""
     batch, K = jax.tree.map(lambda a: a[trees], frame), short_noise.shape[0]
     noise = jnp.where(short, short_noise, jax.random.normal(key, short_noise.shape))
     graph, parameters, rest = nnx.split(model, nnx.Param, ...)
@@ -100,7 +105,8 @@ def train_step(model, optimizer, frame, trees, share, key, short, short_noise, t
     if practice is not None:
         copies = jax.tree.map(lambda a: a[practice_trees], practice)
         practice_noise = jax.random.normal(jax.random.fold_in(key, 1), (K, practice_trees.shape[0], model.noise_dim))
-        score, score_gradient = jax.value_and_grad(lambda p: predictive_score(nnx.merge(graph, p, rest), copies, practice_noise, tables).mean())(parameters)
+        through_weights = practice_fixed_weights is None
+        score, score_gradient = jax.value_and_grad(lambda p: predictive_score(nnx.merge(graph, p, rest), copies, practice_noise, tables, weights_gradient=through_weights).mean())(parameters)
         bound_gradient = jax.tree_util.tree_map_with_path(lambda path, g, s: g if is_proposal(path) else g - practice_weight * s, bound_gradient, score_gradient)   # raise the score
     optimizer.update(model, route(bound_gradient, dreg_gradient))
     return -((jax.nn.logsumexp(log_weight, 0) - math.log(K)) * share).mean(), log_weight, score
@@ -142,11 +148,13 @@ def load_state(path, setup, model, optimizer, rng):
 
 
 def train(rows, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3, log=print, age=True, device='cpu', on_epoch=None, q='gauss', flow=None,
-          d74=False, state_path=None, d76=False, sapling=False, d85=False, frame=None, stop=None, growth='flex', pred=False, d101=False):
+          d74=False, state_path=None, d76=False, sapling=False, d85=False, frame=None, stop=None, growth='flex', pred=False, d101=False, pred_fixed_weights=False):
     """Fit one model on the fit plots' rows -> (the PyTorch model with the averaged weights, the history). on_epoch(epoch, model, record) is
     called after every epoch with that model on `device`. state_path: the full training state is saved there after every completed epoch
     (and its on_epoch), and an existing file resumes after its epoch if the setup matches. stop(): asked after every epoch; when true the
-    state is saved and Stopped is raised. d101: the proposal in the prior's coordinates and smooth variance limits (D101)."""
+    state is saved and Stopped is raised. d101: the proposal in the prior's coordinates and smooth variance limits (D101).
+    pred_fixed_weights: the predictive term with no gradient through the draws' weights (D93 am. 8; needs pred)."""
+    assert pred or not pred_fixed_weights, 'pred_fixed_weights is a form of the predictive term: pred=True'
     assert set(rows.split.unique()) <= {'train'}, 'validation and test plots never enter fitting'
     torch.manual_seed(seed); torch.set_num_threads(threads)
     rng = np.random.default_rng(seed)
@@ -178,7 +186,8 @@ def train(rows, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3
     if pred:                                  # D93: after the calibrations, so the copies carry the run's constants
         copies = practice_tensors(rows, vocabulary, log=log)
         practice, practice_weight = to_device(copies), PRACTICE_AREA_RATIO * copies['valid'].shape[0] / n
-        log(f'D93 predictive term: weight {practice_weight:.4f} (= {PRACTICE_AREA_RATIO:.2f} x {copies["valid"].shape[0]:,} practice lineages / {n:,} trees), {PRACTICE_BATCH} practice lineages per step')
+        log(f'D93 predictive term: weight {practice_weight:.4f} (= {PRACTICE_AREA_RATIO:.2f} x {copies["valid"].shape[0]:,} practice lineages / {n:,} trees), {PRACTICE_BATCH} practice lineages per step'
+            + ('; no gradient through the draws\' weights (D93 am. 8)' if pred_fixed_weights else ''))
         assert growth not in EVENT_FLAG_FORMS or 'event_flag' in copies, 'the practice copies carry no event flag'
     rules = frame_rules(vocabulary)
     assert growth not in TREE_PRIOR_FORMS + TREE_RATE_FORMS + DISTURBED_FORMS or rules.event_features, f'the growth form {growth} needs the recorded event features (the frame rule hier or trig)'
@@ -195,7 +204,7 @@ def train(rows, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3
         f'backend jax {jax.__version__} on {jax.devices()[0].platform}; scoring on {device}; optimizer schedule-free adamw (optax)')
     setup = dict(backend='jax', n=n, epochs=epochs, k=k, bs=bs, seed=seed, lr=lr, age=age, q=q, cfg=torch_model.config, d74=d74, coupling=vocabulary.get('age_coupling'),
                  miss_eps=vocabulary.get('miss_eps'), **{name: vocabulary[name] for name in ('miss_rho', 'age_tail', 'frame') if name in vocabulary},
-                 **({'pred': dict(n=int(practice['valid'].shape[0]), lam=float(practice_weight), bs=PRACTICE_BATCH)} if pred else {}))
+                 **({'pred': dict(n=int(practice['valid'].shape[0]), lam=float(practice_weight), bs=PRACTICE_BATCH, **({'fixed_weights': True} if pred_fixed_weights else {}))} if pred else {}))
     history, first_epoch = [], 0
     if state_path and os.path.exists(state_path):
         first_epoch, key, history = load_state(state_path, setup, model, optimizer, rng)
@@ -207,7 +216,7 @@ def train(rows, epochs=12, k=32, bs=512, max_trees=0, seed=0, threads=7, lr=1e-3
         started, total, steps, score_total = time.time(), jnp.zeros(()), 0, jnp.zeros(())
         for trees in np.array_split(rng.permutation(n), range(bs, n, bs)):
             key, step_key = jax.random.split(key)
-            extra = dict(practice=practice, practice_trees=jnp.asarray(rng.integers(0, practice['valid'].shape[0], PRACTICE_BATCH), jnp.int32), practice_weight=practice_weight) if pred else {}
+            extra = dict(practice=practice, practice_trees=jnp.asarray(rng.integers(0, practice['valid'].shape[0], PRACTICE_BATCH), jnp.int32), practice_weight=practice_weight, **({'practice_fixed_weights': ()} if pred_fixed_weights else {})) if pred else {}
             real = len(trees)
             if real < size:                                                                  # a short batch keeps the draw it had before D100: made for its real trees, the copies take the first tree's
                 drawn = draw_noise(step_key, (k, real, model.noise_dim))

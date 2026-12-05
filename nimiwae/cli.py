@@ -6,6 +6,7 @@
                   --data DATA --rescore93 OUT/RUN     the same on the held and the VAL plots, with the design check (the D93 ruler)
     comparisons   --out OUT --compare91 | --compare92 --ref92 RUN | --compare93 --ref93 RUN | --compare95 --ref95 RUN | --compare96 | --compare97 | --compare98 | --compare101 --ref101 RUN | --compare104 --ref104 RUN | --compare102 --lines FILE --arms a,b [--ref102 RUN] | --compare103 --ref103 RUN [--arms d103_tra]
                   --out OUT --compare107 --bases BASE,BASE_S1 --arms ARM,ARM_S1     D107: an arm trained twice against the base trained twice (seed 0, seed 1)
+                  --out OUT --apart --arms ARM[,ARM..]     D93 am. 8: has a training of an arm come apart (ARM, ARM_s1), and what comes next for it
     --selftest
 
 What was decided before D91 (the comparisons of D74 - D90, their rescorings, --summary) and training with the PyTorch trainer are handed,
@@ -54,12 +55,14 @@ def parser():
     flag('--stand', help='frame rule: what the stand shows at a visit: seedlings, the stand\'s age and size classes, the small trees (D105; needs the d105 frame)')
     flag('--evt', help='frame rule: the event flag (the forms cre / cfe)'); flag('--trig', help='frame rule: the recorded event features (the forms with the disturbance latent)')
     flag('--pred', help='D93: the predictive term on practice copies of microplot lineages')
+    flag('--prednw', help='D93 am. 8: the predictive term with no gradient through the draws\' weights (needs --pred 1)')
     flag('--d101', help='D101: the proposal in the prior\'s coordinates, and variance limits that pass a gradient')
     # rescoring and comparisons
     p.add_argument('--rescore91'); p.add_argument('--rescore93'); p.add_argument('--compare-epoch', type=int, default=None); p.add_argument('--handle-trees', type=int, default=20000)
     for decision in (91, 92, 93, 95, 96, 97, 98, 101, 102, 103, 104, 107): p.add_argument(f'--compare{decision}', action='store_true')
     p.add_argument('--rescore102'); p.add_argument('--lines102', action='store_true'); p.add_argument('--lines', help='D102: the reference lines made by --lines102')
     for option in ('--ref92', '--ref93', '--ref95', '--ref96-cr', '--ref96-cf', '--ref97-cr', '--ref97-cf', '--ref98', '--ref101', '--ref102', '--ref103', '--ref104', '--arms', '--bases', '--cmp-name'): p.add_argument(option)
+    p.add_argument('--apart', action='store_true', help='D93 am. 8: has a training come apart; what comes next for each arm of --arms')
     p.add_argument('--selftest', action='store_true')
     return p
 
@@ -79,7 +82,9 @@ def run_record(a):
     if a.growth != 'flex': record['growth'] = a.growth
     if a.k != 32: record['k'] = a.k
     if a.pred: record['pred'] = True
+    if a.prednw: record['prednw'] = True
     if a.d101: record['d101'] = True
+    assert a.pred or not a.prednw, '--prednw 1 is a form of the predictive term: --pred 1 (D93 am. 8)'
     assert a.growth not in EVENT_FLAG_FORMS or a.evt, '--growth cre / cfe needs --evt 1 (the event flag): without it no regime would ever change'
     assert a.growth not in PRACTICE_FORMS or a.pred, f'--growth {" / ".join(PRACTICE_FORMS)} needs --pred 1: its step before the first reading is taught on practice copies (D103 am. 3)'
     assert not a.evt or a.growth in EVENT_FLAG_FORMS, '--evt 1 is read only by --growth cre / cfe'
@@ -189,7 +194,7 @@ def run(a):
     try:
         trainer.train(fit, epochs=max(checkpoints), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=log, age=bool(a.age), device=a.device,
                       on_epoch=after_epoch, q=record['q'], flow=record['flow'], d74=bool(a.d74), state_path=state_path, d76=bool(a.d76), d85=bool(a.d85),
-                      frame=frame or None, growth=a.growth, pred=bool(a.pred), d101=bool(a.d101), stop=stop)
+                      frame=frame or None, growth=a.growth, pred=bool(a.pred), d101=bool(a.d101), pred_fixed_weights=bool(a.prednw), stop=stop)
     except Stopped as stopped:
         print(f'stopped on request after epoch {stopped.args[0]}: rerun the same command to resume', flush=True); sys.exit(STOPPED)
     json.dump(dict(seconds=time.time() - started), open(f'{folder}/done.json', 'w'))
@@ -351,6 +356,7 @@ def main(arguments=None):
     elif a.rescore93: rescore93(a)
     elif a.compare93: compare.compare93(a.out, a.ref93, a.arms, epoch, a.cmp_name)
     elif a.compare107: compare.compare107(a.out, a.bases, a.arms, epoch, a.cmp_name)
+    elif a.apart: compare.came_apart(a.out, a.arms, epoch, a.cmp_name)
     elif a.compare92: compare.compare92(a.out, a.ref92, epoch)
     elif a.rescore91: rescore91(a)
     elif a.compare91: compare.compare91(a.out, epoch)
