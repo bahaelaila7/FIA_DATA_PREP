@@ -21,7 +21,7 @@ from .calibration import age_scale, repeated_miss_keep
 from .growth import make_growth, Disturbance
 from .rules import frame_rules
 from .constants import (MAX_SLOTS, LATENT_DIM, COVARIATES, DAMAGE_GROUPS, N_RECORD_SUMMARIES, EVIDENCE, ABSENCE, SOIL_COLUMNS, RECORD_FEATURES,
-                        NEIGHBOUR_FATE_COLUMNS, N_EVENT_YEAR_CHANNELS, N_DISC_CHANNELS, N_DISC_NORMALS, EXISTENCE_STEEPNESS, BIRTH_STEEPNESS, IMPOSSIBLE, LABEL_ERROR_MAX, ANCHOR_SD,
+                        NEIGHBOUR_FATE_COLUMNS, N_EVENT_YEAR_CHANNELS, N_DISC_CHANNELS, N_DISC_NORMALS, N_STAND_CHANNELS, EXISTENCE_STEEPNESS, BIRTH_STEEPNESS, IMPOSSIBLE, LABEL_ERROR_MAX, ANCHOR_SD,
                         HEIGHT_T_DF, AGE_PRIOR_DEFAULT, YEAR_CHANNEL, ARCHITECTURE_DEFAULT, FLOW_DEFAULT)
 
 LOG_SQRT_2PI = 0.5 * math.log(2 * math.pi)
@@ -148,6 +148,7 @@ class TreeModel(nn.Module):
         self.subplot_level = rules.subplot_level
         self.event_years, self.event_year_channel = rules.event_years, len(COVARIATES) + (len(NEIGHBOUR_FATE_COLUMNS) if rules.neighbour_fates else 0)   # where the D92 channels start
         n_covariates = self.event_year_channel + (N_EVENT_YEAR_CHANNELS if rules.event_years else 0) + (N_DISC_CHANNELS if rules.disc_climate else 0)   # D104: the last channels
+        n_covariates += N_STAND_CHANNELS if rules.stand_inputs else 0                                    # D105: after those
         # encoder
         self.encoder_statics = Statics(sizes, width, record_summaries=True, age_prior=age, disc_normals=rules.disc_climate)
         self.reconcile_embedding, self.crown_class_embedding = nn.Embedding(10, 4), nn.Embedding(6, 3)

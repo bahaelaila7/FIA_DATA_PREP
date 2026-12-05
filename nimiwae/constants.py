@@ -52,6 +52,17 @@ N_EVENT_YEAR_CHANNELS = 5
 DISC_CHANNELS = {'dc_tm_anom': 0.5, 'dc_pp_anom': 0.1, 'dc_vp_anom': 1.0, 'dc_pp_low': 0.2, 'dc_vp_high': 2.0}
 DISC_NORMAL_COLUMNS = ('dc_tm_n', 'dc_pp_n', 'dc_vp_n', 'dc_tn_cold', 'dc_tx_warm', 'dc_pp_season')
 N_DISC_CHANNELS, N_DISC_NORMALS = len(DISC_CHANNELS), len(DISC_NORMAL_COLUMNS) + 1
+# D105: what the stand shows at a visit (nimiwae105_frame.py), per slot, after every other channel, at the registered scales. The seedlings
+# counted on the plot's OTHER microplots, of the tree's species and of all (log1p of the mean a microplot), a flag "not known", how many
+# microplots that is (over 3); the stand's age (log1p over 5) and its flag "not known"; its two size classes as flags, each with a flag
+# "not known"; the other trees under 5 in on the subplot and on the plot's other subplots, of all species and of the tree's: log1p of how
+# many, and their mean diameter in 5 in (0 where there is none: no such tree, which the count beside it says)
+STAND_SEEDLINGS = ('st_seed_same_oth', 'st_seed_all_oth')
+STAND_SIZE_CLASSES = {'st_stdsz': (1, 2, 3, 5), 'st_fldsz': (0, 1, 2, 3, 4, 5)}
+STAND_SMALL_COUNTS = ('st_small_n_sub', 'st_small_same_n_sub', 'st_small_n_oth', 'st_small_same_n_oth')
+STAND_SMALL_DIAMETERS = ('st_small_dia_sub', 'st_small_same_dia_sub', 'st_small_dia_oth', 'st_small_same_dia_oth')
+STAND_COLUMNS = STAND_SEEDLINGS + ('st_micro_oth', 'st_age') + tuple(STAND_SIZE_CLASSES) + STAND_SMALL_COUNTS + STAND_SMALL_DIAMETERS
+N_STAND_CHANNELS = len(STAND_SEEDLINGS) + 2 + 2 + sum(len(codes) + 1 for codes in STAND_SIZE_CLASSES.values()) + len(STAND_SMALL_COUNTS) + len(STAND_SMALL_DIAMETERS)   # 26
 # D96: the recorded events of an interval: treatment shares, disturbance shares but code 60, neighbour-fate shares at both levels
 N_EVENT_FEATURES = len(TREATMENT_CODES) + len(DISTURBANCE_CODES) - 1 + 2 * len(NEIGHBOUR_FATE_GROUPS)
 EVENT_FLAG_MIN_NEIGHBOURS, EVENT_FLAG_LOSS = 4, 0.25   # D95: an event = at least 4 neighbours with an outcome, 25 % of them dead or cut

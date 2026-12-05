@@ -50,6 +50,7 @@ def parser():
     flag('--pool', help='frame rule: the subplot level'); flag('--nohand', help='frame rule: no hand-built neighbour covariates (needs --pool)')
     flag('--plotpool', help='frame rule: the plot\'s other subplots (needs --pool)'); flag('--evyr', help='frame rule: the recorded event years (needs the d92 frame)')
     flag('--disc', help='frame rule: the climate at the plot beside the ecoregion\'s (D104; needs the d104 frame)')
+    flag('--stand', help='frame rule: what the stand shows at a visit: seedlings, the stand\'s age and size classes, the small trees (D105; needs the d105 frame)')
     flag('--evt', help='frame rule: the event flag (the forms cre / cfe)'); flag('--trig', help='frame rule: the recorded event features (the forms with the disturbance latent)')
     flag('--pred', help='D93: the predictive term on practice copies of microplot lineages')
     flag('--d101', help='D101: the proposal in the prior\'s coordinates, and variance limits that pass a gradient')
@@ -64,7 +65,7 @@ def parser():
 
 def frame_of(a):
     """the frame rules of a run, as its record keeps them: only those that are on"""
-    wanted = (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr), ('plotpool', a.plotpool), ('evt', a.evt), ('trig', a.trig), ('disc', a.disc),
+    wanted = (('d90', a.d90), ('nbfate', a.nbfate), ('pool', a.pool), ('nohand', a.nohand), ('evyr', a.evyr), ('plotpool', a.plotpool), ('evt', a.evt), ('trig', a.trig), ('disc', a.disc), ('stand', a.stand),
               ('ceil', a.growth in CEILING_FORMS), ('hier', a.growth in TREE_PRIOR_FORMS + TREE_RATE_FORMS))        # the last two follow the form
     return {rule: True for rule, on in wanted if on}
 
