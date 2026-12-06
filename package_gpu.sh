@@ -676,7 +676,7 @@ if [ "$PROBE" = d109 ]; then
   K109=$(python -I -c "import json; print(json.load(open('out/$BASE109/f0_age1/q.json')).get('k', 32))") || { echo "cannot read out/$BASE109/f0_age1/q.json"; exit 1; }
   BF109="$BF109 --k $K109"
   case "$BF109" in *"--pred 1"*|*"--d101 1"*|*"--prior01 1"*|*"--origin 1"*|*"--clip2 1"*) echo "the base run $BASE109 already has a change of D93, D101 or D109 ($BF109): name a base without one (D109_BASE)"; exit 1;; esac
-  python -I tests/nimiwae_d109.py . | tail -12 || { echo "the checks of D109's parts FAILED (tests/nimiwae_d109.py)"; exit 1; }
+  JAX_PLATFORMS=cpu python -I tests/nimiwae_d109.py . | tail -12 || { echo "the checks of D109's parts FAILED (tests/nimiwae_d109.py)"; exit 1; }     # on the CPU, where they were verified: they check the arithmetic, in float64 and bitwise, not the card
   for x in ${D109_ARMS:-pkg}; do
     a=${x%_s1}; SEED109=""; [ "$a" = "$x" ] || SEED109="--seed 1"
     PRED109=""; case "$a" in pred) a=pkg; PRED109="--pred 1";; *_pred) a=${a%_pred}; PRED109="--pred 1";; esac
