@@ -3345,6 +3345,24 @@ What it says:
 **Runs (fold 0, JAX, 60 epochs), on the setup adopted when they start (the D92 verdict, else `d91_pool`), read from that run's own record:** arms `pp` (2), `pred` (1), `pp_pred` (both); reference: the adopted run.
 **Bars** (the ruler above): no harm as D91 (95th percentile of arm - reference at most +0.002 Brier on E1, E2, E3, +1 % size, +0.05 yr G1 from the checkpoint's age rows); gain: 5th percentile of the gain above 0 on E1 or size. **Adoption:** walk `pp`, `pred`, `pp_pred`; the first that passes is the incumbent; a later passing arm replaces it only if it beats it (5th percentile above 0 on E1 or size). The design check and the sharpness are readings this time: an arm that passes while its P(exists) leaves the microplot range where the reference's does not is flagged for the user and not adopted by the script.
 
+**D93 amendment 11 (2026-12-06; MEASURED in part: `d93_pd101`, the predictive score as built with D101's switch, held at seed 0. Read through the watcher at 00:31; its second seed is training, and `out/d107_d93_pd101_compare.json` decides).**
+- **Rule 1 (am. 8):** `held`. The monitor bound rises to the end: 2.005 at epoch 60, its largest value (the base 2.089; `d93_pred` −2.45). `out/d93_remedy_apart_compare.json`: `d93_pd101` → `train_seed_1`; `d93_pnw` → `not_adopted` (not finite at epoch 7), as am. 10 said.
+- **On the D93 ruler, one seed, against `d92_cft`** (`out/d93_remedy_compare.json`; a reading: D107 decides with two trainings a side):
+
+| measure | base | `d93_pd101` | difference (5th to 95th percentile) |
+|---|---|---|---|
+| E1 | 0.0451 | 0.0359 | −0.0092 (−0.0106 to −0.0079), −20.4 % |
+| size | 0.1273 | 0.1228 | −3.5 % (−4.6 to −2.4 %) |
+| E2 | 0.0823 | 0.0829 | +0.0005 (+0.0004 to +0.0007) |
+| E3 | 0.0240 | 0.0247 | +0.0007 (+0.0005 to +0.0009) |
+| G1 | 8.427 | 8.427 | −0.0004 (−0.0029 to +0.0012) |
+
+  No harm at the bars (0.002 Brier, 1 % size, 0.05 yr); gains on E1 and size; reported: sharpness −15.0 %, width −11.1 %. On held plots only: E1 −18.1 %, size −3.6 %. The bound at K 100 is 1.916 against the base's 2.004: the term buys the score with 0.09 nats of the bound. E1 by checkpoint (the run's own scores, 12 to 60): 0.0390, 0.0368, 0.0368, 0.0364, 0.0356; the base 0.0493, 0.0461, 0.0448, 0.0441, 0.0427. Against what two trainings differ by (am. 5: E1 0.0009, size about 6 %): the E1 difference is ten times the spread; the size difference is inside it.
+- **The latent's place** (`out/d93_pd101_turn.json`, checkpoints 12 to 60): the largest |prior mean| over the 16 dimensions goes from 0.47 to 0.86 (`d93_pred`: 44.8 to 659; the base: 3.1 to 12.5), and no dimension has more than 0.006 % of its draws outside the flow's box (the base has one dimension with 97 % outside at 60). With D101 the place holds, also against the base's own slow drift.
+- **The diagnosis on it** (`out/d93_remedy_diag_turn.json`): the bound's gradient stays at 5 to 8 (the base's size; `d93_pred` 45 to 218 from epoch 24). The score on the copies it trains on rises to 0.86 while the score on held copies stays near 0.5 (0.38 at 12, 0.50 at 60): part of what the term learns does not carry, and what carries is enough for the table above.
+- **What it says.** Am. 8's reading stands: the training with the term came apart because the latent's place ran away, and with the place held the term does what it was built for. Am. 10 stays as it is: cutting the gradient through the draws' weights was not the remedy. D101's cost on size on the base (+3.8 %, D101, one seed) does not show beside the term.
+- **Not decided here:** one training against one. `d93_pd101_s1` trains (epoch 13 at 00:31); then D107's rule on `d93_pd101` + `d93_pd101_s1` against `d92_cft` + `d93_s1`. D109's `d109_pred` (the term on the fixed prior) is read beside it.
+
 **D93 amendment 10 (2026-12-05; MEASURED in part: `d93_pnw` came apart in its first epochs. Read from the run's own log and curve through the watcher at 21:31; the rule's file `out/d93_remedy_apart_compare.json` and `d93_pd101` are still to come).**
 - **What the run shows** (seed 0, the full frame, 923,166 trees; beside the score as built, `d93_pred`, and the base):
 
