@@ -64,15 +64,30 @@ class Coupling(nnx.Module):
         self.l1 = nnx.Linear(hidden, hidden, rngs=rngs)
         self.l2 = nnx.Linear(hidden, n_out, kernel_init=nnx.initializers.zeros, bias_init=nnx.initializers.zeros, rngs=rngs)   # identity at start
 
+    def splines(self, xa, c):
+        """the unnormalised widths, heights and knot slopes of the transformed coordinates' splines, from the untouched ones and the context"""
+        cond = jnp.concatenate([xa, jnp.broadcast_to(c, xa.shape[:-1] + c.shape[-1:])], -1)
+        gelu = lambda v: jax.nn.gelu(v, approximate=False)                 # torch.nn.GELU default (exact erf form)
+        p = self.l2(gelu(self.l1(gelu(self.l0(cond))))).reshape(xa.shape[:-1] + (len(self.ib), 3 * self.bins - 1))
+        K = self.bins
+        return p[..., :K], p[..., K:2 * K], p[..., 2 * K:] + D_ID
+
     def __call__(self, x, c, inverse: bool = False):
         """x [..., dim], c [n, ctx] broadcast over leading sample axes -> (y [..., dim], log |det| [...])"""
         xa, xb = x[..., self.ia], x[..., self.ib]
-        cond = jnp.concatenate([xa, jnp.broadcast_to(c, xa.shape[:-1] + c.shape[-1:])], -1)
-        gelu = lambda v: jax.nn.gelu(v, approximate=False)                 # torch.nn.GELU default (exact erf form)
-        p = self.l2(gelu(self.l1(gelu(self.l0(cond))))).reshape(xb.shape + (3 * self.bins - 1,))
-        K = self.bins
-        yb, ld = rq_spline(xb, p[..., :K], p[..., K:2 * K], p[..., 2 * K:] + D_ID, inverse, self.bound)
+        yb, ld = rq_spline(xb, *self.splines(xa, c), inverse, self.bound)
         return x.at[..., self.ib].set(yb), ld.sum(-1)
+
+    def at_origin(self, y, c, x):
+        """the inverse where the answer is known (D109): y = layer(x), and x's value is given. -> (x with y's path, log |dx/dy|).
+        No spline is inverted: x keeps its value, and its path follows from g(x; theta) = y (the implicit function theorem):
+        dx = (dy - dg/dtheta dtheta) / g'(x), with theta the splines' parameters, which depend on y's untouched coordinates."""
+        stop = jax.lax.stop_gradient
+        xb, yb, parameters = stop(x[..., self.ib]), y[..., self.ib], self.splines(y[..., self.ia], c)
+        image, log_slope = rq_spline(xb, *parameters, False, self.bound)
+        xb = xb + ((yb - stop(yb)) - (image - stop(image))) / jnp.exp(stop(log_slope))       # each bracket is exactly 0: the value stays xb
+        _, log_slope = rq_spline(xb, *parameters, False, self.bound)
+        return y.at[..., self.ib].set(xb), -log_slope.sum(-1)
 
 
 class CondFlow(nnx.Module):
@@ -90,3 +105,14 @@ class CondFlow(nnx.Module):
         for layer in (reversed(self.layers) if inverse else self.layers):
             x, l = layer(x, c, inverse=inverse); ld = ld + l
         return x, ld
+
+    def at_origin(self, z, c, e):
+        """the inverse at a draw whose origin is known (D109): z = T(e) -> (e with z's path, log |de/dz|), with no spline inverted.
+        The layers' inputs are recomputed forward from e (values only); then each layer hands its known input z's path (Coupling.at_origin)."""
+        stop = jax.lax.stop_gradient
+        inputs = [stop(e)]
+        for layer in self.layers: inputs.append(stop(layer(inputs[-1], c)[0]))
+        y, ld = inputs[-1] + (z - stop(z)), jnp.zeros(z.shape[:-1])                           # T(e)'s value, z's path
+        for layer, known in zip(reversed(self.layers), reversed(inputs[:-1])):
+            y, l = layer.at_origin(y, c, known); ld = ld + l
+        return y, ld

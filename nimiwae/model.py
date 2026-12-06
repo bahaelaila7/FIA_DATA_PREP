@@ -138,9 +138,12 @@ class Decoded(NamedTuple):
 
 
 class TreeModel(nn.Module):
-    def __init__(self, sizes, rules, age=True, q='gauss', flow_config=None, height='gauss', architecture=None, censor='known', growth='flex', prior_frame=False, soft_limits=False):
+    def __init__(self, sizes, rules, age=True, q='gauss', flow_config=None, height='gauss', architecture=None, censor='known', growth='flex', prior_frame=False, soft_limits=False,
+                 fixed_prior=False):
         super().__init__()
         self.prior_frame, self.soft_limits, self.limit = prior_frame, soft_limits, soft_limit if soft_limits else hard_limit    # D101
+        self.fixed_prior = fixed_prior        # D109: p(z) = N(0, 1) in every dimension; prior_head is kept (the saved layouts) and not read
+        assert not (fixed_prior and prior_frame), 'the frame of a fixed prior is the identity: --prior01 1 is not used with --d101 1'
         assert q in ('gauss', 'flow') and height in ('gauss', 't') and censor in ('known', 'mar')
         architecture = {**ARCHITECTURE_DEFAULT, **(architecture or {})}                                # D82
         width, layers = architecture['d'], architecture['layers']
@@ -217,7 +220,11 @@ class TreeModel(nn.Module):
         return mean, self.limit(log_var, -8, 4)
 
     def prior(self, batch):
-        """-> mean, log variance [trees, LATENT_DIM] of p(z | statics); the age latent is N(0, 1) exactly"""
+        """-> mean, log variance [trees, LATENT_DIM] of p(z | statics); the age latent is N(0, 1) exactly. With fixed_prior (D109) every
+        dimension is: the statics reach the model through the decoder alone"""
+        if self.fixed_prior:
+            zero = batch['valid'].new_zeros(batch['valid'].shape[0], LATENT_DIM)
+            return zero, zero.clone()
         mean, log_var = self.prior_head(self.prior_statics(batch)).chunk(2, -1)
         log_var = self.limit(log_var, -6, 3)
         if not self.age: return mean, log_var
@@ -474,14 +481,15 @@ def architecture_off_default(architecture):
     return None if full == ARCHITECTURE_DEFAULT else full
 
 
-def make_model(vocabulary, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', growth='flex', prior_frame=False, soft_limits=False):
+def make_model(vocabulary, age=True, q='gauss', flow=None, height='gauss', arch=None, censor='known', growth='flex', prior_frame=False, soft_limits=False, fixed_prior=False):
     """a model for a vocabulary; the vocabulary's frame rules decide its optional inputs. model.config is what a checkpoint saves."""
     model = TreeModel(vocabulary_sizes(vocabulary), frame_rules(vocabulary), age=age, q=q, flow_config=flow, height=height, architecture=arch, censor=censor, growth=growth,
-                      prior_frame=prior_frame, soft_limits=soft_limits)
+                      prior_frame=prior_frame, soft_limits=soft_limits, fixed_prior=fixed_prior)
     model.vocabulary = vocabulary
     model.config = dict(censor=censor, growth=growth, noise=False, prior_ctx=False, age=age, q=q, height=height,
                         **({'flow': {**FLOW_DEFAULT, **(flow or {})}} if q == 'flow' else {}), **({'arch': architecture_off_default(arch)} if architecture_off_default(arch) else {}),
-                        **({'prior_frame': True} if prior_frame else {}), **({'soft_limits': True} if soft_limits else {}))      # D101: recorded only when on
+                        **({'prior_frame': True} if prior_frame else {}), **({'soft_limits': True} if soft_limits else {}),      # D101: recorded only when on
+                        **({'fixed_prior': True} if fixed_prior else {}))                                                       # D109: the same
     return model
 
 
@@ -489,4 +497,4 @@ def model_from_config(vocabulary, config):
     """rebuild a saved model's architecture; checkpoints from before D73 have no 'q' and are Gaussian"""
     return make_model(vocabulary, age=config['age'], q=config.get('q', 'gauss'), flow=config.get('flow'), height=config.get('height', 'gauss'),
                       arch=config.get('arch'), censor=config.get('censor', 'known'), growth=config.get('growth', 'flex'),
-                      prior_frame=config.get('prior_frame', False), soft_limits=config.get('soft_limits', False))
+                      prior_frame=config.get('prior_frame', False), soft_limits=config.get('soft_limits', False), fixed_prior=config.get('fixed_prior', False))
