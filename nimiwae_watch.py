@@ -9,16 +9,18 @@ It only reads what the runs already write (nimiwae70_cv.py): per arm folder out/
 epoch: loss, seconds, ...), curve.json (fit and held-out monitor bounds), scores.json (checkpoint scores) and done.json. So it can be
 started or stopped at any time, also for runs already in progress, and never touches a run. The page refreshes itself every 30 s.
 Rescoring (POST=d91 / d92: nimiwae70_cv.py --rescore91) writes rows91_e<epoch>.parquet per run when that run is finished (all held plots, three
-scoring seeds); the page shows their means per run as they appear, and the comparison (out/d*_compare.json) when it is written. data.json also
+scoring seeds), and the D93 ruler (--rescore93) rows93_e<epoch>.parquet (the held and the validation plots); the page shows the means of both
+per run as they appear, and each comparison (out/d*_compare.json) when it is written: its outcome and the numbers it was decided on. data.json also
 carries the per-checkpoint readings out/d*_turn.json (nimiwae98_turn.py)."""
 import sys, os, json, glob, time, argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 _RS = {}
 
-def read_rescore(d):
-    """the run's rescoring, when its instance rows exist: means over all instances and seeds per benchmark (None before)"""
-    fs = glob.glob(f'{d}/rows91_e*.parquet')
+def read_rescore(d, rows='rows91'):
+    """the run's rescoring, when its instance rows exist: means over all instances and seeds per benchmark (None before). rows: rows91
+    (the held plots; the runs up to D92) or rows93 (the D93 ruler: the held and the validation plots; every comparison since)"""
+    fs = glob.glob(f'{d}/{rows}_e*.parquet')
     if not fs: return None
     p = max(fs, key=lambda x: int(x.rsplit('_e', 1)[1].split('.')[0])); key = (p, os.path.getmtime(p))
     if key not in _RS:
@@ -69,20 +71,63 @@ def read_arm(d, epochs):
                 setup=dict(backend=q.get('backend', 'torch'), frame=q.get('frame', {}), q=q.get('q')), header=line1,
                 loss=[[h['epoch'] + 1, h['loss']] for h in hist], seconds=[[h['epoch'] + 1, h.get('seconds')] for h in hist if h.get('seconds') is not None],
                 ess=[[h['epoch'] + 1, h.get('ess_last_batch')] for h in hist if h.get('ess_last_batch') is not None],
-                monitor=[[c['epoch'], c['monitor_bound']] for c in curve], fit=[[c['epoch'], c['fit_bound']] for c in curve], checkpoints=ck, rescore=read_rescore(d))
+                monitor=[[c['epoch'], c['monitor_bound']] for c in curve], fit=[[c['epoch'], c['fit_bound']] for c in curve], checkpoints=ck, rescore=read_rescore(d), rescore93=read_rescore(d, 'rows93'))
 
 
 NEXT_SAYS = {'not_adopted': 'not adopted: a training came apart', 'train_seed_0': 'first training not finished', 'train_seed_1': 'first training held, the second to come',
              'compare107': 'both trainings held'}
 
 
+MEASURE_ORDER = ('E1', 'E2', 'E3', 'size', 'G1', 'E2_fire', 'E3_nbgone')
+MEASURE_NAME = {'E2_fire': 'E2 fire', 'E3_nbgone': 'E3 nb gone', 'G1': 'G1 yr'}
+
+
+def compare_tables(c):
+    """the numbers a comparison was decided on, as tables of text the page shows as they are -> [dict(title, columns, rows)]. A measure
+    is a dict with ref, arm and diff (the paired difference arm less reference, with its 5th and 95th percentile over plots). They are
+    found in a two-seed comparison (D107: `averaged`, read with `readings`), in an arm against a reference (`arms` -> ARM -> `measures`)
+    and in one arm against a base (`measures`). A file of another kind gives no table."""
+    is_number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and x == x and abs(x) != float('inf')
+    is_measures = lambda m: isinstance(m, dict) and bool(m) and all(isinstance(v, dict) and all(k in v for k in ('ref', 'arm', 'diff')) for v in m.values())
+    number = lambda x, signed=False: (f'{x:+.4f}' if signed else f'{x:.4f}') if is_number(x) else '\u2013'
+    percent = lambda x, signed=True: (f'{100 * x:+.1f} %' if signed else f'{100 * x:.1f} %') if is_number(x) else '\u2013'
+    columns = ['measure', 'reference', 'arm', 'arm less reference', '5th to 95th percentile', 'in %', 'cases']
+    def rows(measures, readings=None):
+        out = []
+        for name in [m for m in MEASURE_ORDER if m in measures] + [m for m in measures if m not in MEASURE_ORDER]:
+            v = measures[name]
+            row = [MEASURE_NAME.get(name, name), number(v.get('ref')), number(v.get('arm')), number(v.get('diff'), True),
+                   f'{number(v.get("diff_p05"), True)} to {number(v.get("diff_p95"), True)}', percent(v.get('ratio')), f'{v["n"]:,}' if is_number(v.get('n')) else '\u2013']
+            if readings is not None:
+                r = readings.get(name) if isinstance(readings.get(name), dict) else {}
+                ratio = r.get('unit') == 'ratio'
+                signed, plain = (percent if ratio else lambda x: number(x, True)), ((lambda x: percent(x, False)) if ratio else number)
+                row += [f'{signed(r.get("seed_0"))} / {signed(r.get("seed_1"))}', plain(r.get('spread')),
+                        '\u2013' if not r else 'better (shown)' if r.get('better') else 'harm (shown, over the bar)' if r.get('harm') else 'worse (shown, within the bar)' if r.get('worse') else 'not shown']
+            out.append(row)
+        return out
+    epoch = f', epoch {c["epoch"]}' if is_number(c.get('epoch')) else ''
+    names = lambda runs: ' + '.join(str(r) for r in runs) if isinstance(runs, list) else str(runs)
+    if is_measures(c.get('averaged')):
+        return [dict(title=f'{names(c.get("arm_runs"))} against {names(c.get("bases"))}: the two trainings of a side averaged{epoch}',
+                     columns=columns + ['seed 0 / seed 1', 'two trainings of one setup differ by', 'reads as'], rows=rows(c['averaged'], c.get('readings') if isinstance(c.get('readings'), dict) else {}))]
+    if is_measures(c.get('measures')):
+        return [dict(title=f'{c.get("arm")} against {c.get("base")}: one training against one{epoch}', columns=columns, rows=rows(c['measures']))]
+    if isinstance(c.get('arms'), dict):
+        return [dict(title=f'{arm} against {c.get("reference", c.get("base"))}: one training against one{epoch}', columns=columns, rows=rows(v['measures']))
+                for arm, v in c['arms'].items() if isinstance(v, dict) and is_measures(v.get('measures'))]
+    return []
+
+
 def collect(out, epochs):
     arms = [read_arm(os.path.dirname(p), epochs) for p in sorted(glob.glob(f'{out}/*/f*_age*/run.log'))]
-    extra, full = {}, {}
+    extra, full, tables = {}, {}, {}
     for p in sorted(glob.glob(f'{out}/d*_compare.json')):                  # a comparison's outcome in short (shown on the page) and in full (data.json: 'compare')
         try: c = json.load(open(p))
         except (OSError, ValueError): continue                             # being written
         full[os.path.basename(p)] = c
+        try: tables[os.path.basename(p)] = compare_tables(c)
+        except Exception: tables[os.path.basename(p)] = []                 # a file of a form not foreseen shows its line without numbers
         if isinstance(c.get('arms'), dict) and c['arms'] and all(isinstance(v, dict) and 'next' in v for v in c['arms'].values()):      # D93 am. 8 (--apart): has a training come apart, what comes next
             extra[os.path.basename(p)] = dict(kind='state', arms={k: NEXT_SAYS.get(v['next'], str(v['next'])) for k, v in c['arms'].items()})
         elif isinstance(c.get('verdict'), str) and isinstance(c.get('gains'), list) and isinstance(c.get('harm'), list):                   # D107: two trainings a side
@@ -97,7 +142,7 @@ def collect(out, epochs):
         except (OSError, ValueError): continue
     try: queue = json.load(open(f'{out}/queue_status.json'))                 # queue.sh: the step that is running, the steps done and failed
     except (OSError, ValueError): queue = None
-    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra, compare=full, turn=turn, queue=queue)
+    return dict(out=os.path.abspath(out), now=time.time(), arms=arms, verdicts=extra, compare=full, tables=tables, turn=turn, queue=queue)
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -133,7 +178,7 @@ th,td { text-align:right; padding:6px 10px; border-bottom:1px solid var(--line);
 <section class="runs" id="runs"></section>
 <div class="legend" id="legend"></div>
 <section class="charts" id="charts"></section>
-<section><h2>Rescoring and comparison</h2><div class="sub">After training (POST): each run's 60-epoch model scored on all held plots with three scoring seeds. A run appears here when its rescoring is finished; the comparison appears when every run is done. Lower is better.</div><div class="tw"><table id="rs"></table></div><div class="sub" id="cmp" style="margin-top:8px"></div></section>
+<section><h2>Rescoring and comparison</h2><div class="sub">After training (POST): each run's 60-epoch model scored with three scoring seeds, on the held plots (the runs up to D92) or on the held and the validation plots together (the D93 ruler: every comparison since). A run appears here when its rescoring is finished. Under the table, one line per comparison with its outcome, and under each line the numbers it was decided on: the reference's score, the arm's, and the arm less the reference over the cases both score (negative is better for the arm). Lower is better.</div><div class="tw"><table id="rs"></table></div><div class="sub" id="cmp" style="margin-top:8px"></div></section>
 <section><h2>Checkpoint scores</h2><div class="sub">Lower is better except G5 (target 0.75–0.85). E1–E3 are Brier scores, size is the mean |log DIA error|, G1 is age MAE in years. Hover a column's name, or read <a href="#what">what the scores mean</a>.</div><div class="tw"><table id="ck"></table></div></section>
 <section class="what" id="what"><details open><summary>What the scores mean</summary>
 <div class="sub">Every score is taken on plots the model did not fit. In each test a part of what was really recorded is hidden, the model fills it in, and the fill is compared with the record.
@@ -153,7 +198,7 @@ A Brier score is the mean squared gap between a predicted probability and what h
 <i>Fit bound</i>: the same on a sample of fitted plots; a fit bound that rises while the held-out bound falls is overfitting.
 <i>Training loss</i>: what the optimizer lowers, minus that bound per fitted tree with the age anchors' terms the two bounds leave out. Lower is better; alone it says nothing about plots the model did not fit.</p>
 <p><b>Where the numbers come from.</b> <i>Checkpoint scores</i>: during training, at each saved checkpoint, on the fold's held plots with one scoring seed.
-<i>Comparison lines</i> (under "Rescoring and comparison"): after training, the same tests on the held and the validation plots together with three scoring seeds, each arm paired with its reference tree by tree; the intervals are over plots. So their values differ a little from the checkpoint table.</p>
+<i>Comparison lines and their tables</i> (under "Rescoring and comparison"): after training, the same tests on the held and the validation plots together with three scoring seeds, each arm paired with its reference tree by tree; the intervals are over plots. So their values differ a little from the checkpoint table.</p>
 <p><b>The words on a comparison line.</b> <i>pass / fail</i> (one training against one): pass is no harm and a gain. No harm: the 95th percentile of arm less reference stays under +0.002 Brier on E1, E2 and E3, +1 % on size and +0.05 yr on G1. Gain: the whole interval is an improvement on E1 or on size.
 One training against one cannot tell a small difference from chance: two trainings of the base's own setup were measured to differ by 6 % on size and by 0.0009 on E1.
 <i>adopt / no_gain / not_adopted</i> (two trainings a side): a difference counts as shown only when both seeds give it the same sign, the average is larger than what two trainings of one setup differ by, and its interval excludes 0. adopt: a gain shown on E1 or size and no harm shown (yours to accept). no_gain: neither. not_adopted: a harm shown beyond the bars above.
@@ -216,22 +261,24 @@ async function load() {
     G1: "Mean absolute error of the model's median age at site trees with a measured age, in years; lower is better", G5: "Share of measured site-tree ages inside the model's 80 % interval; 0.80 is right"};
   TIP.mae_lD = TIP.size;
   const cols = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['mae_lD', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone'], ['G1', 'G1 yr'], ['G5', 'G5']];
-  const rc = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['size', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone']], rs = arms.filter(a => a.rescore);
+  const rc = [['E1', 'E1'], ['E2', 'E2'], ['E3', 'E3'], ['size', 'size'], ['E2_fire', 'E2 fire'], ['E3_nbgone', 'E3 nb gone']], rs = arms.flatMap(a => [[a, a.rescore, 'held plots'], [a, a.rescore93, 'held + validation plots']].filter(x => x[1]));
   const base = arms.flatMap(a => Object.values(a.checkpoints).map(c => c.E1_base)).find(b => b != null);
   document.getElementById('e1ref').textContent = base == null ? '' : ` Always answering the observed share (the tree was there at ${(base * 100).toFixed(0)} % of these visits) would score ${(base * (1 - base)).toFixed(3)}.`;
-  document.getElementById('rs').innerHTML = '<tr><th>run</th><th>epoch</th><th>seeds</th>' + rc.map(c => `<th title="${TIP[c[0]]}">${c[1]}</th>`).join('') + '<th>written</th></tr>' +
-    (rs.length ? rs.map(a => { const r = a.rescore; return `<tr><td><i class="sw" style="display:inline-block;background:${a.c}"></i> ${a.name}</td><td>${r.epoch}</td><td>${r.seeds ?? '–'}</td>` +
+  document.getElementById('rs').innerHTML = '<tr><th>run</th><th>scored on</th><th>epoch</th><th>seeds</th>' + rc.map(c => `<th title="${TIP[c[0]]}">${c[1]}</th>`).join('') + '<th>written</th></tr>' +
+    (rs.length ? rs.map(([a, r, on]) => { return `<tr><td><i class="sw" style="display:inline-block;background:${a.c}"></i> ${a.name}</td><td>${on}</td><td>${r.epoch}</td><td>${r.seeds ?? '–'}</td>` +
       (r.mean ? rc.map(c => `<td title="sd across seeds ${r.seed_sd && r.seed_sd[c[0]] != null ? r.seed_sd[c[0]].toFixed(4) : '–'}; ${r.n && r.n[c[0]] != null ? r.n[c[0]] : '–'} instances">${f(r.mean[c[0]])}</td>`).join('') : `<td colspan="${rc.length}">rescored (${r.unread || 'values not read'})</td>`) +
-      `<td>${new Date(r.written * 1000).toLocaleTimeString()}</td></tr>`; }).join('') : `<tr><td colspan="${rc.length + 4}">no run rescored yet</td></tr>`) ;
+      `<td>${new Date(r.written * 1000).toLocaleTimeString()}</td></tr>`; }).join('') : `<tr><td colspan="${rc.length + 5}">no run rescored yet</td></tr>`) ;
   const esc = t => String(t).replace(/[&<>]/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[ch]));
-  document.getElementById('cmp').innerHTML = Object.entries(D.verdicts).map(([k, v]) => v && v.kind === 'state'
+  const tb = k => ((D.tables || {})[k] || []).map(t => `<div style="margin-top:6px">${esc(t.title)}</div><div class="tw" style="margin:4px 0 10px"><table><tr>${t.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr>` +
+    t.rows.map(r => `<tr>${r.map(x => `<td>${esc(x)}</td>`).join('')}</tr>`).join('') + '</table></div>').join('');
+  document.getElementById('cmp').innerHTML = Object.entries(D.verdicts).map(([k, v]) => (v && v.kind === 'state'
     ? `<b>${esc(k)}</b>: ` + Object.entries(v.arms).map(([n, s]) => `${esc(n)} <span class="pill ${s.startsWith('not adopted') ? 'cr' : s.startsWith('both') ? 'ok' : 'wn'}">${esc(s)}</span>`).join(' · ')
     : v && v.kind === 'two_seed'
     ? `<b>${esc(k)}</b>: two trainings a side <span class="pill ${v.verdict === 'adopt' ? 'ok' : v.verdict === 'not_adopted' ? 'cr' : 'wn'}">${esc(v.verdict)}</span> · gain shown on: ${esc(v.gains.join(', ') || 'nothing')} · harm shown on: ${esc(v.harm.join(', ') || 'nothing')}`
     : v && typeof v === 'object' && v.arms
     ? `<b>${esc(k)}</b>: ` + Object.entries(v.arms).map(([n, s]) => `${esc(n)} <span class="pill ${s === 'pass' ? 'ok' : s === 'fail' ? 'cr' : 'wn'}">${esc(s)}</span>`).join(' · ') +
       ` · adopted: <b>${esc(v.adopt ?? 'none')}</b>` + (v.undecided ? ` · undecided (your call): ${esc(v.undecided.join(', '))}` : '') + (v.inconclusive_bars ? ` · inconclusive bars: ${esc(v.inconclusive_bars.join(', '))}` : '')
-    : `<b>${esc(k)}</b>: ${esc(JSON.stringify(v))}`).join('<br>') || 'no comparison written yet';
+    : `<b>${esc(k)}</b>: ${esc(JSON.stringify(v))}`) + tb(k)).join('<br>') || 'no comparison written yet';
   document.getElementById('ck').innerHTML = '<tr><th>run</th><th>epoch</th>' + cols.map(c => `<th title="${TIP[c[0]]}">${c[1]}</th>`).join('') + '</tr>' +
     (eps.length ? eps.flatMap(e => arms.filter(a => a.checkpoints[e]).map(a => `<tr><td><i class="sw" style="display:inline-block;background:${a.c}"></i> ${a.name}</td><td>${e}</td>` + cols.map(c => `<td>${f(a.checkpoints[e][c[0]])}</td>`).join('') + '</tr>')).join('') : '<tr><td colspan="10">no checkpoint scored yet</td></tr>');
 }
