@@ -40,10 +40,11 @@ def _split_parameters(torch_model):
     return [(n, p) for n, p in named if id(p) not in proposal], [(n, p) for n, p in named if id(p) in proposal]
 
 
-def check(torch_model, batch, K=4, seed=0, log=print):
-    """-> the largest relative differences; 'pass' when all are within float32 noise"""
+def check(torch_model, batch, K=4, seed=0, log=print, known_origin=False):
+    """-> the largest relative differences; 'pass' when all are within float32 noise. known_origin (D109): the JAX step takes DReG's fixed
+    density at the draw's known origin; PyTorch inverts the flow as before, so the two are independent ways to one gradient"""
     torch_model.eval()
-    model = weights.from_torch(torch_model)
+    model = weights.from_torch(torch_model, known_origin=known_origin)
     noise = _noise(torch_model, batch['valid'].shape[0], K, seed)
     torch.manual_seed(seed)
     out = torch_model.joint(batch, K, dreg=True)                  # its first random draws are exactly `noise`
@@ -217,7 +218,8 @@ def main(data, only=None):
         if only and only not in label: return
         torch.manual_seed(0)
         print(label + ':', end=' ')
-        passed = check(perturbed(make_model(vocabulary, **{'age': True, 'q': 'flow', 'height': 't', **options})), batch)['pass']
+        options = dict(options); known_origin = options.pop('known_origin', False)        # D109: a form of the JAX step, not of the model
+        passed = check(perturbed(make_model(vocabulary, **{'age': True, 'q': 'flow', 'height': 't', **options})), batch, known_origin=known_origin)['pass']
         ok &= passed
         if not passed: failed.append(label)
     batch, vocabulary = built(constants=dict(age_coupling=COUPLING, miss_eps=0.05))
@@ -256,6 +258,12 @@ def main(data, only=None):
         b, v = built(P)
         for q in ('gauss', 'flow'): run(f'D101, growth cft, q {q}', v, b, growth='cft', q=q, **D101)
         run('D101, growth cfd (the disturbance latent)', trigger_vocabulary, trigger_batch, growth='cfd', **D101)
+        # D109: the latent's prior fixed at N(0, 1); DReG's fixed density at the draw's known origin (JAX) against the inverted flow (PyTorch)
+        for label, options in (('the fixed prior', dict(fixed_prior=True)), ('the known origin', dict(known_origin=True)), ('both', dict(fixed_prior=True, known_origin=True))):
+            run(f'D109, growth cft, q flow: {label}', v, b, growth='cft', **options)
+        run('D109, growth cft, q gauss: the fixed prior', v, b, growth='cft', q='gauss', fixed_prior=True)
+        run('D109, growth cft with D101: the known origin', v, b, growth='cft', known_origin=True, **D101)
+        run('D109, growth cfd (the disturbance latent): both', trigger_vocabulary, trigger_batch, growth='cfd', fixed_prior=True, known_origin=True)
         if 'ev_d_yr' in rows.columns:
             b, v = built(dict(P, evyr=True))
             for form in ('crx', 'cfcx', 'cftx'): run(f'growth {form} + event years ({b["covariates"].shape[-1]} covariates)', v, b, growth=form)
@@ -270,7 +278,7 @@ def main(data, only=None):
                 b, v = built(rule)
                 run(f'growth cft, q flow + {label} ({b["covariates"].shape[-1]} covariates)', v, b, growth='cft', q='flow')
         for label, (b, v), form, options in (('with the disturbance latent (cfd)', (trigger_batch, trigger_vocabulary), 'cfd', {}), ('with the plot level', built(dict(P, plotpool=True)), 'flex', {}),
-                                             ('with D101 (cft)', built(P), 'cft', D101), ('with no gradient through the draws\' weights (cft)', built(P), 'cft', dict(weights_gradient=False)), ('with growth trm', built(dict(P, hier=True)), 'trm', {}), ('with growth tra', built(dict(P, hier=True)), 'tra', {}), ('with growth trb', built(dict(P, hier=True)), 'trb', {}), ('with growth trh', built(dict(P, hier=True)), 'trh', {})) + ((('with what the stand shows and the plot level (cft)', built(dict(P, stand=True, plotpool=True)), 'cft', {}),) if stand else ()):
+                                             ('with D101 (cft)', built(P), 'cft', D101), ('with no gradient through the draws\' weights (cft)', built(P), 'cft', dict(weights_gradient=False)), ('with the fixed prior of D109 (cft)', built(P), 'cft', dict(fixed_prior=True)), ('with growth trm', built(dict(P, hier=True)), 'trm', {}), ('with growth tra', built(dict(P, hier=True)), 'tra', {}), ('with growth trb', built(dict(P, hier=True)), 'trb', {}), ('with growth trh', built(dict(P, hier=True)), 'trh', {})) + ((('with what the stand shows and the plot level (cft)', built(dict(P, stand=True, plotpool=True)), 'cft', {}),) if stand else ()):
             if only and only not in label: continue
             options = dict(options); through_weights = options.pop('weights_gradient', True)      # D93 am. 8: a form of the score, not of the model
             copies = practice_tensors(full, v, log=lambda *x: None)

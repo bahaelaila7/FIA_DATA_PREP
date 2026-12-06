@@ -20,7 +20,7 @@ from .folds import N_FOLDS, split_plots
 from .growth import FORMS, DISTURBED_FORMS, CEILING_FORMS, TREE_PRIOR_FORMS, TREE_RATE_FORMS, EVENT_FLAG_FORMS, PRACTICE_FORMS
 from .rules import frame_rules
 from .tensors import build_tensors, subset
-from .training import Stopped
+from .training import NotFinite, Stopped
 
 REPOSITORY = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEGACY_COMMAND = os.path.join(REPOSITORY, 'nimiwae70_cv_legacy.py')
@@ -28,6 +28,7 @@ LEGACY_OPTIONS = ('--compare', '--d76-base', '--compare82', '--compare86', '--co
                   '--summary', '--extend', '--layers', '--width', '--censor')
 VISIT = TREE_KEY + ['invyr']
 STOPPED = 75        # EX_TEMPFAIL: not finished, not broken; the same command resumes
+NOT_FINITE = 76     # D109: the training stopped at a loss that is not finite (nonfinite.json); it is not resumed
 
 
 def is_legacy(arguments):
@@ -57,6 +58,9 @@ def parser():
     flag('--pred', help='D93: the predictive term on practice copies of microplot lineages')
     flag('--prednw', help='D93 am. 8: the predictive term with no gradient through the draws\' weights (needs --pred 1)')
     flag('--d101', help='D101: the proposal in the prior\'s coordinates, and variance limits that pass a gradient')
+    flag('--prior01', help='D109: the latent\'s prior fixed at N(0, 1) (not with --d101 1)')
+    flag('--origin', help='D109: DReG\'s fixed density at the draw\'s known origin: the flow is not inverted (needs --q flow)')
+    flag('--clip2', help='D109: the proposal\'s gradient and the generative side\'s each clipped by its own norm')
     # rescoring and comparisons
     p.add_argument('--rescore91'); p.add_argument('--rescore93'); p.add_argument('--compare-epoch', type=int, default=None); p.add_argument('--handle-trees', type=int, default=20000)
     for decision in (91, 92, 93, 95, 96, 97, 98, 101, 102, 103, 104, 107): p.add_argument(f'--compare{decision}', action='store_true')
@@ -84,6 +88,10 @@ def run_record(a):
     if a.pred: record['pred'] = True
     if a.prednw: record['prednw'] = True
     if a.d101: record['d101'] = True
+    for name in ('prior01', 'origin', 'clip2'):             # D109
+        if getattr(a, name): record[name] = True
+    assert not (a.prior01 and a.d101), '--prior01 1 is not used with --d101 1: the frame of a fixed prior is the identity (D109)'
+    assert a.q == 'flow' or not a.origin, '--origin 1 is a form of the flow\'s gradient: --q flow (D109)'
     assert a.pred or not a.prednw, '--prednw 1 is a form of the predictive term: --pred 1 (D93 am. 8)'
     assert a.growth not in EVENT_FLAG_FORMS or a.evt, '--growth cre / cfe needs --evt 1 (the event flag): without it no regime would ever change'
     assert a.growth not in PRACTICE_FORMS or a.pred, f'--growth {" / ".join(PRACTICE_FORMS)} needs --pred 1: its step before the first reading is taught on practice copies (D103 am. 3)'
@@ -120,6 +128,8 @@ def run(a):
     elif os.path.exists(f'{folder}/run.log'): raise AssertionError(f'{folder} holds a run from before D73 (Gaussian q, no D74, PyTorch)')
     json.dump(record, open(f'{folder}/q.json', 'w'))
     if os.path.exists(f'{folder}/done.json'): print('already done', folder); return
+    if os.path.exists(f'{folder}/nonfinite.json'):          # D109: a training that came apart is a result; it is not trained on from its last finite epoch
+        print(f'{folder}: this training stopped at a loss that is not finite ({folder}/nonfinite.json): it is not resumed', flush=True); sys.exit(NOT_FINITE)
     # a clean stop: `touch RUN/STOP` or `touch <OUT's parent>/STOP`, or SIGTERM: the epoch in progress (and its scoring) finishes and the state is saved
     stop_files, asked = (f'{folder}/STOP', os.path.join(os.path.dirname(os.path.abspath(a.out)), 'STOP')), {'signal': False}
     for file in stop_files:
@@ -194,9 +204,20 @@ def run(a):
     try:
         trainer.train(fit, epochs=max(checkpoints), k=a.k, bs=a.bs, max_trees=a.trees, seed=a.seed, threads=a.threads, log=log, age=bool(a.age), device=a.device,
                       on_epoch=after_epoch, q=record['q'], flow=record['flow'], d74=bool(a.d74), state_path=state_path, d76=bool(a.d76), d85=bool(a.d85),
-                      frame=frame or None, growth=a.growth, pred=bool(a.pred), d101=bool(a.d101), pred_fixed_weights=bool(a.prednw), stop=stop)
+                      frame=frame or None, growth=a.growth, pred=bool(a.pred), d101=bool(a.d101), pred_fixed_weights=bool(a.prednw), stop=stop,
+                      prior01=bool(a.prior01), origin=bool(a.origin), clip_sides=bool(a.clip2))
     except Stopped as stopped:
         print(f'stopped on request after epoch {stopped.args[0]}: rerun the same command to resume', flush=True); sys.exit(STOPPED)
+    except NotFinite as stopped:                          # D109: what was found goes beside the run; the state file is that of the last completed epoch
+        found, before = stopped.args
+        strict = lambda x: ({k: strict(v) for k, v in x.items()} if isinstance(x, dict) else [strict(v) for v in x] if isinstance(x, (list, tuple))
+                            else str(x) if isinstance(x, float) and (x != x or abs(x) == float('inf')) else x)      # a number that is not finite as text: the file stays JSON a browser reads
+        json.dump(strict(found), open(f'{folder}/nonfinite.json', 'w'), indent=1)
+        if before is not None: torch.save(dict(state={name: t.cpu() for name, t in before.state_dict().items()}, vocab=before.vocabulary, cfg=before.config), f'{folder}/model_nonfinite.pt')
+        where = f'epoch {found["epoch"]}, step {found["step"]}' if found.get('step') else f'epoch {found["epoch"]} (seen at step {found["seen_at_step"]}; taking the steps again did not show it)'
+        log(f'stopped: the loss or a parameter is not finite at {where}; {folder}/nonfinite.json says what was not finite'
+            + (f', {folder}/model_nonfinite.pt holds the weights of just before that step' if before is not None else ''))
+        print(f'{folder}: the training came apart (a loss or a parameter that is not finite, {where}): nonfinite.json; it is not resumed', flush=True); sys.exit(NOT_FINITE)
     json.dump(dict(seconds=time.time() - started), open(f'{folder}/done.json', 'w'))
     log(f'done {time.time() - started:.0f} s')
 

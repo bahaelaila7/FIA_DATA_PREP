@@ -13,6 +13,11 @@ class Stopped(Exception):
     """training was asked to stop: the state of the last completed epoch is saved, and the same call resumes after it"""
 
 
+class NotFinite(Exception):
+    """D109: the loss was not finite and training stopped. args: (what was found: a dict for nonfinite.json, the PyTorch model with the
+    weights of just before the step it names, or None where the repeat did not show it). The saved state is that of the last completed epoch."""
+
+
 def practice_tensors(rows, vocabulary, log=print):
     """D93 am. 1: the tensors of the practice copies of `rows`: the microplot lineages the size benchmark would use, hidden as for a tree
     first seen at the subplot level, with what the predictive term scores: hidden_dia_mask / hidden_log_dia / hidden_dia_variance (a hidden

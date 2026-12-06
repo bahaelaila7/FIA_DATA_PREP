@@ -93,9 +93,12 @@ def soft_limit(x, low, high):
 
 
 class TreeModel(nnx.Module):
-    def __init__(self, sizes, n_covariates, age, q, flow_config, height, growth, subplot_level, plot_level, width=64, prior_frame=False, soft_limits=False, disc_normals=False, *, rngs):
+    def __init__(self, sizes, n_covariates, age, q, flow_config, height, growth, subplot_level, plot_level, width=64, prior_frame=False, soft_limits=False, disc_normals=False,
+                 fixed_prior=False, known_origin=False, *, rngs):
         self.age, self.q_family, self.height, self.width = age, q, height, width
         self.prior_frame, self.soft_limits = prior_frame, soft_limits                                # D101
+        self.fixed_prior, self.known_origin = fixed_prior, known_origin                              # D109: p(z) = N(0, 1); DReG's fixed density at the draw's known origin
+        assert not (fixed_prior and prior_frame), 'the frame of a fixed prior is the identity: --prior01 1 is not used with --d101 1'
         self.encoder_statics = Statics(sizes, width, True, age, disc_normals, rngs=rngs)
         self.reconcile_embedding, self.crown_class_embedding = nnx.Embed(10, 4, rngs=rngs), nnx.Embed(6, 3, rngs=rngs)
         self.encoder_input = linear(n_covariates + N_ENCODER_CHANNELS + 4 + 3 + N_ENCODER_DAMAGE, width, rngs)
@@ -142,6 +145,9 @@ class TreeModel(nnx.Module):
         return soft_limit(x, low, high) if self.soft_limits else jnp.clip(x, low, high)
 
     def prior(self, token):
+        if self.fixed_prior:                 # D109: N(0, 1) in every dimension; prior_head is not read
+            zero = jnp.zeros(token.shape[:-1] + (LATENT_DIM,))
+            return zero, zero
         mean, log_var = jnp.split(self.prior_head(token), 2, -1)
         log_var = self.limit(log_var, -6, 3)
         if not self.age: return mean, log_var
@@ -157,19 +163,22 @@ class TreeModel(nnx.Module):
         if self.flow is not None:
             rest, log_det = self.flow(e[..., self.n_gaussian:], tree_state)
             u, log_q = jnp.concatenate([e[..., :self.n_gaussian], rest], -1), log_q - log_det
-        if frame is None: return u, log_q
+        if frame is None: return u, log_q, e
         centre, scale = frame
-        return centre + scale * u, log_q - jnp.log(scale).sum(-1)
+        return centre + scale * u, log_q - jnp.log(scale).sum(-1), e
 
-    def log_q_fixed(self, z, mean, log_var, tree_state, frame=None):
-        """log q(z | x) with every parameter of q held fixed; z keeps its path"""
+    def log_q_fixed(self, z, mean, log_var, tree_state, frame=None, origin=None):
+        """log q(z | x) with every parameter of q held fixed; z keeps its path. origin (D109): the Gaussian draw e that z was made from;
+        the flow is then not inverted (its inverse recomputes e from the rounded z: D108): e's value is taken as drawn, and its path
+        through z comes from the forward splines (flow.CondFlow.at_origin). The same gradient in exact arithmetic."""
         stop, change = jax.lax.stop_gradient, 0.0
         mean, log_var, tree_state = stop(mean), stop(log_var), stop(tree_state)
         if frame is not None:
             centre, scale = frame
             z, change = (z - centre) / scale, -jnp.log(scale).sum(-1)
         if self.flow is None: return gaussian_log_density(z, mean, log_var) + change
-        rest, log_det = frozen(self.flow)(z[..., self.n_gaussian:], tree_state, inverse=True)
+        if origin is None: rest, log_det = frozen(self.flow)(z[..., self.n_gaussian:], tree_state, inverse=True)
+        else: rest, log_det = frozen(self.flow).at_origin(z[..., self.n_gaussian:], tree_state, origin[..., self.n_gaussian:])
         return gaussian_log_density(jnp.concatenate([z[..., :self.n_gaussian], rest], -1), mean, log_var) + log_det + change
 
     def decoder_latent_part(self, z):
@@ -249,7 +258,7 @@ class TreeModel(nnx.Module):
         token = self.prior_statics(batch)
         p_mean, p_log_var = self.prior(token)
         frame = (p_mean, jnp.exp(0.5 * p_log_var)) if self.prior_frame else None      # D101 am. 2: z = mean + sd x u with its gradient: the prior's parameters are trained through what z does in the model
-        z, log_q_z = self.sample_latent(q_mean, q_log_var, tree_state, noise[..., :LATENT_DIM], frame)
+        z, log_q_z, origin = self.sample_latent(q_mean, q_log_var, tree_state, noise[..., :LATENT_DIM], frame)
 
         disturbance, severity, log_p_disturbance, log_q_disturbance, log_q_disturbance_fixed = self.growth.disturbance, None, 0.0, 0.0, 0.0
         if disturbance is not None:
@@ -338,6 +347,6 @@ class TreeModel(nnx.Module):
             log_p_anchors = ((-0.5 * residual ** 2 - math.log(ANCHOR_SD) - LOG_SQRT_2PI) * batch['has_anchor'][None]).sum(-1)
         model_side = log_p_x + log_p_records + gaussian_log_density(z, p_mean, p_log_var)
         log_weight = model_side - log_q_z + log_p_anchors + log_p_disturbance - log_q_disturbance + log_p_effects - log_q_effects
-        log_weight_dreg = (model_side - self.log_q_fixed(z, q_mean, q_log_var, tree_state, frame) + log_p_anchors + log_p_disturbance - log_q_disturbance_fixed
+        log_weight_dreg = (model_side - self.log_q_fixed(z, q_mean, q_log_var, tree_state, frame, origin if self.known_origin else None) + log_p_anchors + log_p_disturbance - log_q_disturbance_fixed
                            + log_p_effects - log_q_effects_fixed)
         return (log_weight, log_weight_dreg, z, log_dia, log_exists) if aux else (log_weight, log_weight_dreg, z)

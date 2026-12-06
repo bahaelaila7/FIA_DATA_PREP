@@ -49,8 +49,9 @@ def _twin(model, name):
     return same(node.out.bias)
 
 
-def from_torch(torch_model, rngs=None):
-    """a Flax model with the architecture and the weights of the PyTorch model"""
+def from_torch(torch_model, rngs=None, known_origin=False):
+    """a Flax model with the architecture and the weights of the PyTorch model. known_origin (D109): a form of the JAX step (DReG's fixed
+    density at the draw's known origin), which the PyTorch model does not have"""
     assert torch_model.censor == 'known' and torch_model.width == 64 and len(torch_model.encoder.layers) == 2, 'the JAX model covers the known tally rule and the default network (D82)'
     statics = torch_model.encoder_statics.embeddings
     flow_config = None
@@ -60,7 +61,8 @@ def from_torch(torch_model, rngs=None):
     subplot = torch_model.subplot_level
     model = TreeModel(tuple(statics[i].num_embeddings - 1 for i in (0, 1, 2, 3, 6)), torch_model.decoder_covariates.in_features, torch_model.age, torch_model.q_family, flow_config,
                       torch_model.height, torch_model.growth_name, subplot, bool(subplot and torch_model.encoder_subplot.plot_level),
-                      prior_frame=torch_model.prior_frame, soft_limits=torch_model.soft_limits, disc_normals=torch_model.encoder_statics.disc_normals, rngs=rngs or nnx.Rngs(0))
+                      prior_frame=torch_model.prior_frame, soft_limits=torch_model.soft_limits, disc_normals=torch_model.encoder_statics.disc_normals,
+                      fixed_prior=torch_model.fixed_prior, known_origin=known_origin, rngs=rngs or nnx.Rngs(0))
     if flow_config:                           # the coupling masks are structure: they must agree with PyTorch's
         for ours, theirs in zip(model.flow.layers, torch_model.flow.layers):
             assert ours.ib == tuple(int(i) for i in torch.nonzero(theirs.mask).flatten()), 'coupling masks differ'
